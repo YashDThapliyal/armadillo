@@ -21,7 +21,12 @@ from pydantic import BaseModel, ValidationError
 from phalanx.agents import loop as loop_module
 from phalanx.agents.loop import AgentDeps, LoopConfig, run_task
 from phalanx.agents.types import AgentStep, CommitContext, CommitPlan, OutcomeStatus, TaskContext
-from phalanx.core.errors import BudgetExhaustedError, DatabaseUnavailableError, PermanentError
+from phalanx.core.errors import (
+    BudgetExhaustedError,
+    DatabaseUnavailableError,
+    ModelServerError,
+    PermanentError,
+)
 from phalanx.core.ids import (
     evidence_id,
     finding_id,
@@ -254,7 +259,6 @@ class FakeRole:
     model_role: ModelRole = ModelRole.RECON
     system_prompt: str = "You are a test agent."
     max_output_tokens: int = 256
-    needs_every_decision: bool = False
 
     def script_key(self, task: Task) -> str:
         return SCRIPT_KEY
@@ -721,6 +725,26 @@ async def test_an_exhausted_budget_returns_the_task_without_penalty() -> None:
     assert task.status is TaskStatus.PENDING
     assert task.attempts == 0, "the attempt must be refunded"
     assert rig.state.dead_letters == {}
+
+
+async def test_a_failure_whose_report_finds_the_lease_gone_still_says_what_failed() -> None:
+    """A lost connection can land ``fail`` and lose its answer, and a reclaim then fences the retry.
+
+    Nothing is wrong with the task. Only the reason would go, if it named just the lost lease.
+    """
+
+    class FailingModel:
+        async def complete(self, request: ModelRequest, schema: Any) -> Any:
+            raise ModelServerError("injected 500")
+
+    rig, claimed = await rigged()
+    await rig.queue.release(claimed.lease)
+
+    outcome = await run_clean(rig.deps(FailingModel()), claimed)
+
+    assert outcome.status is OutcomeStatus.LEASE_LOST
+    assert outcome.reason.startswith("ModelServerError: injected 500")
+    assert "lease" in outcome.reason
 
 
 async def test_an_exhausted_budget_on_a_lost_lease_reports_the_lost_lease() -> None:

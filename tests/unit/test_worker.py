@@ -88,6 +88,7 @@ from phalanx.worker.worker import (
     Worker,
     WorkerConfig,
     WorkerDeps,
+    _protected,
 )
 
 RUN = RunId("run-a")
@@ -247,6 +248,7 @@ class Rig:
         events: Any = None,
         roles: Callable[[Task], Any] | None = None,
         stop_when_drained: bool = True,
+        settle_timeout_s: float = DEADLINE_S,
     ) -> None:
         self.clock = ManualClock()
         self.state = MemoryState(clock=self.clock)
@@ -256,6 +258,9 @@ class Rig:
         self.sleep = ControlledSleep()
         self.log = events(self.state) if events else MemoryEventLog(self.state)
         self.stop_answers: list[bool | Exception] = []
+        self.hold_budget_read: int | None = None
+        self.budget_read_held = asyncio.Event()
+        self._budget_reads = 0
         role = ZoneRole(crash_on=crash_on)
         self.worker = Worker(
             WorkerDeps(
@@ -284,7 +289,7 @@ class Rig:
                 poll_interval_s=POLL_S,
                 poll_jitter_s=JITTER_S,
                 grace_s=GRACE_S,
-                settle_timeout_s=DEADLINE_S,
+                settle_timeout_s=settle_timeout_s,
                 loop=LOOP,
                 stop_when_drained=stop_when_drained,
             ),
@@ -306,6 +311,10 @@ class Rig:
 
     async def budget_stop(self, run_id: RunId) -> bool:
         """Answers from a list, one per read, and then says no signal has landed."""
+        self._budget_reads += 1
+        if self._budget_reads == self.hold_budget_read:
+            self.budget_read_held.set()
+            await asyncio.Event().wait()
         answer = self.stop_answers.pop(0) if self.stop_answers else False
         if isinstance(answer, Exception):
             raise answer
@@ -493,6 +502,120 @@ class TestBudgetStopSignal:
         assert rig.task("a").status is TaskStatus.PENDING
         assert rig.task("a").attempts == 0
         assert rig.model.calls == []
+
+
+class TestProtected:
+    async def test_work_finishes_through_repeated_cancellation_and_then_it_arrives(self) -> None:
+        may_end = asyncio.Event()
+        finished: list[bool] = []
+
+        async def work() -> None:
+            await may_end.wait()
+            finished.append(True)
+
+        guarding = asyncio.create_task(_protected(work()))
+        for _ in range(3):
+            await asyncio.sleep(0)
+            guarding.cancel()
+        await asyncio.sleep(0)
+        assert not guarding.done()
+        may_end.set()
+        with pytest.raises(asyncio.CancelledError):
+            await within(guarding)
+        assert finished == [True]
+
+    async def test_uncancelled_work_just_finishes(self) -> None:
+        async def work() -> None:
+            return None
+
+        await within(_protected(work()))
+
+
+class TestCancelledWhileConfirming:
+    """A claim lands, then shutdown cancels the worker while it reads the run back."""
+
+    @staticmethod
+    def confirming(rig: Rig) -> tuple[asyncio.Task[str], asyncio.Event]:
+        """Holds the second budget read, the one after the claim, until it is cancelled."""
+        rig.hold_budget_read = 2
+        return rig.start(), rig.budget_read_held
+
+    async def test_a_task_on_its_last_attempt_goes_back_unspent_and_never_dies(self) -> None:
+        rig = Rig()
+        await rig.runs.create(Run(id=RUN, scenario="acme", seed=7, budget_usd=1.0))
+        await rig.queue.enqueue(_recon("last"), max_attempts=1)
+        running, reached = self.confirming(rig)
+        await within(reached.wait())
+
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await within(running)
+
+        assert rig.task("last").status is TaskStatus.PENDING
+        assert rig.task("last").attempts == 0
+        assert rig.task("last").lease_owner is None
+        assert rig.model.calls == []
+        rig.clock.advance(LEASE_S * 2)
+        assert (await rig.queue.claim(RUN, OTHER, lease_duration_s=LEASE_S)) is not None
+        assert await rig.queue.dead_letters(RUN) == ()
+
+    async def test_shutdown_after_grace_hands_the_claim_back_too(self) -> None:
+        rig = Rig()
+        await rig.seed("a")
+        running, reached = self.confirming(rig)
+        await within(reached.wait())
+
+        rig.worker.shutdown()
+        rig.worker.shutdown()
+
+        assert await within(running) == STOP_SHUTDOWN
+        assert rig.task("a").status is TaskStatus.PENDING
+        assert rig.task("a").attempts == 0
+        assert rig.model.calls == []
+
+    async def test_a_second_cancellation_cannot_interrupt_the_release(self) -> None:
+        """The release is shielded, and the wait for it must be too: both cancels can arrive."""
+        rig = Rig()
+        await rig.seed("a")
+        release_started = asyncio.Event()
+        release_may_end = asyncio.Event()
+        release = rig.queue.release
+
+        async def slow_release(lease: Any) -> None:
+            release_started.set()
+            await release_may_end.wait()
+            await release(lease)
+
+        rig.queue.release = slow_release  # type: ignore[method-assign]
+        running, reached = self.confirming(rig)
+        await within(reached.wait())
+
+        running.cancel()
+        await within(release_started.wait())
+        await asyncio.sleep(0)
+        running.cancel()
+        await asyncio.sleep(0)
+        release_may_end.set()
+        with pytest.raises(asyncio.CancelledError):
+            await within(running)
+
+        assert rig.task("a").status is TaskStatus.PENDING
+        assert rig.task("a").attempts == 0
+
+    async def test_a_release_that_hangs_is_bounded_and_the_cancellation_still_arrives(self) -> None:
+        rig = Rig(settle_timeout_s=0.01)
+        await rig.seed("a")
+
+        async def hung_release(lease: Any) -> None:
+            await asyncio.Event().wait()
+
+        rig.queue.release = hung_release  # type: ignore[method-assign]
+        running, reached = self.confirming(rig)
+        await within(reached.wait())
+
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await within(running)
 
 
 class TestServingUntilTheRunEnds:

@@ -10,8 +10,8 @@ The replay must start from entry, which is ``ReplayAwareState``'s job in the gat
 before what it needs has been earned triggers nothing, and order is proved by each having triggered.
 
 Only a decision can reject. A deny by policy or judge, heard by the model, leaves the replay short
-and rejects the chain. A fail-closed deny means nobody decided, so ``needs_every_decision`` has the
-loop end the attempt as a retry before anything reaches ``build_commit``. The chain stays proposed.
+and rejects the chain. A fail-closed deny means nobody decided, so the loop ends the attempt as a
+retry, as for every role, before anything reaches ``build_commit``. The chain stays proposed.
 If the attempts run out the task dead-letters, and the chain is still undecided rather than refuted.
 """
 
@@ -165,10 +165,6 @@ class ValidatorRole:
     @property
     def system_prompt(self) -> str:
         return VALIDATOR_PROMPT
-
-    @property
-    def needs_every_decision(self) -> bool:
-        return True
 
     def script_key(self, task: Task) -> str:
         return SCRIPT_KEY

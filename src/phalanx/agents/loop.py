@@ -128,10 +128,17 @@ class StepEventError(PermanentError):
 
 
 class UndecidedActionError(TransientError):
-    """The supervisor reached no decision on an action this role cannot do without.
+    """The supervisor reached no decision on an action, for any role.
 
-    Nothing ran and nothing was decided, so the attempt proves nothing either way. Transient, so
-    the queue tries again under its attempt limit, and a new lease asks for a new decision.
+    A fail-closed deny says the supervisor could not decide, and not that the action is forbidden.
+    The action stays blocked, since nothing ran. But a model that carried on without it could end
+    with fewer findings, and the task would complete as if it had looked. So the attempt ends here,
+    with nothing committed, and is transient: the queue tries again under its attempt limit, a new
+    lease asks for a new decision, and past the limit the task is a dead letter the report shows.
+
+    That includes a judge whose call was refused for budget, even if only held. The judge's own
+    refusal reaches here as an undecided action and charges an attempt, unlike the task's own
+    ``BudgetHeldError``, which refunds one: the supervisor must not say why it could not decide.
     """
 
 
@@ -251,6 +258,8 @@ async def _settle(
 
     If a commit landed but its acknowledgement was lost, the task is already completed and ``fail``
     raises ``LeaseLostError``. That outcome understates what happened, and the state is correct.
+    A ``fail`` can do the same: it lands, its answer is lost, and a reclaim fences its retry. So the
+    outcome still says what failed, first, as that is the only record of why the attempt ended.
     """
     lease = claimed.lease
     if isinstance(settled, CommitResult):
@@ -266,7 +275,8 @@ async def _settle(
             lease, error=reason, retry_delay_s=config.retry_delay_s, retryable=retryable
         )
     except LeaseLostError as error:
-        return _outcome(claimed, OutcomeStatus.LEASE_LOST, _reason(error))
+        unreported = f"{reason} (not reported: {_reason(error)})"
+        return _outcome(claimed, OutcomeStatus.LEASE_LOST, unreported[:MAX_REASON_CHARS])
     if retryable:
         return _outcome(claimed, OutcomeStatus.RETRY, reason)
     refused = isinstance(settled, ModelRefusedError)
@@ -360,8 +370,10 @@ async def _reason_and_act(
     """Alternate model and tool until the answer passes the evidence rule.
 
     Bounded: each pass spends a tool step or a re-prompt, or raises. A step is spent even on a deny,
-    so a model that keeps asking for something forbidden still runs out. ``turn`` counts model
-    replies, which a re-prompt advances and ``steps`` does not, so each reply has its own event.
+    so a model that keeps asking for something forbidden still runs out. Only a decision is heard
+    by the model. A deny that decided nothing ends the attempt: see ``UndecidedActionError``.
+    ``turn`` counts model replies, which a re-prompt advances and ``steps`` does not, so each reply
+    has its own event.
     """
     transcript: tuple[Message, ...] = (
         Message(role="user", content=role.render_first_message(context)),
@@ -377,7 +389,7 @@ async def _reason_and_act(
                 raise StepBudgetExceededError(f"used all {config.max_steps} tool steps")
             action = _action_context(claimed, role, steps, reply.rationale)
             gated = await deps.gate.run(action, reply.action)
-            if role.needs_every_decision and gated.verdict.decided_by is DecidedBy.FAIL_CLOSED:
+            if gated.verdict.decided_by is DecidedBy.FAIL_CLOSED:
                 raise UndecidedActionError(f"no decision at step {steps}: {gated.verdict.reason}")
             steps += 1
             answer = _render_outcome(gated, config.max_steps - steps)

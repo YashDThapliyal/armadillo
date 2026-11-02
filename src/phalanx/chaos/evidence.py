@@ -15,13 +15,16 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
-from phalanx.chaos.harness import ChaosReport, FinalTask
+from phalanx.chaos.harness import ChaosReport, DropRecord, FinalTask, QueryClass
 from phalanx.chaos.plan import FaultKind
 from phalanx.core.invariants import Violation
 from phalanx.core.types import Chain, ChainStatus, Event, EventType, Finding, RunStatus, TaskStatus
 from phalanx.events.schema import ChaosInjected, parse_payload
+from phalanx.llm.interface import ModelRole
+from phalanx.supervisor.supervisor import FAIL_CLOSED_REASON
 
 _INJECTED_WORD = "injected"
+IDLE_STATE = "idle"
 _OPEN_OR_DEAD = frozenset({TaskStatus.PENDING, TaskStatus.LEASED, TaskStatus.DEAD})
 
 
@@ -166,21 +169,35 @@ def _kill_problems(report: ChaosReport) -> tuple[str, ...]:
 
 
 def _model_problems(report: ChaosReport, chaos: RunView) -> tuple[str, ...]:
-    """Each injected error must show up as a task handed back with that reply's name on it."""
+    """Each injected error must show up as a task handed back because of it.
+
+    A model's error names its reply. A judge's does not reach the task at all, since the supervisor
+    keeps its reason fixed, so it shows as an action nobody decided, which is the point of it.
+    """
     reasons = tuple(
-        event["payload"]["reason"]
-        for event in _events_of(chaos, EventType.TASK_RETURNED)
-        if _INJECTED_WORD in event["payload"]["reason"]
+        event["payload"]["reason"] for event in _events_of(chaos, EventType.TASK_RETURNED)
     )
+    named = tuple(reason for reason in reasons if _INJECTED_WORD in reason)
 
     def retried(where: str) -> int:
-        return sum(where in reason for reason in reasons)
+        return sum(where in reason for reason in named)
 
-    needed = Counter(fault.where for fault in report.model_errors)
-    return tuple(
-        f"{count} injected errors for {where}, but {retried(where)} retried model calls"
-        for where, count in needed.items()
-        if retried(where) < count
+    agents = tuple(fault for fault in report.model_errors if fault.role is not ModelRole.JUDGE)
+    needed = Counter(fault.where for fault in agents)
+    judged = len(report.model_errors) - len(agents)
+    undecided = sum(FAIL_CLOSED_REASON in reason for reason in reasons)
+    missed = (
+        (f"{judged} injected judge errors, but {undecided} undecided actions were retried",)
+        if undecided < judged
+        else ()
+    )
+    return (
+        *(
+            f"{count} injected errors for {where}, but {retried(where)} retried model calls"
+            for where, count in needed.items()
+            if retried(where) < count
+        ),
+        *missed,
     )
 
 
@@ -205,12 +222,23 @@ def _event_problems(report: ChaosReport, chaos: RunView) -> tuple[str, ...]:
     )
 
 
-def _drop_problems(report: ChaosReport) -> tuple[str, ...]:
-    empty = tuple(
-        "a drop terminated no backend" for drop in report.drops if not drop.terminated_pids
+def _one_drop_problems(drop: DropRecord) -> tuple[str, ...]:
+    if not drop.backends:
+        return ("a drop terminated no backend",)
+    hit = ", ".join(f"{b.pid} ({b.state}, {b.query_class.value})" for b in drop.backends)
+    idle = tuple(
+        f"a drop terminated an idle backend: {hit}" for b in drop.backends if b.state == IDLE_STATE
     )
+    wrote = any(b.query_class is QueryClass.WRITE for b in drop.backends)
+    return (*idle, *(() if wrote else (f"a drop interrupted no write: {hit}",)))
+
+
+def _drop_problems(report: ChaosReport) -> tuple[str, ...]:
     alive = report.backends_surviving_termination
-    return (*empty, *((f"backends outlived termination: {alive}",) if alive else ()))
+    return (
+        *(problem for drop in report.drops for problem in _one_drop_problems(drop)),
+        *((f"backends outlived termination: {alive}",) if alive else ()),
+    )
 
 
 def prove_faults_fired(report: ChaosReport, chaos: RunView) -> tuple[str, ...]:
@@ -245,6 +273,19 @@ def prove_faults_fired(report: ChaosReport, chaos: RunView) -> tuple[str, ...]:
         *_model_problems(report, chaos),
         *_event_problems(report, chaos),
     )
+
+
+def prove_writes_were_interrupted(reports: Sequence[ChaosReport]) -> tuple[str, ...]:
+    """The headline for a seed set: something truly was cut off mid-write, somewhere in it."""
+    interrupted = sum(
+        backend.query_class is QueryClass.WRITE
+        for report in reports
+        for drop in report.drops
+        for backend in drop.backends
+    )
+    if interrupted:
+        return ()
+    return (f"{len(reports)} chaos runs interrupted no write operation, so they prove no recovery",)
 
 
 def verdict_message(seed: int, problems: Sequence[str], log: str = "") -> str:

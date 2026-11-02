@@ -11,23 +11,25 @@ Limits, stated plainly so no check pretends to prove more than the schema record
   that every ``task_enqueued`` event names a task row. A follow-up that was neither inserted nor
   announced by an event is undetectable.
 - A chain search announced but not inserted coalesced into a search that was pending, and nothing
-  records which. So the check is whether some search could have done the work: see ``_covers``.
+  records which, or what that search read. A completion time proves nothing: a search that loaded
+  its graph early and finished late did not read a later finding. The one proof of what was read is
+  a final search's ID, derived from its exact findings: see ``check_follow_ups_exist``.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection
-from datetime import datetime
+from collections.abc import Collection, Iterable
 from enum import StrEnum
 
-from phalanx.core.ids import finding_id
+from phalanx.core.ids import finding_id, task_id
 from phalanx.core.types import (
     Decision,
     FindingKind,
     Frozen,
     RunId,
     RunStatus,
+    TaskId,
     TaskStatus,
     TaskType,
 )
@@ -60,7 +62,6 @@ class TaskRow(Frozen):
     id: str
     type: TaskType
     status: TaskStatus
-    updated_at: datetime
 
 
 class FindingRow(Frozen):
@@ -104,11 +105,10 @@ class ExecutionRow(Frozen):
 
 
 class EnqueuedEvent(Frozen):
-    """A ``task_enqueued`` event: the task it announced, and when, on the same clock as the rows."""
+    """A ``task_enqueued`` event: the task it announced."""
 
     task_id: str
     task_type: TaskType
-    occurred_at: datetime
 
 
 class RunSnapshot(Frozen):
@@ -126,6 +126,16 @@ class RunSnapshot(Frozen):
     attacker_capabilities: tuple[str, ...] = ()
     recorded_finding_ids: tuple[str, ...] = ()
     enqueued: tuple[EnqueuedEvent, ...] = ()
+
+
+def final_search_id(run_id: RunId, findings: Iterable[str], generation: int) -> TaskId:
+    """The orchestrator's final chain search over exactly this set of findings.
+
+    The one definition, shared with the checker: this ID is the proof of which findings a completed
+    final search covered. A generation is a retry of the same set after a search covered nothing.
+    """
+    key = f"final:{generation}:" + ",".join(sorted(findings))
+    return task_id(run_id, TaskType.CHAIN_SEARCH, key)
 
 
 def _violation(name: InvariantName, ids: Collection[str], detail: str) -> tuple[Violation, ...]:
@@ -169,41 +179,43 @@ def check_no_duplicate_findings(snapshot: RunSnapshot) -> tuple[Violation, ...]:
     )
 
 
-def _covers(search: TaskRow, announced: EnqueuedEvent, run_status: RunStatus) -> bool:
-    """Whether this search could have done the work of one announced but never inserted.
+def _final_search_covers_the_run(snapshot: RunSnapshot) -> bool:
+    """Whether a completed final search read every finding this run now holds.
 
-    - Still open: it has yet to read the graph, so it reads everything this announcement was for.
-    - Completed: only at or after the announcement. One that finished earlier read an older graph.
-    - Dead: it did no work, so it covers nothing in a run that claims to be finished, where a later
-      completed search must have repaired the loss. A run stopped early owes no such repair: if the
-      search was open at the announcement, the work was left in place like any unfinished task.
-    - Superseded: covers nothing itself. It handed over to a pending search, which has its own row.
+    Findings are never deleted and the orchestrator enqueues this search only once the set is what
+    its ID says, so one that completed read at least that set. Each generation exists only after
+    those before it, so a run with this many searches has no generation at or past that number.
     """
-    if search.status in _OPEN_TASK_STATUSES:
-        return True
-    held_the_work = search.status is TaskStatus.COMPLETED or (
-        search.status is TaskStatus.DEAD and run_status in _MAY_LEAVE_TASKS
+    searches = tuple(t for t in snapshot.tasks if t.type is TaskType.CHAIN_SEARCH)
+    completed = {t.id for t in searches if t.status is TaskStatus.COMPLETED}
+    findings = tuple(f.id for f in snapshot.findings)
+    return any(
+        final_search_id(snapshot.run_id, findings, generation) in completed
+        for generation in range(len(searches))
     )
-    return held_the_work and search.updated_at >= announced.occurred_at
 
 
 def check_follow_ups_exist(snapshot: RunSnapshot) -> tuple[Violation, ...]:
-    """Every announced task has a row, or is a chain search that coalesced into a search that
-    covers it.
+    """Every announced task has a row. Only a chain search may go without one, having coalesced.
+
+    A completed run claims every finding was searched, so its missing search needs the proof above.
+    A run that stopped early makes no such claim: what a missing search would have found is work
+    left undone, like its pending tasks, and is excused without proof. No other kind of task is ever
+    excused, in any run, since a follow-up that is not a search cannot coalesce and is simply lost.
     """
     have = {t.id for t in snapshot.tasks}
-    searches = tuple(t for t in snapshot.tasks if t.type is TaskType.CHAIN_SEARCH)
-    missing = {
+    lost = {e.task_id for e in snapshot.enqueued if e.task_id not in have}
+    searches = {
         e.task_id
         for e in snapshot.enqueued
-        if e.task_id not in have
-        and not (
-            e.task_type is TaskType.CHAIN_SEARCH
-            and any(_covers(search, e, snapshot.run_status) for search in searches)
-        )
+        if e.task_id in lost and e.task_type is TaskType.CHAIN_SEARCH
     }
+    claims_coverage = snapshot.run_status is RunStatus.COMPLETED
+    excused = searches if not claims_coverage or _final_search_covers_the_run(snapshot) else set()
     return _violation(
-        InvariantName.FOLLOW_UPS_EXIST, missing, "task_enqueued event names a task with no row"
+        InvariantName.FOLLOW_UPS_EXIST,
+        lost - excused,
+        "task_enqueued event names a task with no row",
     )
 
 

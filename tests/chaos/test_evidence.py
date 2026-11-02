@@ -14,18 +14,32 @@ from phalanx.chaos.evidence import (
     check_exactly_once,
     compare_runs,
     prove_faults_fired,
+    prove_writes_were_interrupted,
     verdict_message,
 )
-from phalanx.chaos.harness import ChaosReport, DropRecord, FinalTask, KillRecord, StrandedTask
+from phalanx.chaos.harness import (
+    ChaosReport,
+    DropRecord,
+    FinalTask,
+    KillRecord,
+    QueryClass,
+    StrandedTask,
+    TerminatedBackend,
+)
 from phalanx.chaos.plan import ChaosPlan, FaultKind, ModelFault, TimedFault
 from phalanx.core.invariants import InvariantName, Violation
 from phalanx.core.types import ChainStatus, RunStatus
 from phalanx.llm.interface import ModelRole
 from phalanx.llm.scripted import InjectedError
+from phalanx.supervisor.supervisor import FAIL_CLOSED_REASON
 
 pytestmark = pytest.mark.chaos
 
 FAULT = ModelFault(role=ModelRole.RECON, key="dmz", position=1, error=InjectedError.TIMEOUT)
+JUDGE_FAULT = ModelFault(role=ModelRole.JUDGE, key="judge", position=0, error=InjectedError.TIMEOUT)
+IN_A_WRITE = TerminatedBackend(pid=7, state="active", query_class=QueryClass.WRITE)
+IN_A_READ = TerminatedBackend(pid=8, state="idle in transaction", query_class=QueryClass.READ)
+UNDECIDED_REASON = "UndecidedActionError: no decision at step 0: " + FAIL_CLOSED_REASON
 KILL_DUE = TimedFault(kind=FaultKind.KILL_WORKER, after_completed=0)
 PLAN = ChaosPlan(seed=9, timed=(KILL_DUE,), model=(FAULT,))
 
@@ -97,7 +111,7 @@ REPORT = ChaosReport(
             stranded=(StrandedTask(id="t1", lease_version=1),),
         ),
     ),
-    drops=(DropRecord(terminated_pids=(7,)),),
+    drops=(DropRecord(backends=(IN_A_WRITE,)),),
     model_errors=(FAULT,),
     unfired=(),
     backends_surviving_termination=(),
@@ -176,7 +190,18 @@ class TestProveFaultsFired:
         ("change", "word"),
         [
             ({"unfired": (KILL_DUE,)}, "never fired"),
-            ({"drops": (DropRecord(terminated_pids=()),)}, "terminated no backend"),
+            ({"drops": (DropRecord(backends=()),)}, "terminated no backend"),
+            (
+                {
+                    "drops": (
+                        DropRecord(
+                            backends=(TerminatedBackend(pid=7, state="idle", query_class="read"),)
+                        ),
+                    )
+                },
+                "idle backend",
+            ),
+            ({"drops": (DropRecord(backends=(IN_A_READ,)),)}, "interrupted no write"),
             ({"backends_surviving_termination": (7,)}, "outlived"),
             (
                 {"kills": (KillRecord(pid=1, exit_code=0, stranded=()),)},
@@ -201,6 +226,51 @@ class TestProveFaultsFired:
         events = tuple(e for e in CHAOS_EVENTS if e["type"] != "chaos_injected")
         problems = prove_faults_fired(REPORT, replace(FakeRun(), events=events))
         assert len([p for p in problems if "chaos_injected" in p]) == 3
+
+    def test_an_unconvincing_drop_is_named_with_what_it_hit(self) -> None:
+        drop = DropRecord(backends=(IN_A_READ,))
+        problems = prove_faults_fired(REPORT.model_copy(update={"drops": (drop,)}), FakeRun())
+        assert [p for p in problems if "idle in transaction" in p and "read" in p], problems
+
+
+class TestJudgeFaults:
+    """A judge's error reaches the task as an undecided action, with fixed text and no name."""
+
+    REPORT = REPORT.model_copy(update={"model_errors": (FAULT, JUDGE_FAULT)})
+
+    @staticmethod
+    def run(*reasons: str) -> Any:
+        returns = tuple(_event("task_returned", {"task_id": "t1", "reason": r}) for r in reasons)
+        logged = _event(
+            "chaos_injected", {"kind": "model_error", "target": "judge/judge#0:timeout"}
+        )
+        return replace(FakeRun(), events=(*CHAOS_EVENTS, *returns, logged))
+
+    def test_an_undecided_action_handed_back_proves_the_judge_fault(self) -> None:
+        assert prove_faults_fired(self.REPORT, self.run(UNDECIDED_REASON)) == ()
+
+    def test_a_judge_fault_nobody_retried_is_not_proof(self) -> None:
+        problems = prove_faults_fired(self.REPORT, self.run())
+        assert [p for p in problems if "judge" in p and "undecided" in p], problems
+
+    def test_a_task_dead_lettered_after_a_judge_fault_fails_the_comparison(self) -> None:
+        dead = ({"task_id": "t1", "reason": UNDECIDED_REASON},)
+        problems = compare_runs(FakeRun(), replace(FakeRun(), dead_letters=dead))
+        assert "dead-lettered" in problems[0]
+
+
+class TestAcrossTheSeedSet:
+    def test_one_interrupted_write_anywhere_in_the_set_is_enough_for_the_set(self) -> None:
+        no_write = REPORT.model_copy(update={"drops": (DropRecord(backends=(IN_A_READ,)),)})
+        assert prove_writes_were_interrupted((no_write, REPORT)) == ()
+
+    def test_a_set_that_interrupted_no_write_fails(self) -> None:
+        no_write = REPORT.model_copy(update={"drops": (DropRecord(backends=(IN_A_READ,)),)})
+        (problem,) = prove_writes_were_interrupted((no_write, no_write))
+        assert "write" in problem
+
+    def test_an_empty_set_proves_nothing(self) -> None:
+        assert prove_writes_were_interrupted(()) != ()
 
 
 class TestExactlyOnce:

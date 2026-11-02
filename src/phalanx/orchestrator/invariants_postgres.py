@@ -27,7 +27,7 @@ from phalanx.core.types import EventType, RunId, TaskType
 from phalanx.db import Database, DbConnection, Retrier
 
 _RUN = "SELECT status FROM runs WHERE id = $1"
-_TASKS = "SELECT id, type, status, updated_at FROM tasks WHERE run_id = $1 ORDER BY id"
+_TASKS = "SELECT id, type, status FROM tasks WHERE run_id = $1 ORDER BY id"
 _DEAD_LETTERS = "SELECT task_id FROM dead_letters WHERE run_id = $1 ORDER BY task_id"
 _FINDINGS = "SELECT id, kind, subject, key, reported_by FROM findings WHERE run_id = $1 ORDER BY id"
 _EVIDENCE = "SELECT id, content FROM evidence WHERE run_id = $1 ORDER BY id"
@@ -44,10 +44,7 @@ _EXECUTIONS = (
     "FROM tool_executions WHERE run_id = $1 ORDER BY task_id, lease_version, step"
 )
 _CAPABILITIES = "SELECT capability FROM attacker_capabilities WHERE run_id = $1 ORDER BY capability"
-_EVENTS = (
-    "SELECT type, payload, occurred_at FROM events "
-    "WHERE run_id = $1 AND type = ANY($2) ORDER BY seq"
-)
+_EVENTS = "SELECT type, payload FROM events WHERE run_id = $1 AND type = ANY($2) ORDER BY seq"
 
 
 def _payload(raw: object) -> dict[str, object]:
@@ -78,7 +75,6 @@ def _event_fields(
                 EnqueuedEvent(
                     task_id=str(payload["task_id"]),
                     task_type=TaskType(str(payload["task_type"])),
-                    occurred_at=row["occurred_at"],
                 )
             )
     return tuple(recorded), tuple(enqueued)

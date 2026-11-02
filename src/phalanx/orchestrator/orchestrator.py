@@ -17,16 +17,28 @@ What workers rely on:
   the orchestrator writes it too on finding the budget spent. The row cannot be the signal, since
   a finished run's status never changes and the final status is not known until after the check.
 
-The budget stop's order, so that work in flight is counted: write the signal, wait until no lease
-is live, then report. A worker reads the signal after its claim and the orchestrator reads leases
-after its signal, so any claim is either seen by the orchestrator or handed back unrun. An expired
-lease counts as gone, as claiming has stopped and nobody will reclaim it. So the wait ends within a
-lease duration of a worker dying. A healthy worker keeps its lease alive until its attempt ends,
+The budget stop's order, so that work in flight is counted and nothing lands after the report:
+write the signal, wait until no lease is live, fence, then report. A worker reads the signal after
+its claim and the orchestrator reads leases after its signal, so any claim is either seen by the
+orchestrator or handed back unrun. A healthy worker keeps its lease alive until its attempt ends,
 which its step limit and model deadlines bound, and its next paid call is refused anyway.
 
-What this cannot close: an attempt whose lease expired with no reclaim can still commit, since the
-fence checks the lease version and not the clock. A zombie that wakes after the report writes rows
-the report did not count. Nothing in the frozen contracts lets the orchestrator fence that out.
+An expired lease is not gone: its holder may be paused before a commit, and the unit of work checks
+the lease version and not the clock. Fencing closes that using the queue alone. The orchestrator
+claims every eligible task under ``FENCE_WORKER``, and a claim bumps ``lease_version``, so every
+earlier holder's commit now raises ``LeaseLostError``. Then it releases them, which refunds each
+attempt and leaves the task pending, or superseded if it is a search and another went back first. A
+task with no attempts left is buried by the claim instead, and the report's dead letters show it.
+
+All are held until the claims run dry, since a released task can be claimed again at once. And
+``SKIP LOCKED`` hides a row whose commit is landing right now. That commit began before fencing, so
+it counts: the report waits for it. So fencing is done only if, while holding everything it claimed,
+the queue shows no other lease. Otherwise the poll tries again, which also covers a holder whose
+heartbeat revived its lease. Racing instances may each see the other's holds and try again, and they
+stop colliding as their polls drift apart. An instance that dies holding tasks charges them one
+attempt: the leases expire, the next instance waits for that and fences again.
+
+A failed run is not fenced. It stopped for a fault, not an orderly stop, and may be unable to.
 
 At the end of a run, whatever its status, the invariants are checked against the status being
 concluded. A violation, or a check that cannot run, makes the run ``FAILED``, and it still reports.
@@ -53,9 +65,15 @@ from dataclasses import dataclass
 from phalanx.agents.roles import recon_draft
 from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.chains import find_chains
-from phalanx.core.errors import NotFoundError, PermanentError, PhalanxError, TransientError
-from phalanx.core.ids import node_id, task_id
-from phalanx.core.invariants import check_invariants
+from phalanx.core.errors import (
+    LeaseLostError,
+    NotFoundError,
+    PermanentError,
+    PhalanxError,
+    TransientError,
+)
+from phalanx.core.ids import node_id
+from phalanx.core.invariants import check_invariants, final_search_id
 from phalanx.core.types import (
     BudgetSnapshot,
     ChainSearchPayload,
@@ -65,6 +83,7 @@ from phalanx.core.types import (
     FindingId,
     Frozen,
     GraphNode,
+    Lease,
     NodeKind,
     NodeStatus,
     Run,
@@ -77,6 +96,7 @@ from phalanx.core.types import (
     TaskType,
     Weakness,
     WeaknessId,
+    WorkerId,
 )
 from phalanx.db import Sleep
 from phalanx.events.interface import EventLog
@@ -100,6 +120,9 @@ logger = logging.getLogger(__name__)
 RUN_STARTED_KEY = "run_started"
 BUDGET_STOP_KEY = f"{BUDGET_REFUSED_KEY_PREFIX}orchestrator"
 DEFAULT_MAX_FINAL_SEARCHES = 3
+# Never mistaken for a real worker by a reader of lease owners, which are host-pid-uuid.
+FENCE_WORKER = WorkerId("orchestrator-budget-fence")
+DEFAULT_FENCE_LEASE_S = 30.0
 # The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
 _BUDGET_TOLERANCE_USD = 1e-6
 
@@ -126,14 +149,20 @@ class OrchestratorConfig:
 
     ``max_final_searches``: how many final chain searches may die for one set of findings before
     the run gives up and finishes as ``FAILED``. A dead search covers nothing, so none is enough.
+
+    ``fence_lease_s``: how long a budget stop's fence may hold each task before handing it back. It
+    only matters if the orchestrator dies holding them, when it is how long the next one waits.
     """
 
     poll_interval_s: float
     max_task_attempts: int
     budget_floor_usd: float = 0.0
     max_final_searches: int = DEFAULT_MAX_FINAL_SEARCHES
+    fence_lease_s: float = DEFAULT_FENCE_LEASE_S
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.fence_lease_s) and self.fence_lease_s > 0):
+            raise ValueError("fence_lease_s must be positive and finite")
         if self.max_final_searches < 1:
             raise ValueError("max_final_searches must be at least 1")
         if not (math.isfinite(self.poll_interval_s) and self.poll_interval_s > 0):
@@ -188,7 +217,7 @@ def _enqueued_event(draft: TaskDraft, subject: str) -> EventDraft:
 def _final_search(run_id: RunId, findings: tuple[FindingId, ...], generation: int) -> TaskDraft:
     """Keyed by the findings, so one set fires once per generation, and a retry has a new ID."""
     return TaskDraft(
-        id=task_id(run_id, TaskType.CHAIN_SEARCH, f"final:{generation}:" + ",".join(findings)),
+        id=final_search_id(run_id, findings, generation),
         run_id=run_id,
         type=TaskType.CHAIN_SEARCH,
         payload=ChainSearchPayload(),
@@ -379,7 +408,7 @@ class Orchestrator:
     async def _stop_for_budget(
         self, run_id: RunId, budget: BudgetSnapshot, *, signalled: bool
     ) -> RunStatus | None:
-        """Tell the workers, then report once nothing can still commit. See the module docstring.
+        """Tell the workers, wait, fence, and only then report. See the module docstring.
 
         The signal is durable and read back on every poll, so a new instance takes up the wait. A
         worker's refusal is already the signal, and needs no second one.
@@ -391,7 +420,36 @@ class Orchestrator:
             )
         if await stores.facts.live_leases(run_id) > 0:
             return None
+        if not await self._fence_earlier_holders(run_id):
+            return None
         return await self._conclude(run_id, RunStatus.BUDGET_EXHAUSTED)
+
+    async def _fence_earlier_holders(self, run_id: RunId) -> bool:
+        """True once no earlier holder can commit. See the module docstring."""
+        queue = self._stores.queue
+        held: tuple[Lease, ...] = ()
+        try:
+            while claimed := await queue.claim(
+                run_id, FENCE_WORKER, lease_duration_s=self._config.fence_lease_s
+            ):
+                held = (*held, claimed.lease)
+            others = (await queue.stats(run_id)).leased - len(held)
+        finally:
+            released = await self._hand_back_fenced(held)
+        return released and others == 0
+
+    async def _hand_back_fenced(self, leases: tuple[Lease, ...]) -> bool:
+        """Each is tried alone, as one that fails costs its task an attempt. False if any failed."""
+        all_released = True
+        for lease in leases:
+            try:
+                await self._stores.queue.release(lease)
+            except LeaseLostError:
+                logger.info("task %s outlived its fence lease", lease.task_id)
+            except TransientError as error:
+                logger.warning("could not hand back task %s: %s", lease.task_id, error)
+                all_released = False
+        return all_released
 
     async def _report_budget(self, run_id: RunId, budget: BudgetSnapshot) -> None:
         """Keyed by the values, so a change logs once with no memory of the last one, however many

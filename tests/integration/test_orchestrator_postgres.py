@@ -30,6 +30,7 @@ from contracts.helpers import (
 )
 from integration.test_uow_postgres import PostgresBackend, make_retrier
 from phalanx.core.errors import NotFoundError, PermanentError
+from phalanx.core.invariants import check_invariants
 from phalanx.core.types import (
     ChainStatus,
     DecidedBy,
@@ -48,6 +49,7 @@ from phalanx.evidence.postgres import PostgresEvidenceStore
 from phalanx.graph.postgres import PostgresGraphStore
 from phalanx.llm.budget import PostgresBudgetLedger
 from phalanx.llm.interface import Usage
+from phalanx.orchestrator.invariants_postgres import PostgresSnapshotLoader
 from phalanx.orchestrator.orchestrator import (
     DEFAULT_MAX_FINAL_SEARCHES,
     Orchestrator,
@@ -73,6 +75,7 @@ PROCESS_POLL_S = "0.05"
 WAIT_STEP_S = 0.02
 TEST_DEADLINE_S = 60.0
 COMMAND_TIMEOUT_S = 30.0
+CONNECT_TIMEOUT_S = 5.0
 CONCURRENT_ORCHESTRATORS = 4
 SIGKILL_RETURN_CODE = -signal.SIGKILL
 
@@ -308,68 +311,25 @@ class TestStopping(OrchestratorBackend):
         assert await _count(conn, searched) == 1
 
 
-class TestBudgetStopSequence(OrchestratorBackend):
-    async def test_a_commit_in_flight_when_the_budget_ends_lands_before_the_report_and_counts(
+class TestFinalSearchProof(OrchestratorBackend):
+    async def test_the_search_the_orchestrator_runs_is_the_one_the_checker_accepts(
         self,
         seeded: Orchestrator,
         queue: PostgresTaskQueue,
-        evidence: PostgresEvidenceStore,
-        uow: PostgresUnitOfWork,
-        ledger: PostgresBudgetLedger,
-        stores: OrchestratorStores,
+        database: Database,
         conn: asyncpg.Connection,
     ) -> None:
-        claimed = await queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
-        assert claimed is not None
-        spend = Reservation(id="spend", run_id=RUN, amount_usd=BUDGET_USD)
-        await ledger.reserve(spend, expires_in_s=LEASE_S)
-        await ledger.settle("spend", usage=Usage(cost_usd=BUDGET_USD))
-
-        async with asyncio.timeout(TEST_DEADLINE_S):
-            supervising = asyncio.create_task(seeded.supervise(RUN))
-            await _until(lambda: stores.facts.budget_refused(RUN))
-            await asyncio.sleep(FAST_POLL_S * 20)
-            assert not supervising.done()
-            assert await _run_finished_count(conn) == 0
-            assert await _run_status(conn) == "running"
-
-            stored = await evidence.put(RUN, EVIDENCE_TEXT)
-            found = make_finding(RUN, claimed.task.id, (cite(stored),))
-            chain = make_chain(
-                RUN,
-                (found.id,),
-                status=ChainStatus.VALIDATED,
-                weaknesses=(WeaknessId("leak-token"),),
-                evidence=(stored,),
-            )
-            commit = TaskCommit(lease=claimed.lease, findings=(found,), chains=(chain,))
-            await uow.commit(commit, max_attempts=MAX_ATTEMPTS)
-
-            assert await supervising is RunStatus.BUDGET_EXHAUSTED
-
-        finished = await _finished(conn)
-        assert finished.status is RunStatus.BUDGET_EXHAUSTED
-        assert finished.chains_found == 1
-        assert await _run_status(conn) == "budget_exhausted"
-
-    async def test_an_expired_lease_counts_as_gone_since_claiming_has_stopped(
-        self,
-        seeded: Orchestrator,
-        queue: PostgresTaskQueue,
-        ledger: PostgresBudgetLedger,
-        expire_lease: ExpireLease,
-        conn: asyncpg.Connection,
-    ) -> None:
-        held = await queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
-        assert held is not None
-        await expire_lease(held.lease)
-        spend = Reservation(id="spend", run_id=RUN, amount_usd=BUDGET_USD)
-        await ledger.reserve(spend, expires_in_s=LEASE_S)
-        await ledger.settle("spend", usage=Usage(cost_usd=BUDGET_USD))
-
-        async with asyncio.timeout(TEST_DEADLINE_S):
-            assert await seeded.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
-        assert await _count(conn, "SELECT count(*) FROM tasks WHERE status = 'leased'") == 1
+        """One definition of the key: a run's real final search covers a coalesced announcement."""
+        async with _serving(queue), asyncio.timeout(TEST_DEADLINE_S):
+            assert await seeded.supervise(RUN) is RunStatus.COMPLETED
+        await conn.execute(
+            "INSERT INTO events (run_id, type, payload) VALUES ($1, 'task_enqueued', $2)",
+            RUN,
+            '{"task_id": "coalesced", "task_type": "chain_search"}',
+        )
+        loader = PostgresSnapshotLoader(database, retrier=make_retrier(), timeout_ms=5_000)
+        entry = {c.root for c in load_scenario(SCENARIO_PATH).entry_capabilities}
+        assert check_invariants(await loader.load(RUN), entry) == ()
 
 
 class TestInvariantsAtTheEnd(OrchestratorBackend):

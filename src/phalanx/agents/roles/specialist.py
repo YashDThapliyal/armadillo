@@ -31,10 +31,6 @@ class SpecialistRole:
     def system_prompt(self) -> str:
         return specialist_prompt(self.service_kind)
 
-    @property
-    def needs_every_decision(self) -> bool:
-        return False
-
     def _probe(self, task: Task) -> ProbePayload:
         """A task for another kind of specialist is a wiring bug, so it must not run quietly."""
         payload = task.payload
