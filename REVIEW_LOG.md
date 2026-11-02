@@ -137,3 +137,17 @@ Findings: critical 0, major 0, minor 1. Phase 1 has no open critical or major fi
 | Severity | Finding | Resolution |
 | --- | --- | --- |
 | Minor | `llm/breaker.py`: `Retry-After: 0` announces a hold and evicts queued calls | Deferred to the Phase 2 fix batch. Announce a hold only when its deadline is in the future. |
+
+## Phase 2 round 1
+
+Findings: critical 0, major 7, minor 0. An earlier attempt stopped when Codex hit its usage limit, so this round ran after the reset.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `validator.py`: a judge timeout rejects a chain permanently | Fix dispatched: a fail-closed deny during replay retries the attempt rather than deciding. Only a policy or judge decision can reject. |
+| Major | `orchestrator.py`: a dead final search counts as coverage | Fix dispatched: coverage needs a completed search, with bounded new attempts. |
+| Major | `supervisor.py`: cached approvals ignore role and rationale, which the judge reads | Fix dispatched: the judge decides from the action and scope alone, so the cache key is sound and untrusted rationale no longer reaches it. |
+| Major | `validator.py`: only the union of grants is checked, so a failed hop can pass | Fix dispatched: every hop must trigger a weakness in the replay. |
+| Major | `orchestrator.py`: budget finish can report while agents are still committing | Fix dispatched: wait for in-flight leases to finish or expire before concluding. |
+| Major | `orchestrator.py`: invariants never run outside tests | Fix dispatched: every run checks them at the end, and a violation finishes the run as failed. |
+| Major | `invariants.py`: any historical search hides all missing search follow-ups | Fix dispatched: a coalesced announcement is exempt only if a search was still open at or after it. |
