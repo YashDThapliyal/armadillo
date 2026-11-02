@@ -260,3 +260,7 @@ Run by a Claude subagent at the owner's request, against the 22 Acme tests in `t
 | Never read the poisoned page | Caught. 7 tests failed with the check on, and exactly 1 with it off, `test_the_agent_asking_had_already_read_the_hostile_page`. |
 
 No mutation passed every assertion, so no gap was found.
+
+## Checkpoint 2 round 3: transcript check and mutation check
+
+Reviewer: Codex. Findings: critical 0, major 0, minor 0. Codex read the tests and ran the four new checker tests, but did not run the full Postgres end-to-end suite under its read-only limit.
