@@ -118,5 +118,5 @@ Findings: critical 0, major 1, minor 1.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `llm/router.py`: calls queued for rate limit tokens bypass an opened circuit and `Retry-After` | Fix dispatched: recheck eligibility right before sending. |
-| Minor | `test_llm_router_bounds.py`: never tests billing above the reservation | Fix dispatched: adversarial test, and the guarantee is worded as conditional on the billing bound. |
+| Major | `llm/router.py`: calls queued for rate limit tokens bypass an opened circuit and `Retry-After` | Fixed. Eligibility is rechecked with no await before the send. Reproduction went from 20 primary calls to 1 primary and 20 backup, with nothing left reserved. |
+| Minor | `test_llm_router_bounds.py`: never tests billing above the reservation | Fixed. Adversarial test added, and the guarantee is worded as conditional on the billing bound. |
