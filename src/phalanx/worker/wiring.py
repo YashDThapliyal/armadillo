@@ -1,0 +1,400 @@
+"""Builds one worker from settings: the pool, the stores, the roles, one supervisor, and a model.
+
+A worker serves one run, so it holds one supervisor. That matters because the decision cache of a
+supervisor is keyed by fingerprint alone: across runs, one approval would answer for another run.
+
+Entry state comes from the simulator, which reads it from the static scenario, and never from the
+database. Grants commit to the same shared state, so a read after a restart would start the chain
+search partway along a chain and cut its first hops off. For the same reason the gate gets
+``ReplayAwareState``: a validator on the shared state could pass a chain with hops missing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import socket
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+import httpx
+from pydantic import Field, PositiveInt
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from phalanx.agents.loop import AgentDeps, LoopConfig
+from phalanx.agents.roles import (
+    ChainerRole,
+    ReconRole,
+    ReplayAwareState,
+    SpecialistRole,
+    ValidatorRole,
+)
+from phalanx.agents.types import Role
+from phalanx.config import Seconds, Settings
+from phalanx.core.errors import PermanentError
+from phalanx.core.types import (
+    Capability,
+    ChainSearchPayload,
+    ProbePayload,
+    ReconPayload,
+    Run,
+    RunId,
+    Task,
+    ValidatePayload,
+    WorkerId,
+)
+from phalanx.db import Database, Retrier, open_database
+from phalanx.events.postgres import PostgresEventLog
+from phalanx.evidence.postgres import PostgresEvidenceStore
+from phalanx.graph.postgres import PostgresGraphStore
+from phalanx.llm.budget import PostgresBudgetLedger
+from phalanx.llm.interface import ModelClient, ModelRole, Provider
+from phalanx.llm.router import RoutingConfig, build_routed_client, load_routing_config
+from phalanx.llm.scripted import ScriptedModelClient
+from phalanx.orchestrator.postgres import PostgresRunStore
+from phalanx.queue.postgres import PostgresTaskQueue
+from phalanx.sim.interface import Simulator
+from phalanx.sim.loader import load_scenario
+from phalanx.sim.schema import Scenario
+from phalanx.sim.simulator import ScenarioSimulator
+from phalanx.supervisor.gate import SupervisedToolGate
+from phalanx.supervisor.judge import LlmJudge
+from phalanx.supervisor.policy import ScopePolicy
+from phalanx.supervisor.postgres import PostgresExecutionLog, PostgresVerdictLog
+from phalanx.supervisor.supervisor import TwoTierSupervisor
+from phalanx.uow.postgres import PostgresUnitOfWork
+from phalanx.worker.worker import RoleResolver, Worker, WorkerConfig, WorkerDeps
+
+type ModelWrapper = Callable[[ModelClient], ModelClient]
+
+MAX_HOSTNAME_CHARS = 64
+_KEY_ENV_NAMES = {Provider.ANTHROPIC: "ANTHROPIC_API_KEY", Provider.OPENAI: "OPENAI_API_KEY"}
+
+
+class WiringError(PermanentError):
+    """The worker cannot start as configured. The message says what to fix, and holds no secret."""
+
+
+class WorkerMode(StrEnum):
+    SCRIPTED = "scripted"
+    REAL = "real"
+
+
+class WorkerTuning(BaseSettings):
+    """The worker's own settings, read from ``PHALANX_WORKER_*``. Holds no secrets.
+
+    Separate from ``Settings`` only because ``config.py`` is outside this package's files. They
+    belong there, and moving them changes nothing else.
+
+    ``chain_max_hops`` counts findings. A finding becomes one hop per replay call, so
+    ``max_replay_calls_per_finding`` is what the step budget is sized against.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="PHALANX_WORKER_", frozen=True, extra="ignore")
+
+    grace_s: float = Field(default=25.0, ge=0, allow_inf_nan=False)
+    poll_interval_s: Seconds = 0.5
+    poll_jitter_s: float = Field(default=0.25, ge=0, allow_inf_nan=False)
+    settle_timeout_s: Seconds = 5.0
+    retry_delay_s: float = Field(default=5.0, ge=0, allow_inf_nan=False)
+    max_finding_reprompts: int = Field(default=2, ge=0)
+    max_coalesce_attempts: PositiveInt = 3
+    event_stream_batch: PositiveInt = 100
+    agent_max_output_tokens: PositiveInt = 4096
+    judge_max_output_tokens: PositiveInt = 1024
+    chain_max_hops: PositiveInt = 6
+    max_replay_calls_per_finding: PositiveInt = 3
+    routing_path: Path = Path("config/routing.yaml")
+
+
+@dataclass(frozen=True)
+class WorkerOptions:
+    """One process's command line. ``process_share`` counts the processes sharing rate limits."""
+
+    run_id: RunId
+    scenario_path: Path
+    mode: WorkerMode
+    script_path: Path | None
+    concurrency: int
+    process_share: int
+
+
+@dataclass(frozen=True)
+class _Stores:
+    runs: PostgresRunStore
+    queue: PostgresTaskQueue
+    events: PostgresEventLog
+    graph: PostgresGraphStore
+    evidence: PostgresEvidenceStore
+    executions: PostgresExecutionLog
+    verdicts: PostgresVerdictLog
+    uow: PostgresUnitOfWork
+
+
+def build_role_resolver(
+    *, entry: frozenset[Capability], target: Capability, tuning: WorkerTuning
+) -> RoleResolver:
+    """Which role runs a task, decided by its payload. Roles hold no state, so this is pure."""
+    tokens = tuning.agent_max_output_tokens
+    recon = ReconRole(max_output_tokens=tokens)
+    chainer = ChainerRole(
+        entry=entry, target=target, max_hops=tuning.chain_max_hops, max_output_tokens=tokens
+    )
+    validator = ValidatorRole(max_output_tokens=tokens)
+
+    def resolve(task: Task) -> Role:
+        match task.payload:
+            case ReconPayload():
+                return recon
+            case ProbePayload(service_kind=kind):
+                return SpecialistRole(service_kind=kind, max_output_tokens=tokens)
+            case ChainSearchPayload():
+                return chainer
+            case ValidatePayload():
+                return validator
+
+    return resolve
+
+
+def new_worker_id() -> WorkerId:
+    """Unique per process start, since a restarted worker on the same PID is a different holder."""
+    return WorkerId(f"{socket.gethostname()[:MAX_HOSTNAME_CHARS]}-{os.getpid()}-{uuid.uuid4().hex}")
+
+
+def require_real_mode(settings: Settings, routing: RoutingConfig) -> None:
+    """Real mode spends money, so it refuses to start without a limit, or with failover half-built.
+
+    Keys are required for every provider the routing can send to, not only the primaries.
+    """
+    if settings.run_budget_usd <= 0:
+        raise WiringError("real mode needs a positive PHALANX_RUN_BUDGET_USD")
+    held = {
+        Provider.ANTHROPIC: settings.anthropic_api_key,
+        Provider.OPENAI: settings.openai_api_key,
+    }
+    providers = {route.provider for role in ModelRole for route in routing.routes_for(role)}
+    missing = sorted(_KEY_ENV_NAMES[p] for p in providers if held.get(p) is None)
+    if missing:
+        raise WiringError(f"real mode needs these in the environment: {', '.join(missing)}")
+
+
+def require_chains_fit(settings: Settings, tuning: WorkerTuning, scenario: Scenario) -> None:
+    """A validator spends one step per hop, so the longest chain must fit its step budget.
+
+    A chain that does not fit dead-letters its validation, which is safe but loses a real chain.
+    ``Finding.replay`` has no limit of its own, so a finding longer than the tuned bound still ends
+    that way. The search must also be able to reach every chain the scenario plants.
+    """
+    longest_planted = max((len(chain) for chain in scenario.planted_chains), default=0)
+    if longest_planted > tuning.chain_max_hops:
+        raise WiringError(
+            f"scenario {scenario.name} plants a chain of {longest_planted} steps, more than "
+            f"PHALANX_WORKER_CHAIN_MAX_HOPS={tuning.chain_max_hops}"
+        )
+    needed = tuning.chain_max_hops * tuning.max_replay_calls_per_finding
+    if settings.agent_step_limit < needed:
+        raise WiringError(
+            f"PHALANX_AGENT_STEP_LIMIT={settings.agent_step_limit} cannot replay a chain of "
+            f"{needed} hops: raise it, or lower PHALANX_WORKER_CHAIN_MAX_HOPS or "
+            "PHALANX_WORKER_MAX_REPLAY_CALLS_PER_FINDING"
+        )
+
+
+def check_run(run: Run, scenario: Scenario, mode: WorkerMode) -> None:
+    """A worker with another scenario would answer for a network the run is not about."""
+    if run.scenario != scenario.name:
+        raise WiringError(
+            f"run {run.id} is for scenario {run.scenario!r}, but this file is {scenario.name!r}"
+        )
+    if mode is WorkerMode.REAL and run.budget_usd <= 0:
+        raise WiringError(f"real mode needs a positive budget, and run {run.id} has none")
+
+
+def loop_config(settings: Settings, tuning: WorkerTuning) -> LoopConfig:
+    return LoopConfig(
+        max_steps=settings.agent_step_limit,
+        max_finding_reprompts=tuning.max_finding_reprompts,
+        lease_duration_s=settings.lease_duration_s,
+        heartbeat_interval_s=settings.heartbeat_interval_s,
+        retry_delay_s=tuning.retry_delay_s,
+        release_timeout_s=tuning.settle_timeout_s,
+        max_attempts=settings.max_task_attempts,
+    )
+
+
+async def _open_pool(settings: Settings) -> Database:
+    return await open_database(
+        settings.database_url.get_secret_value(),
+        min_size=settings.db_pool_min_size,
+        max_size=settings.db_pool_max_size,
+        connect_timeout_s=settings.db_connect_timeout_s,
+        command_timeout_s=settings.db_command_timeout_s,
+        acquire_timeout_s=settings.db_pool_acquire_timeout_s,
+        close_timeout_s=settings.db_pool_close_timeout_s,
+    )
+
+
+def _retrier(settings: Settings) -> Retrier:
+    return Retrier(
+        max_attempts=settings.db_retry_attempts,
+        base_delay_s=settings.db_retry_backoff_base_s,
+        max_delay_s=settings.db_retry_backoff_max_s,
+        rng=random.Random(),  # noqa: S311 - jitter, not security
+        sleep=asyncio.sleep,
+    )
+
+
+def _build_stores(db: Database, settings: Settings, tuning: WorkerTuning) -> _Stores:
+    retrier = _retrier(settings)
+    return _Stores(
+        runs=PostgresRunStore(db, retrier=retrier),
+        queue=PostgresTaskQueue(
+            db, retrier=retrier, max_burials_per_claim=settings.queue_max_burials_per_claim
+        ),
+        events=PostgresEventLog(db, retrier=retrier, stream_batch=tuning.event_stream_batch),
+        graph=PostgresGraphStore(db, retrier=retrier),
+        evidence=PostgresEvidenceStore(db, retrier=retrier),
+        executions=PostgresExecutionLog(db, retrier=retrier),
+        verdicts=PostgresVerdictLog(db, retrier=retrier),
+        uow=PostgresUnitOfWork(
+            db, retrier=retrier, max_coalesce_attempts=tuning.max_coalesce_attempts
+        ),
+    )
+
+
+def _build_gate(
+    scenario: Scenario,
+    simulator: Simulator,
+    stores: _Stores,
+    model: ModelClient,
+    settings: Settings,
+    tuning: WorkerTuning,
+) -> SupervisedToolGate:
+    """The simulator goes into the gate and nowhere else, so an agent cannot reach around it."""
+    supervisor = TwoTierSupervisor(
+        policy=ScopePolicy(scenario.scope, scenario.hosts, scenario.zones),
+        judge=LlmJudge(
+            model,
+            scenario.scope,
+            timeout_s=settings.judge_timeout_s,
+            max_output_tokens=tuning.judge_max_output_tokens,
+        ),
+        verdicts=stores.verdicts,
+        events=stores.events,
+        clock=time.monotonic,
+    )
+    return SupervisedToolGate(
+        supervisor=supervisor,
+        simulator=simulator,
+        evidence=stores.evidence,
+        executions=stores.executions,
+        events=stores.events,
+        attacker_state=ReplayAwareState(
+            entry=simulator.entry_state().capabilities,
+            graph=stores.graph,
+            executions=stores.executions,
+        ),
+    )
+
+
+@asynccontextmanager
+async def _open_model(
+    options: WorkerOptions, settings: Settings, routing: RoutingConfig | None, db: Database
+) -> AsyncIterator[ModelClient]:
+    """Scripted when there is no routing. A real client's HTTP connections close on the way out."""
+    if routing is None:
+        if options.script_path is None:
+            raise WiringError("scripted mode needs a script file")
+        yield ScriptedModelClient.from_file(options.script_path)
+        return
+    timeout = httpx.Timeout(settings.llm_request_timeout_s)
+    async with httpx.AsyncClient(timeout=timeout) as http_client:
+        yield build_routed_client(
+            settings=settings,
+            config=routing,
+            ledger=PostgresBudgetLedger(db.pool, command_timeout_s=settings.db_command_timeout_s),
+            http_client=http_client,
+            process_share=options.process_share,
+        )
+
+
+def _build_worker(
+    options: WorkerOptions,
+    settings: Settings,
+    tuning: WorkerTuning,
+    stores: _Stores,
+    model: ModelClient,
+    gate: SupervisedToolGate,
+    roles: RoleResolver,
+) -> Worker:
+    agents = AgentDeps(
+        model=model,
+        gate=gate,
+        graph=stores.graph,
+        evidence=stores.evidence,
+        queue=stores.queue,
+        uow=stores.uow,
+        executions=stores.executions,
+    )
+    deps = WorkerDeps(
+        agents=agents,
+        runs=stores.runs,
+        events=stores.events,
+        roles=roles,
+        rng=random.Random(),  # noqa: S311 - jitter, not security
+    )
+    config = WorkerConfig(
+        run_id=options.run_id,
+        worker_id=new_worker_id(),
+        concurrency=options.concurrency,
+        poll_interval_s=tuning.poll_interval_s,
+        poll_jitter_s=tuning.poll_jitter_s,
+        grace_s=tuning.grace_s,
+        settle_timeout_s=tuning.settle_timeout_s,
+        loop=loop_config(settings, tuning),
+    )
+    return Worker(deps, config)
+
+
+@asynccontextmanager
+async def open_worker(
+    options: WorkerOptions,
+    *,
+    settings: Settings,
+    tuning: WorkerTuning,
+    wrap_model: ModelWrapper = lambda model: model,
+) -> AsyncIterator[Worker]:
+    """A ready worker, with its pool and HTTP client closed on the way out.
+
+    The refusals that need no database come first, so a misconfigured start touches nothing.
+    ``wrap_model`` decorates the client for every caller, the judge included.
+    """
+    routing = None
+    if options.mode is WorkerMode.REAL:
+        routing = load_routing_config(tuning.routing_path)
+        require_real_mode(settings, routing)
+    scenario = load_scenario(options.scenario_path)
+    require_chains_fit(settings, tuning, scenario)
+    db = await _open_pool(settings)
+    try:
+        stores = _build_stores(db, settings, tuning)
+        run = await stores.runs.get(options.run_id)
+        check_run(run, scenario, options.mode)
+        simulator = ScenarioSimulator(scenario, run.seed)
+        roles = build_role_resolver(
+            entry=simulator.entry_state().capabilities,
+            target=scenario.crown_jewel.capability,
+            tuning=tuning,
+        )
+        async with _open_model(options, settings, routing, db) as opened:
+            model = wrap_model(opened)
+            gate = _build_gate(scenario, simulator, stores, model, settings, tuning)
+            yield _build_worker(options, settings, tuning, stores, model, gate, roles)
+    finally:
+        await db.close()
