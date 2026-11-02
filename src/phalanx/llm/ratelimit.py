@@ -13,6 +13,9 @@ class TokenBucket:
     Waiters queue in arrival order and only the head waits on the clock, so a burst of arrivals can
     neither jump the queue nor stampede. A token leaves the bucket in the same synchronous step that
     ``acquire`` returns, so a waiter cancelled at any await has taken nothing.
+
+    A bucket knows only its own process. When several processes share a provider's limit, give each
+    one its part, as ``RateLimit.for_process_share`` does, so they stay within it together.
     """
 
     def __init__(

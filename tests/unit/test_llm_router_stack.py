@@ -61,6 +61,7 @@ async def stack(
         config=load_routing_config(ROUTING_YAML),
         ledger=ledger,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        process_share=1,
     )
     return client, ledger
 
@@ -182,6 +183,7 @@ async def test_a_missing_key_leaves_only_the_other_provider_in_play() -> None:
         config=load_routing_config(ROUTING_YAML),
         ledger=ledger,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        process_share=1,
     )
 
     await client.complete(request(), Host)
@@ -199,4 +201,5 @@ def test_a_reservation_shorter_than_a_request_timeout_is_refused() -> None:
             config=config,
             ledger=ledger,
             http_client=httpx.AsyncClient(),
+            process_share=1,
         )

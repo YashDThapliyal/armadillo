@@ -37,6 +37,7 @@ MODEL = "fake-model"
 PRICES = {MODEL: ModelPrice(input_usd_per_mtok=2.0, output_usd_per_mtok=10.0)}
 VALID = '{"name": "web01", "port": 443}'
 TIMEOUT = httpx.Timeout(5.0)
+DEADLINE_S = 30.0
 
 
 class Host(BaseModel):
@@ -405,6 +406,7 @@ async def test_every_request_carries_the_supplied_timeout() -> None:
             headers={},
             body={},
             http_timeout=httpx.Timeout(3.0, connect=1.5),
+            deadline_s=DEADLINE_S,
             api_key=SecretStr("k"),
         )
 
@@ -428,6 +430,7 @@ async def test_cancellation_propagates_out_of_a_call_in_flight() -> None:
                 headers={},
                 body={},
                 http_timeout=TIMEOUT,
+                deadline_s=DEADLINE_S,
                 api_key=SecretStr("k"),
             )
         )

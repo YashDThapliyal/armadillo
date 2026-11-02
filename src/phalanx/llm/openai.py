@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from phalanx.llm.client import (
     AdapterReply,
     checked_api_key,
+    checked_deadline,
     parse_envelope,
     post_json,
     strict_schema,
@@ -57,12 +58,14 @@ class OpenAIAdapter:
         api_key: SecretStr,
         model: str,
         timeout: httpx.Timeout,
+        deadline_s: float,
         base_url: str = DEFAULT_BASE_URL,
     ) -> None:
         self._client = client
         self._api_key = checked_api_key(api_key)
         self._model = model
         self._timeout = timeout
+        self._deadline_s = checked_deadline(deadline_s)
         self._url = f"{base_url}{COMPLETIONS_PATH}"
 
     @property
@@ -88,6 +91,7 @@ class OpenAIAdapter:
             headers={"Authorization": f"Bearer {self._api_key.get_secret_value()}"},
             body=self._body(system, messages, schema, max_output_tokens),
             http_timeout=self._timeout,
+            deadline_s=self._deadline_s,
             api_key=self._api_key,
         )
         return _to_reply(parse_envelope(self.provider, response, _CompletionBody))

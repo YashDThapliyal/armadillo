@@ -1,0 +1,9 @@
+Phase 1: fix review findings
+ruff check, ruff format --check, mypy --strict src, lint-imports: pass
+pytest -q: 1421 passed
+1. Reservation counts the strict schema as sent, the system prompt, and message_overhead_tokens per turn; input_bytes_per_token above 1 is refused. Budget sweep of routed calls with 200 short messages cannot overshoot (39 of 39 budgets overshoot without the per-turn overhead).
+2. process_share is required on RoutedModelClient and build_routed_client. Rate and burst are divided; a burst below one token per process is refused. Aggregate bound holds in every window for 1, 2, 3, 4, and 7 clients on one virtual clock. Breakers stay per process.
+3. Each HTTP attempt has a total deadline_s (asyncio.timeout), mapped to ModelTimeoutError and charged in full. Outside cancellation stays CancelledError; a caller's own timeout stays the caller's.
+4. The fake refuses one ID for two identities with PermanentError, for nodes, edges, and findings. Contract tests hold both backends to it, through the graph store and the unit of work.
+5. Both TestDurabilityAndRetry tests use the bounded helper and also count the table. Under a held transaction: old tests 2 failed, new tests 2 passed.
+Mutation checks: 15 of 15 source mutations killed.

@@ -31,6 +31,7 @@ FAKE_KEY = "sk-test-NOT-A-REAL-KEY-0123456789"
 MODEL = "gpt-test-model"
 PRICES = {MODEL: ModelPrice(input_usd_per_mtok=1.0, output_usd_per_mtok=8.0)}
 TIMEOUT = httpx.Timeout(7.0)
+DEADLINE_S = 30.0
 GOOD = '{"name": "web01", "port": 443}'
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -119,7 +120,11 @@ async def complete(
 ) -> ModelResponse[Host]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
         adapter = OpenAIAdapter(
-            client=http, api_key=SecretStr(FAKE_KEY), model=MODEL, timeout=TIMEOUT
+            client=http,
+            api_key=SecretStr(FAKE_KEY),
+            model=MODEL,
+            timeout=TIMEOUT,
+            deadline_s=DEADLINE_S,
         )
         structured = StructuredClient(adapter, prices=PRICES, max_reprompts=max_reprompts)
         return await structured.complete(request(system), Host)
