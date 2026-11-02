@@ -98,3 +98,12 @@ def test_settings_are_immutable() -> None:
     settings = Settings()
     with pytest.raises(ValidationError):
         settings.max_task_attempts = 99  # type: ignore[misc]
+
+
+def test_validation_errors_do_not_reveal_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-do-not-print")
+    monkeypatch.setenv("PHALANX_DATABASE_URL", "postgresql://u:db-password-do-not-print@h/d")
+    monkeypatch.setenv("PHALANX_HEARTBEAT_INTERVAL_S", "30")
+    with pytest.raises(ValidationError) as caught:
+        Settings()
+    assert "do-not-print" not in str(caught.value)

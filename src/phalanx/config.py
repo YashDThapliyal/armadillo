@@ -19,7 +19,12 @@ Dollars = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 class Settings(BaseSettings):
     """Runtime configuration, read from ``PHALANX_*`` environment variables."""
 
-    model_config = SettingsConfigDict(env_prefix="PHALANX_", frozen=True, extra="forbid")
+    model_config = SettingsConfigDict(
+        env_prefix="PHALANX_",
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,  # validation errors would otherwise print raw API keys
+    )
 
     # Postgres
     database_url: SecretStr = SecretStr("postgresql://phalanx:phalanx@localhost:5432/phalanx")
