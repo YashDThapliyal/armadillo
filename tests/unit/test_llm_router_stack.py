@@ -120,7 +120,8 @@ async def test_shipped_config_sends_no_fallback_or_bypass_on_any_role() -> None:
     assert not any({"fallbacks", "fallback_credit_token"} & set(body) for body in bodies)
     assert not any("anthropic-beta" in header for header in headers)
     tool_choices = {b["model"]: b["tool_choice"]["type"] for b in bodies if "tools" in b}
-    assert tool_choices["claude-opus-5-5"] == "auto"
+    # claude-opus-5-5 is failover-only now, so no role calls it as a primary here.
+    assert "claude-opus-5-5" not in tool_choices
     assert tool_choices["claude-haiku-5-5"] == "tool"
 
 

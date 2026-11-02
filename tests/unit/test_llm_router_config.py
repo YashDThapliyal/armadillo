@@ -57,7 +57,8 @@ def test_shipped_routes_send_cheap_and_strong_roles_to_matching_models_on_both_p
         Provider.OPENAI,
     }
     assert config.roles[ModelRole.RECON].model == "claude-haiku-5-5"
-    assert config.roles[ModelRole.JUDGE].model == "claude-opus-5-5"
+    # The owner routes the strong reasoning roles to their OpenAI credits; recon stays on Anthropic.
+    assert config.roles[ModelRole.JUDGE].provider is Provider.OPENAI
 
 
 def test_shipped_failover_always_crosses_providers_at_a_similar_tier() -> None:
