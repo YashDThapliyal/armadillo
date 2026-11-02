@@ -172,7 +172,7 @@ async def test_a_statement_running_right_now_counts_as_busy(bench: Bench) -> Non
         await running
 
 
-async def test_a_lone_event_append_is_not_an_interrupted_write(bench: Bench) -> None:
+async def test_a_lone_event_append_is_not_a_targeted_write(bench: Bench) -> None:
     """The orchestrator appends on every poll. Hitting one of those would prove nothing."""
     logging, logging_pid = await bench.backend()
     gate = await connect(bench.dsn)
@@ -222,7 +222,7 @@ async def test_an_event_append_holding_a_transaction_id_is_still_only_a_log_writ
         pytest.param("UPDATE tasks SET status = 'leased'", id="a-lease"),
     ],
 )
-async def test_lease_upkeep_is_not_an_interrupted_write(bench: Bench, statement: str) -> None:
+async def test_lease_upkeep_is_not_a_targeted_write(bench: Bench, statement: str) -> None:
     """Idle workers poll for claims all run long, so most moments would look like writes."""
     polling, polling_pid = await bench.backend()
     await polling.transaction().start()
@@ -233,7 +233,7 @@ async def test_lease_upkeep_is_not_an_interrupted_write(bench: Bench, statement:
     assert await bench.alive(polling_pid)
 
 
-async def test_a_result_being_committed_is_an_interrupted_write(bench: Bench) -> None:
+async def test_a_result_being_committed_is_a_targeted_write(bench: Bench) -> None:
     writer, writer_pid = await bench.backend()
     await writer.transaction().start()
     await writer.execute(

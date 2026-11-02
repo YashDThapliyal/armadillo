@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -133,6 +133,12 @@ async def never(_: float) -> None:
     await asyncio.Event().wait()
 
 
+async def only_the_wait_passes(delay_s: float) -> None:
+    """A budget wait ends at once, and the heartbeat still never comes due."""
+    if delay_s != CONFIG.retry_delay_s:
+        await never(delay_s)
+
+
 class AllowingJudge:
     async def review(self, request: JudgeRequest) -> JudgeVerdict:
         return JudgeVerdict(decision=Decision.ALLOW, reason="in scope", rule="judge.in_scope")
@@ -155,6 +161,9 @@ class TimingOutJudge(AllowingJudge):
         if self.calls <= self.timeouts:
             raise ModelTimeoutError("the judge passed its deadline")
         return await super().review(request)
+
+
+type Sleep = Callable[[float], Awaitable[None]]
 
 
 class RefusedJudge:
@@ -249,16 +258,18 @@ class Rig:
         assert claimed is not None
         return claimed
 
-    async def run(self, draft: TaskDraft, role: Role, script: Any) -> tuple[TaskOutcome, SpyModel]:
+    async def run(
+        self, draft: TaskDraft, role: Role, script: Any, *, sleep: Sleep = never
+    ) -> tuple[TaskOutcome, SpyModel]:
         await self.queue.enqueue(draft, max_attempts=CONFIG.max_attempts)
-        return await self.run_claimed(await self.claim(), role, script)
+        return await self.run_claimed(await self.claim(), role, script, sleep=sleep)
 
     async def run_web_probe(self) -> tuple[TaskOutcome, SpyModel]:
         script = walk_for("specialist", "web-01:80")
         return await self.run(probe("web-01", 80, "web"), specialist("web"), script)
 
     async def run_claimed(
-        self, claimed: ClaimedTask, role: Role, script: Any
+        self, claimed: ClaimedTask, role: Role, script: Any, *, sleep: Sleep = never
     ) -> tuple[TaskOutcome, SpyModel]:
         model = SpyModel(script)
         deps = AgentDeps(
@@ -270,7 +281,7 @@ class Rig:
             uow=self.uow,
             executions=self.executions,
             events=MemoryEventLog(self.state),
-            sleep=never,
+            sleep=sleep,
         )
         async with asyncio.timeout(DEADLINE_S):
             return await run_task(deps, claimed, role, config=CONFIG), model
@@ -456,25 +467,36 @@ class TestUndecidedActions:
         assert await rig.graph.findings(RUN) == ()
         assert rig.state.executions == {}
 
-    @pytest.mark.parametrize(
-        "refusal",
-        [BudgetHeldError("held by calls in flight"), BudgetExhaustedError("nothing left")],
-        ids=["held", "final"],
-    )
-    async def test_a_judge_refused_for_budget_is_undecided_and_charges_the_attempt(
-        self, refusal: BudgetExhaustedError
+    @pytest.mark.parametrize(("draft", "role", "key"), ROLES)
+    async def test_a_judge_refused_while_money_is_held_waits_and_charges_nothing(
+        self, draft: Callable[[], TaskDraft], role: Role, key: str
     ) -> None:
-        """The supervisor keeps its reason fixed, so this cannot read as the task's own refusal."""
-        rig = await rigged(RefusedJudge(refusal))
+        """The same outcome as a task's own held refusal. It is contention, not a verdict."""
+        rig = await rigged(RefusedJudge(BudgetHeldError("held by calls in flight")))
+        made = draft()
+
+        outcome, _ = await rig.run(made, role, self.script(role, key), sleep=only_the_wait_passes)
+
+        assert outcome.status is OutcomeStatus.BUDGET_HELD
+        task = rig.state.tasks[made.id]
+        assert task.status is TaskStatus.PENDING
+        assert task.attempts == 0, "the attempt is refunded, as for the task's own refusal"
+        assert await rig.graph.findings(RUN) == ()
+        assert rig.state.executions == {}
+
+    async def test_a_judge_refused_for_good_stops_the_task_and_charges_nothing(self) -> None:
+        """A final answer about the run's money and not the task: the worker signals the stop."""
+        rig = await rigged(RefusedJudge(BudgetExhaustedError("nothing left")))
         made = probe("web-01", 80, "web")
         script = {"specialist": {"web-01:80": [act(READ), answer()]}}
 
         outcome, _ = await rig.run(made, specialist("web"), script)
 
-        assert outcome.status is OutcomeStatus.RETRY
+        assert outcome.status is OutcomeStatus.BUDGET_EXHAUSTED
         task = rig.state.tasks[made.id]
         assert task.status is TaskStatus.PENDING
-        assert task.attempts == 1, "unlike a task's own refusal, this is not refunded"
+        assert task.attempts == 0
+        assert await rig.queue.dead_letters(RUN) == ()
         assert await rig.graph.findings(RUN) == ()
 
     async def test_a_real_deny_is_not_a_retry_and_the_model_carries_on(self) -> None:

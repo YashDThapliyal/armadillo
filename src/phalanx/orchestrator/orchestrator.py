@@ -38,6 +38,15 @@ heartbeat revived its lease. Racing instances may each see the other's holds and
 stop colliding as their polls drift apart. An instance that dies holding tasks charges them one
 attempt: the leases expire, the next instance waits for that and fences again.
 
+A sweep renews nothing, and a claim takes back any expired lease, its own sweep's too, at the cost
+of an attempt and at the limit a burial. So a sweep must not outlive its leases. It starts no claim
+once ``_FENCE_SWEEP_SHARE`` of the lease has gone, and gives each claim that long again, so the last
+one ends before the first lease can expire. Past that it hands back what it holds, and the next poll
+sweeps afresh, which costs nothing but the wait. A process stalled between the check and the claim
+can still outrun this. The sweep then sees the task come back, charged once, and stops. A queue too
+long for the share to cover never finishes a sweep, and says so in the log on every poll, so
+``fence_lease_s`` is sized to the slowest claims times the most tasks a run can leave open.
+
 A failed run is not fenced. It stopped for a fault, not an orderly stop, and may be unable to.
 
 At the end of a run, whatever its status, the invariants are checked against the status being
@@ -56,10 +65,12 @@ action too, but nobody decided anything, so that count is reported beside it in 
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import logging
 import math
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from phalanx.agents.roles import recon_draft
@@ -123,6 +134,8 @@ DEFAULT_MAX_FINAL_SEARCHES = 3
 # Never mistaken for a real worker by a reader of lease owners, which are host-pid-uuid.
 FENCE_WORKER = WorkerId("orchestrator-budget-fence")
 DEFAULT_FENCE_LEASE_S = 30.0
+# A half, so the limit on starting a claim and the limit on one claim add up to the whole lease.
+_FENCE_SWEEP_SHARE = 0.5
 # The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
 _BUDGET_TOLERANCE_USD = 1e-6
 
@@ -150,8 +163,9 @@ class OrchestratorConfig:
     ``max_final_searches``: how many final chain searches may die for one set of findings before
     the run gives up and finishes as ``FAILED``. A dead search covers nothing, so none is enough.
 
-    ``fence_lease_s``: how long a budget stop's fence may hold each task before handing it back. It
-    only matters if the orchestrator dies holding them, when it is how long the next one waits.
+    ``fence_lease_s``: how long a budget stop's fence may hold each task before handing it back. If
+    the orchestrator dies holding them it is how long the next one waits, and it also bounds how
+    long one sweep may take. See the module docstring.
     """
 
     poll_interval_s: float
@@ -242,11 +256,13 @@ class Orchestrator:
         config: OrchestratorConfig,
         *,
         sleep: Sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._scenario = scenario
         self._stores = stores
         self._config = config
         self._sleep = sleep
+        self._clock = clock
         self._chains_total = planted_chain_total(scenario)
         self._entry = tuple(capability.root for capability in scenario.entry_capabilities)
 
@@ -427,16 +443,36 @@ class Orchestrator:
     async def _fence_earlier_holders(self, run_id: RunId) -> bool:
         """True once no earlier holder can commit. See the module docstring."""
         queue = self._stores.queue
-        held: tuple[Lease, ...] = ()
+        lease_s = self._config.fence_lease_s
+        limit_s = lease_s * _FENCE_SWEEP_SHARE
+        started = self._clock()
+        held: Mapping[TaskId, Lease] = {}
+        ran_dry = outran = False
+        others = 0
         try:
-            while claimed := await queue.claim(
-                run_id, FENCE_WORKER, lease_duration_s=self._config.fence_lease_s
-            ):
-                held = (*held, claimed.lease)
-            others = (await queue.stats(run_id)).leased - len(held)
+            while not (ran_dry or outran) and self._clock() - started < limit_s:
+                async with asyncio.timeout(limit_s):
+                    claimed = await queue.claim(run_id, FENCE_WORKER, lease_duration_s=lease_s)
+                if claimed is None:
+                    ran_dry = True
+                else:
+                    outran = claimed.lease.task_id in held
+                    held = {**held, claimed.lease.task_id: claimed.lease}
+            if ran_dry:
+                others = (await queue.stats(run_id)).leased - len(held)
+        except TimeoutError:
+            ran_dry = False
         finally:
-            released = await self._hand_back_fenced(held)
-        return released and others == 0
+            released = await self._hand_back_fenced(tuple(held.values()))
+        if not ran_dry:
+            logger.warning(
+                "budget fence of run %s stopped after %d tasks to stay inside its %ss lease; "
+                "the next poll tries again, and fence_lease_s must grow if this keeps happening",
+                run_id,
+                len(held),
+                lease_s,
+            )
+        return released and ran_dry and others == 0
 
     async def _hand_back_fenced(self, leases: tuple[Lease, ...]) -> bool:
         """Each is tried alone, as one that fails costs its task an attempt. False if any failed."""

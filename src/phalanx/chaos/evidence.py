@@ -230,7 +230,7 @@ def _one_drop_problems(drop: DropRecord) -> tuple[str, ...]:
         f"a drop terminated an idle backend: {hit}" for b in drop.backends if b.state == IDLE_STATE
     )
     wrote = any(b.query_class is QueryClass.WRITE for b in drop.backends)
-    return (*idle, *(() if wrote else (f"a drop interrupted no write: {hit}",)))
+    return (*idle, *(() if wrote else (f"a drop targeted no backend observed in a write: {hit}",)))
 
 
 def _drop_problems(report: ChaosReport) -> tuple[str, ...]:
@@ -275,17 +275,30 @@ def prove_faults_fired(report: ChaosReport, chaos: RunView) -> tuple[str, ...]:
     )
 
 
-def prove_writes_were_interrupted(reports: Sequence[ChaosReport]) -> tuple[str, ...]:
-    """The headline for a seed set: something truly was cut off mid-write, somewhere in it."""
-    interrupted = sum(
+def prove_drops_targeted_in_flight_writes(reports: Sequence[ChaosReport]) -> tuple[str, ...]:
+    """Across a seed set, some drop was aimed at a backend observed in a write. No more than that.
+
+    The harness samples ``pg_stat_activity`` and terminates in one statement, but a sampled backend
+    can still commit before its termination lands, so this cannot say any write was really cut off.
+    Exact proof of recovery from a killed write lives in the deterministic tests, which park a
+    writer inside its transaction and kill it there:
+
+    - Unit of work, ``tests/integration/test_uow_postgres.py``, ``TestLostConnection``:
+      ``test_a_backend_killed_inside_commit_rolls_back_and_the_retry_applies`` and
+      ``test_with_retries_off_the_kill_surfaces_typed_and_nothing_is_applied``.
+    - Queue, ``tests/integration/test_queue_postgres.py``, ``TestDroppedConnection``:
+      ``test_fenced_write_surfaces_typed_and_the_pool_recovers`` and
+      ``test_claim_transaction_surfaces_typed_and_rolls_back``.
+    """
+    targeted = any(
         backend.query_class is QueryClass.WRITE
         for report in reports
         for drop in report.drops
         for backend in drop.backends
     )
-    if interrupted:
+    if targeted:
         return ()
-    return (f"{len(reports)} chaos runs interrupted no write operation, so they prove no recovery",)
+    return (f"{len(reports)} chaos runs aimed no drop at a backend observed in a write",)
 
 
 def verdict_message(seed: int, problems: Sequence[str], log: str = "") -> str:

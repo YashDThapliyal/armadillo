@@ -280,7 +280,13 @@ class World:
         config: OrchestratorConfig = CONFIG,
         stores: OrchestratorStores | None = None,
     ) -> Orchestrator:
-        return Orchestrator(self.scenario, stores or self.stores, config, sleep=polls or Polls())
+        return Orchestrator(
+            self.scenario,
+            stores or self.stores,
+            config,
+            sleep=polls or Polls(),
+            clock=lambda: self.clock().timestamp(),
+        )
 
     async def seeded(self, polls: Polls | None = None) -> Orchestrator:
         orchestrator = self.orchestrator(polls)

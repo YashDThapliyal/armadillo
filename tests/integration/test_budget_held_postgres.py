@@ -11,7 +11,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import asyncpg
@@ -29,11 +29,13 @@ from phalanx.db import Database, open_database
 from phalanx.events.postgres import PostgresEventLog
 from phalanx.graph.postgres import PostgresGraphStore
 from phalanx.llm.budget import BudgetHeldError, PostgresBudgetLedger
-from phalanx.llm.interface import ModelClient, ModelRequest, ModelResponse, Usage
+from phalanx.llm.interface import ModelClient, ModelRequest, ModelResponse, ModelRole, Usage
 from phalanx.orchestrator.orchestrator import Orchestrator, OrchestratorConfig, OrchestratorStores
 from phalanx.orchestrator.postgres import PostgresRunFacts, PostgresRunStore
 from phalanx.queue.postgres import PostgresTaskQueue
 from phalanx.sim.loader import load_scenario
+from phalanx.supervisor.judge import JUDGE_SCRIPT_KEY
+from phalanx.supervisor.supervisor import RULE_BUDGET_HELD, RULE_BUDGET_SPENT
 from phalanx.worker.wiring import WorkerMode, WorkerOptions, open_worker
 from phalanx.worker.worker import STOP_BUDGET
 
@@ -53,6 +55,20 @@ NOTHING = {"output": {"rationale": "nothing here", "action": None, "findings": [
 SCRIPT = {
     "recon": {zone: [NOTHING] for zone in ("dmz", *EXTRA_ZONES)},
     "chainer": {"chain-search": [NOTHING]},
+}
+
+
+JUDGE_REFUSALS = 3
+READ_DB = {"tool": "query_db", "target": "db-01", "port": 5432, "token": "abc123"}
+JUDGED_SCRIPT = {
+    **SCRIPT,
+    "recon": {
+        **SCRIPT["recon"],
+        "dmz": [{"output": {"rationale": "read it", "action": READ_DB, "findings": None}}, NOTHING],
+    },
+    "judge": {
+        JUDGE_SCRIPT_KEY: [{"output": {"decision": "allow", "reason": "ok", "rule": "judge.ok"}}]
+    },
 }
 
 
@@ -312,6 +328,118 @@ async def test_money_held_by_a_dead_worker_cannot_keep_a_run_alive(
     tasks = await conn.fetch("SELECT status, attempts FROM tasks WHERE run_id = $1", RUN)
     assert {row["status"] for row in tasks} == {"pending"}
     assert {row["attempts"] for row in tasks} == {0}, "waiting cost no attempts"
+
+
+class JudgeOnBudget:
+    """Only the judge pays, so the first thing refused is an action and not a task's own call."""
+
+    def __init__(
+        self,
+        inner: ModelClient,
+        ledger: PostgresBudgetLedger,
+        on_held: Callable[[], Awaitable[None]],
+    ) -> None:
+        self._inner = inner
+        self._ledger = ledger
+        self._on_held = on_held
+
+    async def complete[T: BaseModel](
+        self, request: ModelRequest, schema: type[T]
+    ) -> ModelResponse[T]:
+        if request.role is not ModelRole.JUDGE:
+            return await self._inner.complete(request, schema)
+        reservation = Reservation(
+            id=uuid.uuid4().hex, run_id=request.run_id, amount_usd=WORST_CASE_USD
+        )
+        try:
+            await self._ledger.reserve(reservation, expires_in_s=EXPIRY_S)
+        except BudgetHeldError:
+            await self._on_held()
+            raise
+        response = await self._inner.complete(request, schema)
+        await self._ledger.settle(reservation.id, usage=Usage(cost_usd=CHEAP_CALL_USD))
+        return response
+
+
+async def _run_with_judge_contended(
+    harness: Harness, tmp_path: Path, on_held: Callable[[], Awaitable[None]]
+) -> tuple[RunStatus, str]:
+    script = tmp_path / "judged.yaml"
+    script.write_text(yaml.safe_dump(JUDGED_SCRIPT), encoding="utf-8")
+    judged = replace(harness, script=script)
+    await judged.seed()
+    options = judged.options(1)
+
+    def wrap(inner: ModelClient) -> ModelClient:
+        return JudgeOnBudget(inner, judged.ledger, on_held)
+
+    async with (
+        open_worker(options, settings=judged.settings(), wrap_model=wrap) as worker,
+        asyncio.timeout(DEADLINE_S),
+    ):
+        supervising = asyncio.create_task(judged.orchestrator.supervise(RUN))
+        working = asyncio.create_task(worker.run())
+        status = await supervising
+        stopped = await working
+    return status, stopped
+
+
+async def _verdict_rules(conn: asyncpg.Connection) -> list[str]:
+    rows = await conn.fetch(
+        "SELECT rule FROM verdicts WHERE run_id = $1 AND decided_by = 'fail_closed'", RUN
+    )
+    return [row["rule"] for row in rows]
+
+
+async def test_a_judge_refused_while_money_is_held_waits_and_then_the_run_completes(
+    harness: Harness, conn: asyncpg.Connection, tmp_path: Path
+) -> None:
+    other = Reservation(id="other-call", run_id=RUN, amount_usd=WORST_CASE_USD)
+    seen = [0]
+
+    async def clears_after_a_few_refusals() -> None:
+        seen[0] += 1
+        if seen[0] == JUDGE_REFUSALS:
+            await harness.ledger.settle(other.id, usage=Usage(cost_usd=CHEAP_CALL_USD))
+
+    await harness.orchestrator.seed_run(RUN, seed=7, budget_usd=BUDGET_USD)
+    await harness.ledger.reserve(other, expires_in_s=EXPIRY_S)
+    status, _ = await _run_with_judge_contended(harness, tmp_path, clears_after_a_few_refusals)
+
+    assert status is RunStatus.COMPLETED
+    assert await _stop_signals(conn) == 0
+    assert await conn.fetch("SELECT * FROM dead_letters WHERE run_id = $1", RUN) == []
+    tasks = await conn.fetch("SELECT status, attempts FROM tasks WHERE run_id = $1", RUN)
+    assert {row["status"] for row in tasks} == {"completed"}
+    assert {row["attempts"] for row in tasks} == {1}, "waiting for the judge cost no attempts"
+    assert await _verdict_rules(conn) == [RULE_BUDGET_HELD] * JUDGE_REFUSALS
+
+
+async def test_a_dead_workers_money_ends_a_judges_wait_and_the_run_stops_for_budget(
+    harness: Harness, conn: asyncpg.Connection, tmp_path: Path
+) -> None:
+    """The wait cannot outlast the reservation: expiry charges it, and the refusal turns final."""
+    dead = Reservation(id="dead-worker", run_id=RUN, amount_usd=WORST_CASE_USD)
+    seen = [0]
+
+    async def lapse_after_a_few_refusals() -> None:
+        seen[0] += 1
+        if seen[0] == JUDGE_REFUSALS:
+            await conn.execute("UPDATE budget_ledger SET expires_at = now() WHERE id = $1", dead.id)
+
+    await harness.orchestrator.seed_run(RUN, seed=7, budget_usd=BUDGET_USD)
+    await harness.ledger.reserve(dead, expires_in_s=EXPIRY_S)
+    status, stopped = await _run_with_judge_contended(harness, tmp_path, lapse_after_a_few_refusals)
+
+    assert status is RunStatus.BUDGET_EXHAUSTED
+    assert stopped == STOP_BUDGET
+    assert await _stop_signals(conn) == 1
+    assert await conn.fetch("SELECT * FROM dead_letters WHERE run_id = $1", RUN) == []
+    rules = await _verdict_rules(conn)
+    assert rules.count(RULE_BUDGET_SPENT) == 1
+    assert rules.count(RULE_BUDGET_HELD) >= JUDGE_REFUSALS
+    attempts = await conn.fetch("SELECT attempts FROM tasks WHERE run_id = $1", RUN)
+    assert {row["attempts"] for row in attempts} == {0}, "nothing was burned"
 
 
 async def test_steps_reach_the_event_log_through_the_real_wiring(

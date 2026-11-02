@@ -29,8 +29,8 @@ from swarm_rig import (
 from phalanx.chaos.evidence import (
     check_exactly_once,
     compare_runs,
+    prove_drops_targeted_in_flight_writes,
     prove_faults_fired,
-    prove_writes_were_interrupted,
     verdict_message,
 )
 from phalanx.chaos.harness import (
@@ -200,10 +200,10 @@ class TestEveryFaultReallyFired:
         assert case.bystander_survived
 
 
-def test_the_seed_set_interrupted_real_writes(case_for: CaseFor) -> None:
+def test_the_seed_set_aimed_drops_at_backends_observed_writing(case_for: CaseFor) -> None:
     """Asked of the whole set, so it holds however many seeds this run was given."""
     reports = tuple(case_for(seed).report for seed in _seeds())
-    assert prove_writes_were_interrupted(reports) == ()
+    assert prove_drops_targeted_in_flight_writes(reports) == ()
 
 
 class TestNoWorkLostOrDuplicated:
