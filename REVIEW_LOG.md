@@ -89,3 +89,15 @@ Findings: critical 0, major 2, minor 0.
 | --- | --- | --- |
 | Major | `core/types.py`: a deny verdict could carry capability grants | Fixed by removal. `GatedOutcome` no longer holds grants. Trusted code reads them through `ExecutionLog.for_attempt`, where a denied call has no record. |
 | Major | `core/types.py`: `dict(gated)` still exposed ground truth despite field exclusion | Fixed by removal. A test pins the exact field set of `GatedOutcome` and `ToolResult`, so there is no place to hold the answer key. |
+
+## Phase 1 round 1 (source diff; tests read from the repository)
+
+Findings: critical 0, major 4, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `llm/router.py`: reservations are estimates, because overhead per message is not counted | Fix dispatched. |
+| Major | `llm/router.py`: rate limits are per process, so N workers multiply the limit | Fix dispatched, using an explicit per-process share. Circuit breakers stay per process. Justification: each process finds a failing provider within a few calls and backs off on its own, and sharing them needs new schema with no safety gain. |
+| Major | `llm/client.py`: HTTP calls have inactivity timeouts but no total deadline | Fix dispatched. |
+| Major | `core/chains.py`: returns only irredundant chains in one canonical order, not every valid sequence | Disagree. Justification: this is a deliberate definition, documented in the module. Padding a chain with unrelated steps or reordering independent steps does not describe a different attack path. Counting them would make enumeration explode and would make the recall metric meaningless. `is_valid_chain` answers the broader question for any given sequence. |
+| Minor | `uow/memory.py`: the fake accepts one ID for two identities, which Postgres rejects | Fix dispatched, with a contract test. |
