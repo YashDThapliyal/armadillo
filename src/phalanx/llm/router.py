@@ -4,6 +4,10 @@ Every HTTP attempt, whether a first try, a retry, or a re-prompt, goes through `
 which sits between ``StructuredClient`` and the real adapter. So each attempt is reserved before it
 is sent and settled after, and ``StructuredClient`` needs no knowledge of budgets.
 
+Reservation is measured from the request body the adapter would send, at one byte per token, plus
+a positive framing margin. Residual: providers do not publish how they frame a request into tokens,
+so the margin is conservative rather than proven.
+
 A refusal is the model's answer, not a provider fault. It is settled at what it cost and raised to
 the caller: never retried, never sent to another provider.
 """
@@ -12,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import json
 import logging
 import math
 import random
@@ -51,7 +54,6 @@ from phalanx.llm.client import (
     ModelRefusedError,
     ProviderAdapter,
     StructuredClient,
-    strict_schema,
 )
 from phalanx.llm.interface import (
     BudgetLedger,
@@ -127,8 +129,9 @@ class AccountingConfig(Frozen):
     # One byte per token is the only figure that bounds what a byte-based tokenizer can produce.
     # Anything above 1 would under-reserve some prompts, so a config cannot ask for it.
     input_bytes_per_token: int = Field(ge=1, le=1)
-    request_overhead_tokens: int = Field(ge=0)
-    message_overhead_tokens: int = Field(ge=0)
+    # Added to the measured request body for what the provider counts that the body does not show.
+    # Positive: a zero margin would claim the body's bytes are the provider's exact count.
+    framing_margin_tokens: int = Field(ge=1)
 
 
 class RoutingConfig(Frozen):
@@ -344,6 +347,18 @@ class _MeteredAdapter:
     def model(self) -> str:
         return self._adapter.model
 
+    def build_body(
+        self,
+        *,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> bytes:
+        return self._adapter.build_body(
+            system=system, messages=messages, schema=schema, max_output_tokens=max_output_tokens
+        )
+
     async def send(
         self,
         *,
@@ -380,19 +395,19 @@ class _MeteredAdapter:
         schema: Mapping[str, Any],
         max_output_tokens: int,
     ) -> Decimal:
-        """An upper bound on one attempt's cost, as long as the configured overheads cover the
-        provider's framing: every byte of the prompt as sent, the framing around each turn, and
-        the framing around the request. The system prompt is one more turn, and it is counted even
-        when empty because an adapter can add instructions to it.
+        """An upper bound on one attempt's cost: the adapter's exact request body at the configured
+        bytes per token, a framing margin, and the output limit.
+
+        The body is what the adapter will send, including text it adds itself, so a re-prompt's
+        larger body is measured when that re-prompt is reserved.
         """
+        body = self._adapter.build_body(
+            system=system, messages=messages, schema=schema, max_output_tokens=max_output_tokens
+        )
         accounting = self._shared.accounting
-        wire_schema = json.dumps(strict_schema(schema))
-        texts = (system, wire_schema, *(message.content for message in messages))
-        prompt_bytes = sum(len(text.encode("utf-8")) for text in texts)
         input_tokens = (
-            math.ceil(prompt_bytes / accounting.input_bytes_per_token)
-            + accounting.request_overhead_tokens
-            + accounting.message_overhead_tokens * (len(messages) + 1)
+            math.ceil(len(body) / accounting.input_bytes_per_token)
+            + accounting.framing_margin_tokens
         )
         return to_ledger_usd(
             self._price.cost_usd(input_tokens=input_tokens, output_tokens=max_output_tokens)

@@ -60,6 +60,16 @@ class FakeAdapter:
     def model(self) -> str:
         return MODEL
 
+    def build_body(
+        self,
+        *,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> bytes:
+        return b"{}"
+
     async def send(
         self,
         *,
@@ -404,7 +414,7 @@ async def test_every_request_carries_the_supplied_timeout() -> None:
             provider=Provider.OPENAI,
             url="https://example.test/x",
             headers={},
-            body={},
+            body=b"{}",
             http_timeout=httpx.Timeout(3.0, connect=1.5),
             deadline_s=DEADLINE_S,
             api_key=SecretStr("k"),
@@ -428,7 +438,7 @@ async def test_cancellation_propagates_out_of_a_call_in_flight() -> None:
                 provider=Provider.OPENAI,
                 url="https://example.test/x",
                 headers={},
-                body={},
+                body=b"{}",
                 http_timeout=TIMEOUT,
                 deadline_s=DEADLINE_S,
                 api_key=SecretStr("k"),
