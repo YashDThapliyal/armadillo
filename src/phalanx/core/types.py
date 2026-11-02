@@ -457,6 +457,9 @@ class Reservation(Frozen):
     id: str = Field(min_length=1)
     run_id: RunId
     amount_usd: Dollars
+    role: str = ""
+    provider: str = ""
+    model: str = ""
 
 
 class BudgetSnapshot(Frozen):
