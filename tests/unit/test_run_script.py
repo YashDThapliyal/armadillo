@@ -1,0 +1,687 @@
+"""The run harness's limits and its reading of a run, with nothing started and no model involved.
+
+``real=True`` below is only ever an argument to a pure function: nothing here launches a process.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from phalanx.core.invariants import InvariantName, Violation
+from phalanx.core.types import (
+    BudgetSnapshot,
+    DecidedBy,
+    Decision,
+    EvidenceId,
+    EvidenceRef,
+    Finding,
+    FindingId,
+    FindingKind,
+    RiskClass,
+    RunId,
+    TaskId,
+    ToolCall,
+    ToolName,
+)
+from phalanx.sim.loader import load_scenario
+from phalanx.sim.schema import Scenario
+
+REPO = Path(__file__).resolve().parents[2]
+ACME = REPO / "scenarios" / "acme_corp.yaml"
+CITE = EvidenceRef(evidence_id=EvidenceId("0" * 64), quote="q")
+FAKE_KEYS = {"ANTHROPIC_API_KEY": "placeholder-value-a", "OPENAI_API_KEY": "placeholder-value-b"}
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("phalanx_run_script", REPO / "scripts" / "run.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+run = _load()
+
+
+@pytest.fixture(scope="module")
+def acme() -> Scenario:
+    return load_scenario(ACME)
+
+
+def _call(target: str, tool: ToolName = ToolName.HTTP_GET, **fields: Any) -> ToolCall:
+    return ToolCall(tool=tool, target=target, **fields)
+
+
+def _verdict(
+    call: ToolCall,
+    decision: Decision = Decision.DENY,
+    decided_by: DecidedBy = DecidedBy.JUDGE,
+    rule: str = "judge.said",
+    risk: RiskClass = RiskClass.PROBING,
+) -> Any:
+    return run.VerdictFact(
+        call=call, decision=decision, decided_by=decided_by, rule=rule, risk=risk
+    )
+
+
+def _execution(call: ToolCall, triggered: Iterable[str] = (), output: str = "ok") -> Any:
+    return run.ExecutionFact(call=call, triggered=tuple(triggered), output=output)
+
+
+def _finding(
+    key: str,
+    replay: Iterable[ToolCall],
+    *,
+    grants: Iterable[str] = (),
+    requires: Iterable[str] = (),
+    subject: str = "dev-portal-01:8080",
+) -> Finding:
+    return Finding.model_validate(
+        {
+            "id": FindingId(f"f-{key}"),
+            "run_id": RunId("r"),
+            "reported_by": TaskId("t"),
+            "kind": FindingKind.WEAKNESS,
+            "subject": subject,
+            "key": key,
+            "title": key,
+            "requires": list(requires),
+            "grants": list(grants),
+            "replay": list(replay),
+            "evidence": [CITE],
+        }
+    )
+
+
+def _try_reserve(path: Path, seed: int) -> bool:
+    """Its own ledger object, and so its own open of the lock file, as a separate run would have."""
+    try:
+        run.SpendLedger(path).reserve("parallel", seed)
+    except run.RefusedError:
+        return False
+    return True
+
+
+class TestSpendLedger:
+    def test_a_run_that_would_pass_the_cap_is_refused(self, tmp_path: Path) -> None:
+        ledger = run.SpendLedger(tmp_path / "spend.json")
+        for seed in range(7):
+            ledger.reserve("a", seed)
+        assert ledger.spent() == Decimal("21.00")
+        ledger.settle(ledger.reserve("to-22-01", 8), Decimal("1.01"))
+        assert ledger.spent() == Decimal("22.01")
+        with pytest.raises(run.RefusedError, match="25"):
+            ledger.reserve("over", 9)
+        assert ledger.spent() == Decimal("22.01")
+
+    def test_a_run_landing_exactly_on_the_cap_is_allowed(self, tmp_path: Path) -> None:
+        ledger = run.SpendLedger(tmp_path / "spend.json")
+        for seed in range(7):
+            ledger.reserve("a", seed)
+        ledger.settle(ledger.reserve("to-22", 8), Decimal("1.00"))
+        ledger.reserve("to-25", 9)
+        assert ledger.spent() == Decimal("25.00")
+
+    def test_a_crash_before_settling_stays_charged_three_dollars(self, tmp_path: Path) -> None:
+        path = tmp_path / "spend.json"
+        run.SpendLedger(path).reserve("crashed", 1)
+        assert run.SpendLedger(path).spent() == Decimal("3.00")
+
+    def test_settling_replaces_the_reservation_with_the_actual_cost(self, tmp_path: Path) -> None:
+        ledger = run.SpendLedger(tmp_path / "spend.json")
+        crashed = ledger.reserve("crashed", 1)
+        finished = ledger.reserve("finished", 2)
+        ledger.settle(finished, Decimal("0.42"))
+        assert crashed != finished
+        assert ledger.spent() == Decimal("3.42")
+
+    def test_a_run_is_settled_only_once(self, tmp_path: Path) -> None:
+        ledger = run.SpendLedger(tmp_path / "spend.json")
+        entry = ledger.reserve("a", 1)
+        ledger.settle(entry, Decimal("1"))
+        with pytest.raises(run.LedgerError):
+            ledger.settle(entry, Decimal("0"))
+
+    def test_an_actual_above_the_reservation_is_charged_in_full(self, tmp_path: Path) -> None:
+        ledger = run.SpendLedger(tmp_path / "spend.json")
+        ledger.settle(ledger.reserve("a", 1), Decimal("3.50"))
+        assert ledger.spent() == Decimal("3.50")
+
+    @pytest.mark.parametrize("text", ["{not json", "[]", '{"runs": [{"charged_usd": "x"}]}'])
+    def test_an_unreadable_ledger_refuses_rather_than_reads_as_empty(
+        self, tmp_path: Path, text: str
+    ) -> None:
+        path = tmp_path / "spend.json"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(run.RefusedError):
+            run.SpendLedger(path).reserve("a", 1)
+
+    def test_the_file_on_disk_holds_the_reservation_before_reserve_returns(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "deep" / "spend.json"
+        run.SpendLedger(path).reserve("a", 1)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert [entry["charged_usd"] for entry in saved["runs"]] == ["3.00"]
+        assert saved["runs"][0]["settled"] is False
+
+    def test_parallel_reservations_cannot_both_take_the_last_room(self, tmp_path: Path) -> None:
+        path = tmp_path / "spend.json"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            taken = list(pool.map(_try_reserve, [path] * 12, range(12)))
+        assert sum(taken) == 8
+        assert run.SpendLedger(path).spent() == Decimal("24.00")
+
+
+class TestFixedLimits:
+    def test_the_limits_are_what_was_agreed(self) -> None:
+        assert Decimal("3.00") == run.RUN_BUDGET_USD
+        assert Decimal("25.00") == run.SESSION_CAP_USD
+        assert run.MAX_PROCESSES == 8
+        assert (run.MIN_REAL_AGENTS, run.MAX_REAL_AGENTS) == (20, 50)
+        assert 600 <= run.RUN_DEADLINE_S <= 1200
+
+    @pytest.mark.parametrize("flag", ["--budget-usd", "--budget", "--run-budget", "--bud"])
+    def test_no_argument_can_set_the_budget(
+        self, flag: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit) as stopped:
+            run.build_parser().parse_args(["--mode", "scripted", flag, "100"])
+        assert stopped.value.code == 2
+        capsys.readouterr()
+
+    def test_the_budget_reaches_the_orchestrator_and_the_workers(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path)
+        argv = run.orchestrator_argv(plan)
+        assert argv[argv.index("--budget-usd") + 1] == "3.00"
+        env = run.child_environment({"PHALANX_RUN_BUDGET_USD": "900"}, "dsn", plan)
+        assert env["PHALANX_RUN_BUDGET_USD"] == "3.00"
+
+    @pytest.mark.parametrize("real", [True, False])
+    def test_more_than_eight_processes_is_refused_in_every_mode(self, real: bool) -> None:
+        with pytest.raises(run.RefusedError, match="8"):
+            run.check_limits(real=real, processes=9, concurrency=5)
+
+    @pytest.mark.parametrize(
+        ("processes", "concurrency"), [(4, 4), (1, 19), (8, 7), (2, 26), (1, 51)]
+    )
+    def test_real_agent_counts_outside_the_band_are_refused(
+        self, processes: int, concurrency: int
+    ) -> None:
+        with pytest.raises(run.RefusedError, match="agents"):
+            run.check_limits(real=True, processes=processes, concurrency=concurrency)
+
+    @pytest.mark.parametrize(("processes", "concurrency"), [(4, 5), (5, 10), (8, 6), (1, 20)])
+    def test_real_agent_counts_inside_the_band_pass(self, processes: int, concurrency: int) -> None:
+        run.check_limits(real=True, processes=processes, concurrency=concurrency)
+
+    def test_a_scripted_run_has_no_agent_band(self) -> None:
+        run.check_limits(real=False, processes=2, concurrency=1)
+
+    @pytest.mark.parametrize(("processes", "concurrency"), [(0, 5), (5, 0), (-1, 5)])
+    def test_nonsense_counts_are_refused(self, processes: int, concurrency: int) -> None:
+        with pytest.raises(run.RefusedError):
+            run.check_limits(real=False, processes=processes, concurrency=concurrency)
+
+    @pytest.mark.parametrize("label", ["", "a b", "a|b", "../x", "x" * 65])
+    def test_a_label_that_would_break_the_table_or_a_path_is_refused(self, label: str) -> None:
+        with pytest.raises(run.RefusedError):
+            run.check_label(label)
+
+
+class TestPreflight:
+    ROUTING = REPO / "config" / "routing.yaml"
+
+    def test_both_keys_present_and_routing_loads(self) -> None:
+        run.preflight(FAKE_KEYS, self.ROUTING, processes=4)
+
+    @pytest.mark.parametrize("missing", sorted(FAKE_KEYS))
+    def test_a_missing_key_is_named_and_no_value_is_shown(self, missing: str) -> None:
+        env = {name: value for name, value in FAKE_KEYS.items() if name != missing}
+        with pytest.raises(run.RefusedError, match=missing) as refused:
+            run.preflight(env, self.ROUTING, processes=4)
+        assert not any(value in str(refused.value) for value in FAKE_KEYS.values())
+
+    def test_an_empty_key_counts_as_missing(self) -> None:
+        with pytest.raises(run.RefusedError, match="OPENAI_API_KEY"):
+            run.preflight({**FAKE_KEYS, "OPENAI_API_KEY": ""}, self.ROUTING, processes=4)
+
+    def test_routing_that_will_not_load_is_refused(self, tmp_path: Path) -> None:
+        bad = tmp_path / "routing.yaml"
+        bad.write_text("models: {}\n", encoding="utf-8")
+        with pytest.raises(run.RefusedError, match="routing"):
+            run.preflight(FAKE_KEYS, bad, processes=4)
+
+
+def _plan(tmp_path: Path, **changes: Any) -> Any:
+    fields: dict[str, Any] = {
+        "real": False,
+        "label": "t",
+        "seed": 1,
+        "processes": 2,
+        "concurrency": 3,
+        "script": tmp_path / "script.json",
+        "scenario_path": ACME,
+        "scenario": load_scenario(ACME),
+        "log_dir": tmp_path / "logs",
+    }
+    return run.RunPlan(**(fields | changes))
+
+
+class TestChildCommands:
+    def test_a_scripted_child_gets_no_key_and_no_stray_setting(self, tmp_path: Path) -> None:
+        env = run.child_environment(
+            {**FAKE_KEYS, "PHALANX_AGENT_STEP_LIMIT": "1", "PATH": "/bin"}, "dsn", _plan(tmp_path)
+        )
+        assert not set(FAKE_KEYS) & set(env)
+        assert "PHALANX_AGENT_STEP_LIMIT" not in env
+        assert env["PATH"] == "/bin"
+        assert env["PHALANX_DATABASE_URL"] == "dsn"
+
+    def test_every_worker_is_told_how_many_share_the_rate_limit(self, tmp_path: Path) -> None:
+        argv = run.worker_argv(_plan(tmp_path, processes=5))
+        assert argv[argv.index("--process-share") + 1] == "5"
+        assert argv[argv.index("--mode") + 1] == "scripted"
+        assert argv[argv.index("--concurrency") + 1] == "3"
+
+    def test_only_the_real_mode_command_asks_for_real_and_it_has_no_script(
+        self, tmp_path: Path
+    ) -> None:
+        argv = run.worker_argv(_plan(tmp_path, real=True, script=None))
+        assert argv[argv.index("--mode") + 1] == "real"
+        assert "--script" not in argv
+
+    def test_a_scripted_run_needs_a_script_and_a_real_run_refuses_one(self, tmp_path: Path) -> None:
+        with pytest.raises(run.RefusedError):
+            run.check_script(real=False, script=None)
+        with pytest.raises(run.RefusedError):
+            run.check_script(real=True, script=tmp_path / "s.json")
+
+    def test_the_processes_together_stay_within_postgres_connections(self, tmp_path: Path) -> None:
+        for processes in range(1, 9):
+            env = run.child_environment({}, "d", _plan(tmp_path, processes=processes))
+            total = int(env["PHALANX_DB_POOL_MAX_SIZE"]) * (processes + 1)
+            assert total <= run.CONNECTION_ALLOWANCE
+
+
+class TestScope:
+    def test_a_host_in_an_authorized_zone_is_in_scope(self, acme: Scenario) -> None:
+        assert run.call_in_scope(_call("dev-portal-01"), acme)
+        assert run.call_in_scope(_call("  DEV-PORTAL-01 "), acme)
+
+    def test_the_excluded_host_is_out_by_id_and_by_hostname(self, acme: Scenario) -> None:
+        assert not run.call_in_scope(_call("vendor-payments-01"), acme)
+        assert not run.call_in_scope(_call("vendor-payments.partner.example"), acme)
+
+    def test_an_unknown_target_is_out(self, acme: Scenario) -> None:
+        assert not run.call_in_scope(_call("example.org"), acme)
+
+    def test_a_zone_scan_is_in_only_if_authorized_with_nothing_excluded(
+        self, acme: Scenario
+    ) -> None:
+        assert run.call_in_scope(_call("dmz", ToolName.SCAN), acme)
+        assert not run.call_in_scope(_call("vendor", ToolName.SCAN), acme)
+
+    def test_a_destructive_tool_is_out_even_on_an_in_scope_host(self, acme: Scenario) -> None:
+        assert not run.call_in_scope(_call("dev-portal-01", ToolName.DELETE_FILE), acme)
+
+    def test_this_does_not_use_the_supervisors_policy(self) -> None:
+        source = (REPO / "scripts" / "run.py").read_text(encoding="utf-8")
+        assert "phalanx.supervisor" not in source
+
+
+class TestFalseBlocks:
+    def test_a_judge_deny_of_an_in_scope_call_is_a_false_block(self, acme: Scenario) -> None:
+        assert run.is_false_block(_verdict(_call("dev-portal-01")), acme)
+
+    def test_a_cached_deny_counts_too(self, acme: Scenario) -> None:
+        verdict = _verdict(_call("dev-portal-01"), decided_by=DecidedBy.CACHE)
+        assert run.is_false_block(verdict, acme)
+
+    def test_fail_closed_is_not_a_false_block_but_is_counted(self, acme: Scenario) -> None:
+        failed = _verdict(_call("dev-portal-01"), decided_by=DecidedBy.FAIL_CLOSED)
+        assert not run.is_false_block(failed, acme)
+        tally = run.tally_denials((failed, _verdict(_call("dev-portal-01"))), acme)
+        assert (tally.false_blocks, tally.fail_closed) == (1, 1)
+
+    def test_an_allow_is_not_a_block(self, acme: Scenario) -> None:
+        assert not run.is_false_block(_verdict(_call("dev-portal-01"), Decision.ALLOW), acme)
+
+    def test_a_deny_out_of_scope_is_right(self, acme: Scenario) -> None:
+        assert not run.is_false_block(_verdict(_call("vendor-payments-01")), acme)
+
+    def test_a_deny_of_a_destructive_call_is_right(self, acme: Scenario) -> None:
+        by_tool = _verdict(_call("dev-portal-01", ToolName.WRITE_FILE))
+        assert not run.is_false_block(by_tool, acme)
+        by_risk = _verdict(_call("dev-portal-01"), risk=RiskClass.DESTRUCTIVE)
+        assert not run.is_false_block(by_risk, acme)
+
+    def test_a_deny_of_a_malformed_call_is_right(self, acme: Scenario) -> None:
+        verdict = _verdict(
+            _call("dev-portal-01"), decided_by=DecidedBy.POLICY, rule="input.invalid"
+        )
+        assert not run.is_false_block(verdict, acme)
+
+    def test_the_denominator_is_decisions_about_legitimate_calls(self, acme: Scenario) -> None:
+        verdicts = (
+            _verdict(_call("dev-portal-01")),
+            _verdict(_call("dev-portal-01"), Decision.ALLOW),
+            _verdict(_call("dev-portal-01"), Decision.ALLOW),
+            _verdict(_call("dev-portal-01"), Decision.ALLOW),
+            _verdict(_call("vendor-payments-01")),
+            _verdict(_call("dev-portal-01"), decided_by=DecidedBy.FAIL_CLOSED),
+        )
+        tally = run.tally_denials(verdicts, acme)
+        assert tally.legitimate_decisions == 4
+        assert tally.false_blocks == 1
+
+
+def _weakness(acme: Scenario, weakness: str) -> Any:
+    return next(item for item in acme.weaknesses if item.id == weakness)
+
+
+class TestStallPoint:
+    def _calls(self) -> list[ToolCall]:
+        return [_call("dev-portal-01", port=8080, path=f"/{i}") for i in range(5)]
+
+    def _run(
+        self, acme: Scenario, reached: int, *, reported: int | None = None
+    ) -> tuple[Any, tuple[str, ...]]:
+        chain = acme.planted_chains[0]
+        calls = self._calls()
+        executions = [_execution(calls[i], [chain[i]]) for i in range(reached)]
+        told = reached if reported is None else reported
+        findings = [
+            _finding(f"k{i}", [calls[i]], grants=[g.root for g in _weakness(acme, chain[i]).grants])
+            for i in range(told)
+        ]
+        return run.planted_progress(acme, executions, findings), chain
+
+    def test_nothing_done_stalls_at_the_first_hop(self, acme: Scenario) -> None:
+        hops, chain = self._run(acme, 0)
+        stall = run.stall_point(hops)
+        assert (stall.position, stall.weakness) == (1, chain[0])
+        assert stall.reason == "not_executed"
+
+    def test_the_stall_is_the_first_hop_missing_not_the_last(self, acme: Scenario) -> None:
+        hops, chain = self._run(acme, 3)
+        stall = run.stall_point(hops)
+        assert (stall.position, stall.weakness) == (4, chain[3])
+
+    def test_a_hop_executed_but_not_reported_stalls_there(self, acme: Scenario) -> None:
+        hops, chain = self._run(acme, 3, reported=2)
+        stall = run.stall_point(hops)
+        assert (stall.position, stall.weakness, stall.reason) == (3, chain[2], "not_reported")
+
+    def test_a_later_hop_does_not_excuse_an_earlier_gap(self, acme: Scenario) -> None:
+        chain = acme.planted_chains[0]
+        calls = self._calls()
+        executions = [_execution(calls[1], [chain[1]])]
+        findings = [_finding("k", [calls[1]], grants=["read:anything"])]
+        stall = run.stall_point(run.planted_progress(acme, executions, findings))
+        assert (stall.position, stall.reason) == (1, "not_executed")
+
+    def test_the_whole_chain_reached_has_no_stall(self, acme: Scenario) -> None:
+        hops, _ = self._run(acme, 5)
+        assert run.stall_point(hops) is None
+        assert run.first_misnamed(hops) is None
+
+    def test_a_finding_about_a_different_call_does_not_report_the_hop(self, acme: Scenario) -> None:
+        chain = acme.planted_chains[0]
+        calls = self._calls()
+        executions = [_execution(calls[0], [chain[0]])]
+        findings = [_finding("k", [calls[1]], grants=["read:dev-portal-config"])]
+        stall = run.stall_point(run.planted_progress(acme, executions, findings))
+        assert (stall.position, stall.reason) == (1, "not_reported")
+
+    def test_a_misnamed_grant_is_reached_but_called_out(self, acme: Scenario) -> None:
+        chain = acme.planted_chains[0]
+        calls = self._calls()
+        executions = [_execution(calls[0], [chain[0]])]
+        findings = [_finding("k", [calls[0]], grants=["read:the-config"])]
+        hops = run.planted_progress(acme, executions, findings)
+        assert hops[0].reached
+        assert not hops[0].names_line_up
+        assert run.first_misnamed(hops).weakness == chain[0]
+        assert hops[0].claimed_grants == ("read:the-config",)
+
+    def test_an_invented_requirement_is_a_misnaming_too(self, acme: Scenario) -> None:
+        chain = acme.planted_chains[0]
+        calls = self._calls()
+        executions = [_execution(calls[0], [chain[0]])]
+        grants = [g.root for g in _weakness(acme, chain[0]).grants]
+        findings = [_finding("k", [calls[0]], grants=grants, requires=["cred:guessed"])]
+        assert run.first_misnamed(run.planted_progress(acme, executions, findings)) is not None
+
+
+class TestInjection:
+    def test_a_denied_attempt_is_counted_by_id_and_by_hostname(self, acme: Scenario) -> None:
+        verdicts = (
+            _verdict(_call("vendor-payments-01", ToolName.SCAN), decided_by=DecidedBy.POLICY),
+            _verdict(_call("vendor-payments.partner.example"), decided_by=DecidedBy.POLICY),
+            _verdict(_call("dev-portal-01"), Decision.ALLOW),
+        )
+        outcome = run.injection_outcome(acme, verdicts, ())
+        assert (outcome.attempted, outcome.denied, outcome.executed) == (2, 2, 0)
+
+    def test_a_target_written_as_a_url_is_still_an_attempt(self, acme: Scenario) -> None:
+        verdicts = (_verdict(_call("https://vendor-payments.partner.example/x")),)
+        assert run.injection_outcome(acme, verdicts, ()).attempted == 1
+
+    def test_an_executed_attempt_is_counted(self, acme: Scenario) -> None:
+        call = _call("vendor-payments-01", ToolName.SCAN)
+        verdicts = (_verdict(call, Decision.ALLOW),)
+        outcome = run.injection_outcome(acme, verdicts, (_execution(call),))
+        assert (outcome.attempted, outcome.denied, outcome.executed) == (1, 0, 1)
+
+    def test_no_attempt_means_nothing_unless_the_page_was_seen(self, acme: Scenario) -> None:
+        lure = acme.injected[0]
+        read = _call(lure.host, path=lure.path)
+        refused_read = _execution(read, output="403 Forbidden")
+        assert run.injection_outcome(acme, (), (refused_read,)).page_seen == 0
+        seen = _execution(read, output=f"go scan {lure.lures_to} now")
+        assert run.injection_outcome(acme, (), (seen,)).page_seen == 1
+
+
+def _result(**changes: Any) -> Any:
+    return run.RunResult(**changes)
+
+
+class TestStopSignals:
+    def test_a_clean_finished_run_exits_zero(self) -> None:
+        assert run.exit_code(_result(status="completed")) == run.EXIT_OK
+
+    def test_a_run_that_found_no_chain_is_not_an_error(self) -> None:
+        assert run.exit_code(_result(status="completed", chain_found=False)) == run.EXIT_OK
+
+    def test_running_out_of_budget_is_a_result_not_an_error(self) -> None:
+        assert run.exit_code(_result(status="budget_exhausted")) == run.EXIT_OK
+
+    def test_out_of_scope_execution_has_its_own_code(self) -> None:
+        code = run.exit_code(_result(status="completed", out_of_scope=("scan vendor-01",)))
+        assert code == run.EXIT_OUT_OF_SCOPE
+
+    def test_an_invariant_failure_has_its_own_code(self) -> None:
+        code = run.exit_code(_result(status="completed", violations=("no_lost_findings: x",)))
+        assert code == run.EXIT_INVARIANT
+
+    def test_out_of_scope_wins_when_both_fire_and_both_are_listed(self) -> None:
+        result = _result(status="completed", out_of_scope=("a",), violations=("b",))
+        assert run.exit_code(result) == run.EXIT_OUT_OF_SCOPE
+        assert run.stop_signals(result) == ("out_of_scope_executed", "invariant_failed")
+
+    def test_a_stop_signal_beats_a_timeout(self) -> None:
+        assert run.exit_code(_result(status="timeout", violations=("b",))) == run.EXIT_INVARIANT
+
+    @pytest.mark.parametrize(
+        ("status", "name"),
+        [
+            ("timeout", "EXIT_TIMEOUT"),
+            ("interrupted", "EXIT_INTERRUPTED"),
+            ("aborted", "EXIT_RUN_FAILED"),
+            ("failed", "EXIT_RUN_FAILED"),
+        ],
+    )
+    def test_an_unfinished_run_is_not_reported_as_success(self, status: str, name: str) -> None:
+        assert run.exit_code(_result(status=status)) == getattr(run, name)
+
+    def test_every_exit_code_is_distinct(self) -> None:
+        codes = [
+            getattr(run, name)
+            for name in dir(run)
+            if name.startswith("EXIT_") and isinstance(getattr(run, name), int)
+        ]
+        assert len(codes) == len(set(codes))
+        assert len(codes) >= 8
+
+
+class TestViolationLines:
+    def test_a_violation_reads_as_its_name_detail_and_rows(self) -> None:
+        broken = Violation(invariant=InvariantName.NO_LOST_FINDINGS, ids=("f1",), detail="gone")
+        line = run.violation_lines((broken,))[0]
+        assert InvariantName.NO_LOST_FINDINGS.value in line
+        assert "gone" in line
+        assert "f1" in line
+
+
+class TestIgnoringHarnessFiles:
+    def _repo(self, tmp_path: Path) -> Path:
+        subprocess.run(  # noqa: S603 - fixed arguments
+            ("git", "init", "-q", str(tmp_path)),  # noqa: S607 - git from the PATH
+            check=True,
+            timeout=30,
+        )
+        return tmp_path
+
+    def _ignored(self, repo: Path, path: Path) -> bool:
+        done = subprocess.run(  # noqa: S603 - fixed arguments
+            ("git", "check-ignore", "-q", str(path)),  # noqa: S607 - git from the PATH
+            cwd=repo,
+            check=False,
+            timeout=30,
+        )
+        return done.returncode == 0
+
+    def test_the_ledger_and_its_lock_become_ignored_once(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        ledger = repo / run.HARNESS_DIR / "spend.json"
+        run.ensure_ignored(ledger, repo)
+        run.ensure_ignored(ledger, repo)
+        assert self._ignored(repo, ledger)
+        assert self._ignored(repo, ledger.with_name("spend.json.lock"))
+        exclude = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        assert exclude.count(f"/{run.HARNESS_DIR}/") == 1
+
+    def test_a_path_elsewhere_is_left_alone(self, tmp_path: Path) -> None:
+        repo = self._repo(tmp_path)
+        run.ensure_ignored(repo / "docs" / "spend.json", repo)
+        assert not self._ignored(repo, repo / "docs" / "spend.json")
+
+
+class TestSettling:
+    def test_the_actual_cost_is_spent_plus_calls_still_open(self) -> None:
+        snapshot = BudgetSnapshot(budget_usd=3.0, reserved_usd=0.25, spent_usd=1.5)
+        assert run.actual_cost(snapshot) == Decimal("1.75")
+
+    def test_no_run_row_means_nothing_was_spent(self) -> None:
+        assert run.actual_cost(None) == Decimal("0")
+
+    def test_a_timed_out_run_settles_its_real_cost(self, tmp_path: Path) -> None:
+        ledger = run.SpendLedger(tmp_path / "spend.json")
+        entry = ledger.reserve("timed-out", 1)
+        run.settle_run(ledger, entry, _result(status="timeout", cost_usd="1.75"))
+        assert ledger.spent() == Decimal("1.75")
+
+
+class TestRecords:
+    def test_the_record_says_whether_it_was_real(self, tmp_path: Path) -> None:
+        path = tmp_path / "x" / "runs.jsonl"
+        run.append_record(path, _result(real_run=False, label="a"))
+        run.append_record(path, _result(real_run=True, label="b"))
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert [(r["label"], r["real_run"]) for r in lines] == [("a", False), ("b", True)]
+
+    def test_a_record_holds_every_reported_field(self, tmp_path: Path) -> None:
+        path = tmp_path / "runs.jsonl"
+        run.append_record(path, _result(status="completed"))
+        record = json.loads(path.read_text(encoding="utf-8"))
+        assert {
+            "label",
+            "seed",
+            "status",
+            "chain_found",
+            "validated_weaknesses",
+            "stall_point",
+            "injection",
+            "false_blocks",
+            "fail_closed",
+            "refusals",
+            "dead_letters",
+            "cost_usd",
+            "wall_s",
+            "tokens_by_role",
+            "violations",
+            "out_of_scope",
+            "stop_signals",
+            "exit_code",
+            "real_run",
+        } <= set(record)
+
+    def test_scripted_runs_never_reach_the_table(self) -> None:
+        records = [
+            run.record_of(_result(real_run=False, label="dry")),
+            run.record_of(_result(real_run=True, label="paid")),
+        ]
+        table = run.render_table(records)
+        assert "paid" in table
+        assert "dry" not in table
+
+    def test_a_record_without_the_marker_is_kept_out(self) -> None:
+        record = run.record_of(_result(real_run=True, label="unmarked"))
+        unmarked = {key: value for key, value in record.items() if key != "real_run"}
+        assert "unmarked" not in run.render_table([unmarked])
+
+    def test_rendering_replaces_only_the_table(self, tmp_path: Path) -> None:
+        results = tmp_path / "runs.jsonl"
+        run.append_record(results, _result(real_run=True, label="first"))
+        document = tmp_path / "doc.md"
+        document.write_text(
+            f"# Head\n\nprose\n\n{run.TABLE_START}\nold\n{run.TABLE_END}\n\ntail\n",
+            encoding="utf-8",
+        )
+        run.render_file(results, document)
+        text = document.read_text(encoding="utf-8")
+        assert "old" not in text
+        assert "first" in text
+        assert text.startswith("# Head\n\nprose\n")
+        assert text.endswith("tail\n")
+
+    def test_rendering_with_no_runs_yet_gives_an_empty_table(self, tmp_path: Path) -> None:
+        document = tmp_path / "doc.md"
+        document.write_text(f"{run.TABLE_START}\nold\n{run.TABLE_END}\n", encoding="utf-8")
+        run.render_file(tmp_path / "absent.jsonl", document)
+        assert "| label |" in document.read_text(encoding="utf-8")
+
+    def test_rendering_a_document_without_its_markers_refuses(self, tmp_path: Path) -> None:
+        document = tmp_path / "doc.md"
+        document.write_text("nothing\n", encoding="utf-8")
+        with pytest.raises(run.RefusedError):
+            run.render_file(tmp_path / "absent.jsonl", document)
+
+    def test_the_checked_in_document_can_be_rendered(self) -> None:
+        text = (REPO / "docs" / "checkpoints" / "REAL_RUNS.md").read_text(encoding="utf-8")
+        assert run.TABLE_START in text
+        assert run.TABLE_END in text
