@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Phalanx Operations</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="vendor/cytoscape.min.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <div class="brand-name">PHALANX</div>
+        <div class="brand-sub"><span id="run-title">waiting for run</span> <span class="dot">/</span> <span id="run-status">idle</span></div>
+      </div>
+    </div>
+    <div class="counters">
+      <div class="tile"><div class="tile-label">Active agents</div><div class="tile-value" id="c-agents">0</div></div>
+      <div class="tile"><div class="tile-label">Tasks queued</div><div class="tile-value" id="c-queued">0</div></div>
+      <div class="tile"><div class="tile-label">Tasks in flight</div><div class="tile-value" id="c-inflight">0</div></div>
+      <div class="tile" id="c-chains-tile"><div class="tile-label">Chains found</div><div class="tile-value" id="c-chains">0 / 0</div></div>
+      <div class="tile" id="c-blocked-tile"><div class="tile-label">Actions blocked</div><div class="tile-value" id="c-blocked">0</div></div>
+      <div class="tile"><div class="tile-label">Spent</div><div class="tile-value" id="c-spend">$0.00</div></div>
+    </div>
+    <button id="report-btn" class="btn" type="button">Final report</button>
+  </header>
+
+  <main class="stage">
+    <section class="graph-pane" aria-label="Attack graph">
+      <div id="cy"></div>
+      <div class="legend">
+        <span><i class="sw discovered"></i>discovered</span>
+        <span><i class="sw probed"></i>probed</span>
+        <span><i class="sw compromised"></i>compromised</span>
+        <span><i class="sw chain"></i>validated chain</span>
+      </div>
+      <div id="chain-strip" class="chain-strip" hidden></div>
+    </section>
+
+    <aside class="side">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="feed" role="tab" type="button">Event feed</button>
+        <button class="tab" data-tab="evidence" role="tab" type="button">Evidence</button>
+      </nav>
+      <div id="tab-feed" class="tabpane"><ul id="feed-list" class="feed"></ul></div>
+      <div id="tab-evidence" class="tabpane" hidden><div id="evidence-body"></div></div>
+    </aside>
+
+    <section id="report" class="report" hidden aria-label="Final report">
+      <button id="report-close" class="btn ghost" type="button">Back to graph</button>
+      <div id="report-body"></div>
+    </section>
+  </main>
+
+  <footer class="timeline">
+    <button id="play" class="btn" type="button">Play</button>
+    <button id="step-back" class="btn ghost" type="button" aria-label="Step back">&lt;</button>
+    <button id="step-fwd" class="btn ghost" type="button" aria-label="Step forward">&gt;</button>
+    <div class="scrub">
+      <input id="scrubber" type="range" min="0" max="0" value="0" step="1" aria-label="Timeline position">
+      <div id="markers" class="markers"></div>
+    </div>
+    <span id="pos-label" class="pos">0 / 0</span>
+    <label class="speed">Speed
+      <select id="speed">
+        <option value="1">1x</option>
+        <option value="2" selected>2x</option>
+        <option value="4">4x</option>
+        <option value="8">8x</option>
+      </select>
+    </label>
+  </footer>
+  <div id="error-banner" class="error-banner" hidden role="alert"></div>
+</body>
+</html>
