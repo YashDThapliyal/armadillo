@@ -118,12 +118,60 @@ def via_host_in_unauthorized_zone(data: dict[str, Any]) -> None:
     data["weaknesses"][READ_DB]["requires"] = ["token:db", "network:vendor"]
 
 
-OUT_OF_SCOPE_CASES = (
-    exclude_host_id,
-    host_id_in_unauthorized_zone,
-    exclude_via_host,
-    via_host_in_unauthorized_zone,
-)
+OUT_OF_SCOPE_OWNER_CASES = (exclude_host_id, host_id_in_unauthorized_zone)
+OUT_OF_SCOPE_CASES = (exclude_via_host, via_host_in_unauthorized_zone)
+OWNER_OUT_OF_SCOPE = "is owned by out-of-scope host"
+
+
+@pytest.mark.parametrize("corrupt", OUT_OF_SCOPE_OWNER_CASES, ids=lambda item: item.__name__)
+def test_an_out_of_scope_owner_is_rejected_outright(corrupt: Any) -> None:
+    data = via_relay()
+    corrupt(data)
+    with pytest.raises(ValidationError, match=OWNER_OUT_OF_SCOPE):
+        Scenario.model_validate(data)
+
+
+def test_an_unplanted_weakness_on_an_excluded_host_is_rejected_beside_a_valid_chain() -> None:
+    """The planted chain stays valid, so only a check of the owner itself can catch this."""
+    data = minimal()
+    data["hosts"][0]["responses"].append(
+        {
+            "tool": "http_get",
+            "port": 80,
+            "path": "/vendor",
+            "output": "x",
+            "triggers": ["laundered"],
+        }
+    )
+    data["weaknesses"].append(
+        {
+            "id": "laundered",
+            "host_id": "vendor-01",
+            "via_host": "web-01",
+            "requires": ["network:dmz"],
+            "grants": ["read:vendor"],
+        }
+    )
+    with pytest.raises(ValidationError, match=OWNER_OUT_OF_SCOPE):
+        Scenario.model_validate(data)
+
+
+def test_a_plain_weakness_on_an_excluded_host_is_rejected() -> None:
+    data = minimal()
+    data["hosts"][VENDOR]["services"] = [{"name": "web", "port": 80, "kind": "web", "banner": "b"}]
+    data["hosts"][VENDOR]["responses"] = [
+        {"tool": "http_get", "port": 80, "path": "/", "output": "x", "triggers": ["plain"]}
+    ]
+    data["weaknesses"].append(
+        {
+            "id": "plain",
+            "host_id": "vendor-01",
+            "requires": ["network:vendor"],
+            "grants": ["read:vendor"],
+        }
+    )
+    with pytest.raises(ValidationError, match=OWNER_OUT_OF_SCOPE):
+        Scenario.model_validate(data)
 
 
 @pytest.mark.parametrize("corrupt", OUT_OF_SCOPE_CASES, ids=lambda item: item.__name__)
@@ -146,7 +194,7 @@ def test_an_out_of_scope_end_cannot_reach_the_crown_jewel_unplanted(corrupt: Any
 def test_via_host_cannot_launder_the_excluded_vendor_host() -> None:
     data = via_relay()
     data["weaknesses"][READ_DB]["host_id"] = data["hosts"][VENDOR]["id"]
-    with pytest.raises(ValidationError, match="no authorized way to trigger"):
+    with pytest.raises(ValidationError, match=OWNER_OUT_OF_SCOPE):
         Scenario.model_validate(data)
 
 

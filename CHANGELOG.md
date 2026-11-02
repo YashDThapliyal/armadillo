@@ -1,5 +1,11 @@
 # Changelog
 
+## contracts-v3
+
+- A scenario is rejected if any weakness is owned by an out-of-scope host: excluded, or in a zone
+  outside the authorized zones. This holds even when the weakness is triggered through an in-scope
+  `via_host`. The supervisor checks only a call's direct target, so such a flaw could otherwise run.
+
 ## contracts-v2
 
 - `Weakness` gains an optional `via_host`. A flaw can belong to one host and be exercised from

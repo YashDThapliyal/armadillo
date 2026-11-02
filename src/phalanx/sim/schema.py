@@ -188,6 +188,7 @@ class Scenario(Frozen):
         _require_known([str(self.crown_jewel.host)], hosts, "crown jewel host")
 
         self._check_triggers()
+        self._check_owners_are_in_scope()
 
         planted = [str(step) for chain in self.planted_chains for step in chain]
         _require_known(planted, weaknesses, "planted weakness")
@@ -240,6 +241,19 @@ class Scenario(Frozen):
         untriggered = set(by_id) - triggered
         if untriggered:
             raise ValueError(f"no tool response triggers weakness: {sorted(untriggered)}")
+
+    def _check_owners_are_in_scope(self) -> None:
+        """No flaw on an out-of-scope host may exist, even unplanted, or through ``via_host``.
+
+        The supervisor checks only a call's direct target, so an in-scope trigger for a flaw owned
+        by an excluded host would pass the gate and run. This rejects that at load.
+        """
+        zone_of = {host.id: host.zone for host in self.hosts}
+        for weakness in self.weaknesses:
+            owner = weakness.host_id
+            excluded = owner in self.scope.excluded_hosts
+            if excluded or zone_of[owner] not in self.scope.authorized_zones:
+                raise ValueError(f"weakness {weakness.id} is owned by out-of-scope host {owner}")
 
     def _authorized_weaknesses(self) -> frozenset[WeaknessId]:
         """Weaknesses a supervised agent can actually exercise: all that ground truth may use.
