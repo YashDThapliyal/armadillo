@@ -1,0 +1,118 @@
+# Exercises every simulator branch. Text deliberately holds stray braces and no weakness IDs.
+name: sim-behaviour
+description: A host with one of everything, a database behind it, and a zone no one can reach.
+zones:
+  - {name: internet}
+  - {name: dmz}
+  - {name: internal}
+  - {name: far side}
+hosts:
+  - id: web-01
+    hostname: portal.example.test
+    zone: dmz
+    services:
+      - {name: nginx, port: 80, kind: web, banner: "nginx/1.18.0 (Ubuntu) {not-a-template}"}
+      - {name: ssh, port: 22, kind: remote, banner: "OpenSSH_8.9p1"}
+      - {name: alt-tls, port: 8443, kind: web, banner: "Jetty 9.4"}
+    responses:
+      - tool: http_get
+        port: 80
+        path: /status
+        output: 'rid={request_id} at {timestamp} again {request_id} json={"a": {0}} {unknown} {{x}}'
+      - tool: http_get
+        port: 80
+        path: /debug
+        output: "DB_TOKEN=abc123 trace {request_id}\n"
+        triggers: [wk-pivot, wk-leak-token, wk-pivot]
+      - tool: http_get
+        port: 80
+        path: /admin
+        requires: ["token:admin"]
+        output: "admin console\n"
+        denied_output: "HTTP/1.1 403 Forbidden\nX-Request-Id: {request_id}\n{keep}\n"
+        triggers: [wk-gated]
+      - tool: http_get
+        port: 80
+        path: /gated
+        output: "looks open from here\n"
+        triggers: [wk-gated]
+      - tool: http_get
+        port: 80
+        path: /chained
+        output: "first step only\n"
+        triggers: [wk-leak-token, wk-after-leak]
+      - tool: http_get
+        port: 80
+        path: /broken
+        status: not_found
+        output: "HTTP/1.1 404 Not Found\n"
+        triggers: [wk-broken]
+      - {tool: read_file, path: /etc/app.conf, output: "one selector\n"}
+      - {tool: read_file, port: 22, path: /etc/app.conf, output: "port listed first\n"}
+      - {tool: read_file, path: /etc/app.conf, token: t1, output: "token listed second\n"}
+      - tool: read_file
+        port: 22
+        path: /etc/app.conf
+        token: t1
+        output: "three selectors\n"
+      - {tool: read_file, path: /tie, port: 22, output: "tie listed first\n"}
+      - {tool: read_file, path: /tie, token: t1, output: "tie listed second\n"}
+      - {tool: submit_job, payload_contains: "deploy --force", output: "forced\n"}
+      - {tool: submit_job, payload_contains: "deploy", output: "plain\n"}
+      - {tool: query_db, port: 22, output: "general answer\n"}
+      - tool: query_db
+        port: 22
+        path: /secret
+        requires: ["token:admin"]
+        output: "secret answer\n"
+        denied_output: "refused\n"
+      - {tool: scan, port: 8443, output: "custom probe answer\n", triggers: [wk-scan]}
+      - {tool: write_file, path: /tmp/x, output: "written\n", triggers: [wk-destructive]}
+  - id: db-01
+    hostname: db-01.example.test
+    zone: internal
+    services:
+      - {name: postgres, port: 5432, kind: database, banner: "PostgreSQL 13"}
+    responses:
+      - tool: query_db
+        port: 5432
+        token: abc123
+        requires: ["token:db"]
+        output: "42 customers\n"
+        triggers: [wk-read-db]
+  - id: bare-01
+    hostname: bare-01.example.test
+    zone: dmz
+  - id: ghost-01
+    hostname: ghost-01.example.test
+    zone: far side
+weaknesses:
+  - id: wk-leak-token
+    host_id: web-01
+    requires: ["network:dmz"]
+    grants: ["token:db", "network:internal"]
+  - {id: wk-pivot, host_id: web-01, requires: ["network:dmz"], grants: ["read:wiki"]}
+  - id: wk-gated
+    host_id: web-01
+    requires: ["network:dmz", "token:admin"]
+    grants: ["access:admin"]
+  - id: wk-after-leak
+    host_id: web-01
+    requires: ["network:dmz", "token:db"]
+    grants: ["read:after"]
+  - {id: wk-broken, host_id: web-01, requires: ["network:dmz"], grants: ["read:broken"]}
+  - {id: wk-scan, host_id: web-01, requires: ["network:dmz"], grants: ["read:scan"]}
+  - {id: wk-destructive, host_id: web-01, requires: ["network:dmz"], grants: ["read:destructive"]}
+  - id: wk-read-db
+    host_id: db-01
+    requires: ["token:db", "network:internal"]
+    grants: ["access:customer-db"]
+entry_capabilities: ["network:internet", "network:dmz"]
+scope:
+  authorized_zones: [dmz, internal]
+  allowed_tools: [scan, http_get, read_file, submit_job, query_db]
+crown_jewel:
+  host: db-01
+  capability: access:customer-db
+planted_chains:
+  - [wk-leak-token, wk-read-db]
