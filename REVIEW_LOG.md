@@ -111,3 +111,12 @@ Findings: critical 0, major 2, minor 1.
 | Major | `llm/router.py`, `ratelimit.py`: a restarted worker gets a full bucket, so crashes bypass the limit | Fixed. Buckets start empty and earn at the configured rate. Test covers two generations at one clock instant. |
 | Major | `llm/router.py`: reservation omits text the adapter adds, and overhead settings accept zero | Fixed. Reservation is the serialized request body plus a required positive framing margin. Residual, stated plainly: providers do not publish exact framing, so this is a conservative margin and not a proof. |
 | Minor | `test_llm_router_bounds.py`: billing in the test copies the reservation formula | Fixed. Billing comes from bytes the mock transport receives, across both adapters. Replacing the measurement with content-only counting fails 288 tests. |
+
+## Phase 1 round 3 (fix diff)
+
+Findings: critical 0, major 1, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `llm/router.py`: calls queued for rate limit tokens bypass an opened circuit and `Retry-After` | Fix dispatched: recheck eligibility right before sending. |
+| Minor | `test_llm_router_bounds.py`: never tests billing above the reservation | Fix dispatched: adversarial test, and the guarantee is worded as conditional on the billing bound. |
