@@ -181,7 +181,7 @@ Findings: critical 0, major 2, minor 0.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `orchestrator.py`: a fence sweep restarts from the start, so a slow store can livelock budget shutdown | Fix dispatched: each failed sweep doubles its lease and time limit, which guarantees it finishes. |
+| Major | `orchestrator.py`: a fence sweep restarts from the start, so a slow store can livelock budget shutdown | Fixed. Each failed sweep doubles its lease and time limit, up to a cap. |
 | Major | `invariants.py`: in a stopped run, any chain search excuses every missing search follow-up | Disagree. Justification: the frozen schema does not record which search absorbed which trigger, so this cannot be fully proven in a stopped run. Stopped runs also make no coverage claim, and completed runs are held to the exact final search. A lost non-search follow-up is flagged in every status. The docstring will state this limit. Recording the relationship is a contract change for the owner to consider. |
 
 ## Phase 2 round 4 follow-up: fix diff plus live UI (WP-U.2)
@@ -190,11 +190,11 @@ Reviewer: Codex. Findings: critical 0, major 3, minor 5.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `api/launcher.py`: a database error during startup skips child cleanup, leaving an orchestrator running | Fix dispatched. |
-| Major | `api/routes.py`: concurrent handshakes all pass the stream limit | Fix dispatched: reserve capacity before the first await. |
-| Major | `api/launcher.py`: a kill can vanish from the event log, and a retry can kill a second worker | Fix dispatched: write the chaos event durably before the signal, keyed so a retry does not kill again. |
-| Minor | `api/stream.py`: closing after silence can miss a late event | Fix dispatched. |
-| Minor | `ui/runs.js`: an older run outside the list silently opens the newest | Fix dispatched. |
-| Minor | `ui/state.js`: deduplicated budget events can leave the meter stale | Fix dispatched. |
-| Minor | `ui/sources.js`: backoff resets on open, so rejected connections retry fast forever | Fix dispatched. |
-| Minor | `test_api_chaos.py`: the test never compares results with a clean run | Fix dispatched. |
+| Major | `api/launcher.py`: a database error during startup skips child cleanup, leaving an orchestrator running | Fixed. Cleanup runs on any failure, including cancellation. |
+| Major | `api/routes.py`: concurrent handshakes all pass the stream limit | Fixed. Capacity is reserved before the first await and released on every exit. |
+| Major | `api/launcher.py`: a kill can vanish from the event log, and a retry can kill a second worker | Fixed. The event is written before the signal, keyed by an idempotency key, so a retry does not kill again. If it cannot be written, nothing is killed. |
+| Minor | `api/stream.py`: closing after silence can miss a late event | Fixed. After a normal close, the source pages to the tail and polls with backoff. |
+| Minor | `ui/runs.js`: an older run outside the list silently opens the newest | Fixed. It reads that run directly and shows an error if absent. |
+| Minor | `ui/state.js`: deduplicated budget events can leave the meter stale | Fixed. Budget events are keyed by change ordinal. |
+| Minor | `ui/sources.js`: backoff resets on open, so rejected connections retry fast forever | Fixed. Backoff resets only on the first message. |
+| Minor | `test_api_chaos.py`: the test never compares results with a clean run | Fixed. It now checks the chain, invariants, and findings against a clean run. |
