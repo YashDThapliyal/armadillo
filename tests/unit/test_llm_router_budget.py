@@ -1,5 +1,6 @@
 """Router: routing, budget accounting, and what each attempt reserves and settles."""
 
+import asyncio
 import random
 
 import pytest
@@ -7,6 +8,7 @@ from test_llm_router_support import (
     BACKUP,
     CHEAP,
     RUN,
+    VALID,
     FakeProvider,
     FakeTime,
     Host,
@@ -241,6 +243,42 @@ async def test_reported_usage_matches_the_ledger_across_retries_and_failover() -
     assert response.usage.input_tokens == 100
     assert response.usage.cost_usd == pytest.approx(snapshot.spent_usd, abs=3e-6)
     assert response.usage.cost_usd > 2 * worst_case_usd()
+
+
+async def test_billing_above_the_reservation_is_recorded_and_refuses_what_follows() -> None:
+    """The budget guarantee is conditional. This is what happens when its condition breaks."""
+    reservation_tokens = round(worst_case_usd() * 1_000_000)
+    overbilled_tokens = 3 * reservation_tokens  # at $1 per million, tokens read as microdollars
+    overbilled = AdapterReply(
+        text=VALID, usage=Usage(input_tokens=overbilled_tokens, output_tokens=0)
+    )
+    primary = FakeProvider(CHEAP, overbilled, default=overbilled)
+    primary.block = asyncio.Event()
+    budget = 2 * worst_case_usd()
+    rig = Rig(primary, budget=budget)
+
+    first = asyncio.create_task(rig.complete())
+    second = asyncio.create_task(rig.complete())
+    for _ in range(40):
+        await asyncio.sleep(0)
+    assert len(primary.calls) == 2
+    assert (await rig.snapshot()).reserved_usd == pytest.approx(budget)  # fully allocated
+
+    primary.block.set()
+    responses = await asyncio.gather(first, second)
+
+    snapshot = await rig.snapshot()
+    true_cost_usd = 2 * overbilled_tokens / 1_000_000
+    assert snapshot.reserved_usd == 0.0
+    assert snapshot.spent_usd == pytest.approx(true_cost_usd)
+    assert snapshot.spent_usd > snapshot.budget_usd
+    assert sum(r.usage.cost_usd for r in responses) == pytest.approx(true_cost_usd)
+
+    calls_before = len(primary.calls)
+    with pytest.raises(BudgetExhaustedError):
+        await rig.complete()
+    assert len(primary.calls) == calls_before
+    assert (await rig.snapshot()).spent_usd == pytest.approx(true_cost_usd)
 
 
 # Retries and backoff

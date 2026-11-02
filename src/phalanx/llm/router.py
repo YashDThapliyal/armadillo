@@ -8,6 +8,14 @@ Reservation is measured from the request body the adapter would send, at one byt
 a positive framing margin. Residual: providers do not publish how they frame a request into tokens,
 so the margin is conservative rather than proven.
 
+The budget guarantee is conditional: spending stays within budget provided billing stays within the
+reservation bound. A provider that bills above it is recorded at the true cost, because the money
+is gone either way, so spending can then exceed the budget, and later reservations are refused.
+
+A call can wait a long time for a rate limit token, so permission to send is checked again at the
+last moment. A provider blocked meanwhile wakes its queue at once: those calls release their
+reservations, take no token, and fail over.
+
 A refusal is the model's answer, not a provider fault. It is settled at what it cost and raised to
 the caller: never retried, never sent to another provider.
 """
@@ -217,8 +225,10 @@ class _BreakerState(Enum):
     PROBING = auto()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class _Permit:
+    """Compared by identity: each probe permit is its own claim on the half-open circuit."""
+
     is_probe: bool
 
 
@@ -226,6 +236,7 @@ class _CircuitBreaker:
     """Consecutive failures shift traffic away. After a cooldown, one probe tests the way back.
 
     Results from calls that began before the circuit opened cannot close it: only a probe can.
+    At most one probe permit is live at a time, and it stays live until its holder reports.
     """
 
     def __init__(self, config: CircuitBreakerConfig, clock: Callable[[], float]) -> None:
@@ -235,6 +246,8 @@ class _CircuitBreaker:
         self._failures = 0
         self._open_until = 0.0
         self._held_until = 0.0
+        self._probe: _Permit | None = None
+        self._next_block: asyncio.Future[None] | None = None
 
     def enter(self) -> _Permit | None:
         """Ask to make one call. ``None`` means this provider should not be called now."""
@@ -245,24 +258,39 @@ class _CircuitBreaker:
             return _Permit(is_probe=False)
         if self._state is _BreakerState.OPEN and now >= self._open_until:
             self._state = _BreakerState.PROBING
-            return _Permit(is_probe=True)
+            self._probe = _Permit(is_probe=True)
+            return self._probe
         return None
 
     def accepting(self) -> bool:
         """Whether a normal call would be let through, without asking to make one."""
         return self._state is _BreakerState.CLOSED and self._clock() >= self._held_until
 
+    def may_send(self, permit: _Permit) -> bool:
+        """Whether a permit from earlier still allows sending now. A probe must be the live one."""
+        if permit.is_probe:
+            return permit is self._probe and self._clock() >= self._held_until
+        return self.accepting()
+
+    def next_block(self) -> asyncio.Future[None]:
+        """Done the next time this provider becomes blocked. Waiters must not cancel it."""
+        if self._next_block is None:
+            self._next_block = asyncio.get_running_loop().create_future()
+        return self._next_block
+
     def hold_for(self, seconds: float) -> None:
         """Honor a provider's request to stay away, for every caller."""
         self._held_until = max(self._held_until, self._clock() + seconds)
+        self._announce_block()
 
     def succeeded(self, permit: _Permit) -> None:
-        if permit.is_probe or self._state is _BreakerState.CLOSED:
+        if permit is self._probe or self._state is _BreakerState.CLOSED:
             self._state = _BreakerState.CLOSED
             self._failures = 0
+            self._probe = None
 
     def failed(self, permit: _Permit) -> None:
-        if permit.is_probe:
+        if permit is self._probe:
             self._open()
         elif self._state is _BreakerState.CLOSED:
             self._failures += 1
@@ -270,14 +298,26 @@ class _CircuitBreaker:
                 self._open()
 
     def abandoned(self, permit: _Permit) -> None:
-        """The call says nothing about the provider's health. Let the next caller probe instead."""
-        if permit.is_probe:
+        """The call says nothing about the provider's health. Let the next caller probe instead.
+
+        Does nothing if the call already reported, so a settle cancelled after a probe's reply
+        cannot undo what the reply showed.
+        """
+        if permit is self._probe:
             self._state = _BreakerState.OPEN
+            self._probe = None
 
     def _open(self) -> None:
         self._state = _BreakerState.OPEN
         self._failures = 0
+        self._probe = None
         self._open_until = self._clock() + self._config.cooldown_s
+        self._announce_block()
+
+    def _announce_block(self) -> None:
+        if self._next_block is not None:
+            self._next_block.set_result(None)
+            self._next_block = None
 
 
 class _ProviderSkippedError(TransientError):
@@ -419,36 +459,75 @@ class _MeteredAdapter:
         """How long to wait before retrying, or ``None`` to leave this provider."""
         retry = self._shared.retry
         retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
-        if retry_after is not None and retry_after > retry.backoff_max_s:
-            self._breaker.hold_for(retry_after)
-            return None
         if attempt >= retry.max_retries or not self._breaker.accepting():
-            return None
+            return None  # this also covers a long Retry-After, which holds the provider
         ceiling = min(retry.backoff_max_s, retry.backoff_base_s * 2**attempt)
         return max(self._shared.rng.uniform(0.0, ceiling), retry_after or 0.0)
+
+    def _report_failure(
+        self, permit: _Permit, exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError
+    ) -> None:
+        self._breaker.failed(permit)
+        retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
+        if retry_after is not None and retry_after > self._shared.retry.backoff_max_s:
+            self._breaker.hold_for(retry_after)
 
     async def _guarded(
         self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal
     ) -> AdapterReply:
-        """One HTTP attempt, reporting what it showed about the provider's health."""
+        """One HTTP attempt, reporting what it showed about the provider's health.
+
+        The report comes the moment the provider answers, before settling awaits the ledger, so
+        calls queued behind this one cannot send during that wait.
+        """
         permit = self._breaker.enter()
         if permit is None:
             raise _ProviderSkippedError(f"{self.provider} is not taking calls right now")
+
+        async def reported() -> AdapterReply:
+            try:
+                reply = await call()
+            except _PROVIDER_FAILURES as exc:
+                self._report_failure(permit, exc)
+                raise
+            self._breaker.succeeded(permit)
+            return reply
+
         try:
-            reply = await self._metered(call, amount)
-        except _PROVIDER_FAILURES:
-            self._breaker.failed(permit)
-            raise
+            return await self._metered(reported, amount, permit)
         except BaseException:
             self._breaker.abandoned(permit)
             raise
-        self._breaker.succeeded(permit)
-        return reply
+
+    async def _take_rate_token(self, permit: _Permit) -> None:
+        """Wait for a token, raising ``_ProviderSkippedError`` if sending is no longer allowed.
+
+        A block cancels the wait, and a cancelled waiter has taken no token. A token that arrives in
+        the same instant as a block goes unspent: the limit is under-used, never exceeded.
+        """
+        if self._breaker.may_send(permit):
+            acquire = asyncio.ensure_future(self._shared.buckets[self.provider].acquire())
+            try:
+                await asyncio.wait(
+                    {acquire, self._breaker.next_block()}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                if not acquire.done():
+                    acquire.cancel()
+                    await asyncio.wait({acquire})
+            if not acquire.cancelled():
+                acquire.result()
+                if self._breaker.may_send(permit):
+                    return
+        raise _ProviderSkippedError(f"{self.provider} became blocked before this call was sent")
 
     async def _metered(
-        self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal
+        self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal, permit: _Permit
     ) -> AdapterReply:
-        """Expire, reserve, take a rate limit token, call, and settle, in that order."""
+        """Expire, reserve, take a rate limit token, recheck, call, and settle, in that order.
+
+        Nothing awaits between the recheck in ``_take_rate_token`` and the send.
+        """
         reservation = Reservation(
             id=self._shared.new_id(),
             run_id=self._request.run_id,
@@ -460,7 +539,7 @@ class _MeteredAdapter:
         await self._shared.ledger.expire(self._request.run_id)
         await self._reserve(reservation)
         try:
-            await self._shared.buckets[self.provider].acquire()
+            await self._take_rate_token(permit)
         except BaseException:
             await self._settle_quietly(reservation.id, Usage())  # nothing was sent
             raise
@@ -537,6 +616,8 @@ def _log_abandoned_failure(task: asyncio.Future[None]) -> None:
 
 class RoutedModelClient:
     """A ``ModelClient`` that routes by role and shifts traffic away from a failing provider.
+
+    Spending stays within the run's budget provided billing stays within the reservation bound.
 
     Raises ``ProvidersExhaustedError`` when every provider has failed or is being avoided,
     ``BudgetExhaustedError`` when an attempt's worst case does not fit, ``ModelRefusedError`` on a
