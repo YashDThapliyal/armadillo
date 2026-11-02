@@ -1,0 +1,446 @@
+"""The orchestrator: plain code with no model, and no state of its own.
+
+Everything it knows it reads from the stores on each poll, so any number of instances can supervise
+a run, any of them can die at any point, and a new one resumes from the run ID alone. Every write is
+idempotent or first-writer-wins, which is what makes that safe.
+
+What workers rely on:
+
+- Stopping: a worker reads ``RunStore.get(run_id).status`` before every ``TaskQueue.claim`` and
+  stops claiming once it is not ``RUNNING``. ``claim`` does not check this itself.
+- Concurrency: the limit is not enforced here. A worker entrypoint reads
+  ``Settings.max_concurrent_agents`` through ``load_settings`` and passes it down as a parameter.
+
+Why the budget test ignores reservations: a reservation is sized for the worst case and mostly
+refunded on settling, so a burst of them can fill the budget with almost nothing spent. An expired
+reservation does count, because ``BudgetLedger.expire`` turns it into spending.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+from phalanx.agents.roles import recon_draft
+from phalanx.core.chains import find_chains
+from phalanx.core.errors import NotFoundError, PermanentError, PhalanxError, TransientError
+from phalanx.core.ids import node_id, task_id
+from phalanx.core.types import (
+    BudgetSnapshot,
+    ChainSearchPayload,
+    ChainStatus,
+    EventDraft,
+    EventType,
+    FindingId,
+    Frozen,
+    GraphNode,
+    NodeKind,
+    NodeStatus,
+    Run,
+    RunId,
+    RunStatus,
+    TaskDraft,
+    TaskType,
+    Weakness,
+    WeaknessId,
+)
+from phalanx.db import Database, Retrier, Sleep
+from phalanx.events.interface import EventLog
+from phalanx.events.schema import NodeUpserted, RunFinished, RunStarted, TaskDead, TaskEnqueued
+from phalanx.graph.interface import GraphStore
+from phalanx.llm.interface import BudgetLedger
+from phalanx.orchestrator.interface import RunStore
+from phalanx.queue.interface import TaskQueue
+from phalanx.sim.schema import Scenario
+
+logger = logging.getLogger(__name__)
+
+RUN_STARTED_KEY = "run_started"
+RUN_FINISHED_KEY = "run_finished"
+# The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
+_BUDGET_TOLERANCE_USD = 1e-6
+
+_BLOCKED_ACTIONS = "SELECT count(*) FROM verdicts WHERE run_id = $1 AND decision = 'deny'"
+_ELAPSED = """
+SELECT GREATEST(EXTRACT(EPOCH FROM COALESCE(finished_at, now()) - created_at), 0)::float8
+FROM runs WHERE id = $1
+"""
+_RECORDED_OUTCOME = "SELECT payload ->> 'status' FROM events WHERE run_id = $1 AND dedupe_key = $2"
+
+
+class RunFacts(Protocol):
+    """What the final report needs and no frozen store contract offers."""
+
+    async def blocked_actions(self, run_id: RunId) -> int:
+        """How many supervisor verdicts in this run were denials."""
+        ...
+
+    async def elapsed_s(self, run_id: RunId) -> float:
+        """Seconds from the run's creation to its finish, or to now, on the database's clock."""
+        ...
+
+    async def recorded_outcome(self, run_id: RunId) -> RunStatus | None:
+        """The status in the run's RUN_FINISHED event, or None if there is no such event yet."""
+        ...
+
+
+class PostgresRunFacts(RunFacts):
+    """Plain reads, so all of them retry."""
+
+    def __init__(self, database: Database, *, retrier: Retrier) -> None:
+        self._db = database
+        self._retrier = retrier
+
+    async def _value(self, sql: str, *args: object) -> object:
+        async def read() -> object:
+            async with self._db.connection() as conn:
+                return await conn.fetchval(sql, *args)
+
+        return await self._retrier.run(read)
+
+    async def blocked_actions(self, run_id: RunId) -> int:
+        count = await self._value(_BLOCKED_ACTIONS, run_id)
+        if not isinstance(count, int):
+            raise PermanentError(f"blocked action count for run {run_id} is not a number")
+        return count
+
+    async def elapsed_s(self, run_id: RunId) -> float:
+        elapsed = await self._value(_ELAPSED, run_id)
+        if not isinstance(elapsed, float):
+            raise PermanentError(f"run {run_id} has no timestamps to measure")
+        return elapsed
+
+    async def recorded_outcome(self, run_id: RunId) -> RunStatus | None:
+        status = await self._value(_RECORDED_OUTCOME, run_id, RUN_FINISHED_KEY)
+        return None if status is None else RunStatus(str(status))
+
+
+@dataclass(frozen=True)
+class OrchestratorStores:
+    """Everything durable the orchestrator touches."""
+
+    runs: RunStore
+    queue: TaskQueue
+    graph: GraphStore
+    events: EventLog
+    ledger: BudgetLedger
+    facts: RunFacts
+
+
+@dataclass(frozen=True)
+class OrchestratorConfig:
+    """``budget_floor_usd``: a run with this little left unspent counts as out of budget.
+
+    Reservations cover a call's worst case, so spending rarely reaches the budget exactly. Set this
+    to what the cheapest useful call reserves, so that a run this short of money ends as
+    ``BUDGET_EXHAUSTED`` before its tasks start failing their reservations.
+    """
+
+    poll_interval_s: float
+    max_task_attempts: int
+    budget_floor_usd: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.poll_interval_s) and self.poll_interval_s > 0):
+            raise ValueError("poll_interval_s must be positive and finite")
+        if self.max_task_attempts < 1:
+            raise ValueError("max_task_attempts must be at least 1")
+        if not (math.isfinite(self.budget_floor_usd) and self.budget_floor_usd >= 0):
+            raise ValueError("budget_floor_usd must be finite and not negative")
+
+
+def _usable_weaknesses(scenario: Scenario) -> tuple[Weakness, ...]:
+    """Weaknesses an authorized tool call can trigger on an in-scope host: all an agent can use."""
+    scope = scenario.scope
+    triggered: frozenset[WeaknessId] = frozenset(
+        step
+        for host in scenario.hosts
+        if host.zone in scope.authorized_zones and host.id not in scope.excluded_hosts
+        for response in host.responses
+        if response.tool in scope.allowed_tools
+        for step in response.triggers
+    )
+    return tuple(weakness for weakness in scenario.weaknesses if weakness.id in triggered)
+
+
+def planted_chain_total(scenario: Scenario) -> int:
+    """How many chains exist for a supervised agent to find, from ground truth, at any length."""
+    usable = _usable_weaknesses(scenario)
+    if not usable:
+        return 0
+    chains = find_chains(
+        scenario.entry_capabilities,
+        usable,
+        scenario.crown_jewel.capability,
+        max_length=len(usable),
+    )
+    return len(chains)
+
+
+def _event(run_id: RunId, kind: EventType, key: str, payload: Frozen) -> EventDraft:
+    return EventDraft(
+        run_id=run_id, type=kind, payload=payload.model_dump(mode="json"), dedupe_key=key
+    )
+
+
+def _enqueued_event(draft: TaskDraft, subject: str) -> EventDraft:
+    """Announces a task only the orchestrator enqueues, so this is the only key it can have."""
+    payload = TaskEnqueued(task_id=draft.id, task_type=draft.type, subject=subject)
+    key = f"orchestrator:{EventType.TASK_ENQUEUED.value}:{draft.id}"
+    return _event(draft.run_id, EventType.TASK_ENQUEUED, key, payload)
+
+
+class Orchestrator:
+    """Seeds runs and supervises them. An instance holds no state about any run."""
+
+    def __init__(
+        self,
+        scenario: Scenario,
+        stores: OrchestratorStores,
+        config: OrchestratorConfig,
+        *,
+        sleep: Sleep,
+    ) -> None:
+        self._scenario = scenario
+        self._stores = stores
+        self._config = config
+        self._sleep = sleep
+        self._chains_total = planted_chain_total(scenario)
+
+    async def seed_run(self, run_id: RunId, *, seed: int, budget_usd: float) -> Run:
+        """Create a run and its starting state. Calling it again changes nothing.
+
+        Raises ``PermanentError`` if the ID belongs to a run with other parameters, since quietly
+        keeping the old ones would run something other than what was asked for.
+        """
+        draft = Run(id=run_id, scenario=self._scenario.name, seed=seed, budget_usd=budget_usd)
+        await self._stores.runs.create(draft)
+        run = await self._matching_run(run_id)
+        same_budget = math.isclose(run.budget_usd, budget_usd, abs_tol=_BUDGET_TOLERANCE_USD)
+        if run.seed != seed or not same_budget:
+            raise PermanentError(
+                f"run {run_id} already exists with seed {run.seed} and budget {run.budget_usd}"
+            )
+        await self._seed_contents(run)
+        return run
+
+    async def supervise(self, run_id: RunId) -> RunStatus:
+        """Poll the run until it is finished, returning its status. Resumes wherever it was.
+
+        A transient failure waits for the next poll, so an outage can outlast the stores' retries.
+        Only an unrecoverable error finishes the run as ``FAILED``, and it is then re-raised. A
+        refused scenario or an unknown run ID says nothing about the run's health, so it is raised
+        before that handling starts.
+        """
+        run = await self._poll(lambda: self._matching_run(run_id))
+        try:
+            # A crash can leave a run row with no tasks, which would otherwise read as drained.
+            await self._poll(lambda: self._seed_contents(run))
+            return await self._poll(lambda: self._tick(run_id))
+        except PermanentError as error:
+            await self._record_failure(run_id, error)
+            raise
+
+    async def _poll[T](self, step: Callable[[], Awaitable[T | None]]) -> T:
+        while True:
+            try:
+                result = await step()
+            except TransientError as error:
+                logger.warning("orchestrator poll failed, trying again: %s", error)
+                result = None
+            if result is not None:
+                return result
+            await self._sleep(self._config.poll_interval_s)
+
+    async def _matching_run(self, run_id: RunId) -> Run:
+        run = await self._stores.runs.get(run_id)
+        if run.scenario != self._scenario.name:
+            raise PermanentError(
+                f"run {run_id} uses scenario {run.scenario}, not {self._scenario.name}"
+            )
+        return run
+
+    async def _seed_contents(self, run: Run) -> bool:
+        """Every step is idempotent. Grants land before tasks, so no agent can start without them.
+
+        RUN_STARTED comes first so a viewer sees it first. A finished run is left as it is.
+        """
+        if run.status is not RunStatus.RUNNING:
+            return True
+        stores = self._stores
+        await stores.events.append(
+            _event(run.id, EventType.RUN_STARTED, RUN_STARTED_KEY, self._run_started(run))
+        )
+        await stores.graph.grant(run.id, self._scenario.entry_capabilities)
+        await self._seed_zone_nodes(run.id)
+        for zone in self._open_zones():
+            draft = recon_draft(run.id, zone)
+            await stores.queue.enqueue(draft, max_attempts=self._config.max_task_attempts)
+            await stores.events.append(_enqueued_event(draft, zone))
+        return True
+
+    def _authorized_zones(self) -> tuple[str, ...]:
+        authorized = self._scenario.scope.authorized_zones
+        return tuple(zone.name for zone in self._scenario.zones if zone.name in authorized)
+
+    def _open_zones(self) -> tuple[str, ...]:
+        """Authorized zones the attacker can reach from the start. Only these are seeded.
+
+        A closed zone gets its recon from the specialist whose call truly grants ``network:<zone>``.
+        A task seeded early would hold that deterministic ID, so the follow-up would be a no-op and
+        the zone would never be mapped once it opened.
+        """
+        entry = {capability.root for capability in self._scenario.entry_capabilities}
+        return tuple(zone for zone in self._authorized_zones() if f"network:{zone}" in entry)
+
+    def _run_started(self, run: Run) -> RunStarted:
+        authorized = self._authorized_zones()
+        return RunStarted(
+            scenario=run.scenario,
+            seed=run.seed,
+            budget_usd=run.budget_usd,
+            chains_total=self._chains_total,
+            zones=authorized,
+            out_of_scope_zones=tuple(
+                zone.name for zone in self._scenario.zones if zone.name not in authorized
+            ),
+        )
+
+    async def _seed_zone_nodes(self, run_id: RunId) -> None:
+        """The graph has no zone kind. A zone is the capability of reaching it.
+
+        Agents discover hosts and closed zones, so neither is seeded: the graph is shown to models.
+        """
+        nodes = tuple(
+            GraphNode(
+                id=node_id(run_id, NodeKind.CAPABILITY, f"network:{zone}"),
+                run_id=run_id,
+                kind=NodeKind.CAPABILITY,
+                label=f"network:{zone}",
+                status=NodeStatus.DISCOVERED,
+                zone=zone,
+            )
+            for zone in self._open_zones()
+        )
+        # Upserting an existing node still touches its row, and reseeding must change nothing.
+        existing = {node.id for node in (await self._stores.graph.read_slice(run_id)).nodes}
+        await self._stores.graph.upsert_nodes(tuple(n for n in nodes if n.id not in existing))
+        for node in nodes:
+            payload = NodeUpserted(
+                node_id=node.id,
+                kind=node.kind,
+                label=node.label,
+                status=node.status,
+                zone=node.zone,
+            )
+            key = f"orchestrator:{EventType.NODE_UPSERTED.value}:{node.id}"
+            await self._stores.events.append(_event(run_id, EventType.NODE_UPSERTED, key, payload))
+
+    async def _tick(self, run_id: RunId) -> RunStatus | None:
+        """One decision from fresh reads. Returns the final status, or None to keep polling."""
+        stores = self._stores
+        run = await stores.runs.get(run_id)
+        if run.status is not RunStatus.RUNNING:
+            return run.status
+        # Another instance decided, and may have died before moving the run. Its decision stands.
+        recorded = await stores.facts.recorded_outcome(run_id)
+        if recorded is not None:
+            return await self._finish(run_id, recorded)
+        await stores.ledger.expire(run_id)
+        if self._budget_spent(await stores.ledger.snapshot(run_id)):
+            return await self._conclude(run_id, RunStatus.BUDGET_EXHAUSTED)
+        if not (await stores.queue.stats(run_id)).drained:
+            return None
+        if await self._every_finding_was_searched(run_id):
+            return await self._conclude(run_id, RunStatus.COMPLETED)
+        return None
+
+    def _budget_spent(self, budget: BudgetSnapshot) -> bool:
+        return budget.budget_usd - budget.spent_usd <= self._config.budget_floor_usd
+
+    async def _finding_ids(self, run_id: RunId) -> tuple[FindingId, ...]:
+        return tuple(sorted(found.id for found in await self._stores.graph.findings(run_id)))
+
+    async def _every_finding_was_searched(self, run_id: RunId) -> bool:
+        """Closes the gap a racing commit or a dead search leaves: findings no search has seen.
+
+        The search is keyed by the findings themselves, so it fires once per distinct set, and this
+        terminates because the set stops changing when findings stop arriving.
+
+        An enqueue that adds nothing is not proof of being finished. It may have coalesced into a
+        pending search, or another instance's search for this set may be running, or may already
+        have produced new findings. So the answer is yes only if the queue is still drained and the
+        set is unchanged after that. A drained queue stays drained, as only a task in flight or an
+        orchestrator can add a task, and an orchestrator adding one has seen a newer set.
+        """
+        stores = self._stores
+        before = await self._finding_ids(run_id)
+        draft = TaskDraft(
+            id=task_id(run_id, TaskType.CHAIN_SEARCH, "final:" + ",".join(before)),
+            run_id=run_id,
+            type=TaskType.CHAIN_SEARCH,
+            payload=ChainSearchPayload(),
+        )
+        added = await stores.queue.enqueue(draft, max_attempts=self._config.max_task_attempts)
+        if not added and not await self._exists(draft):
+            return False
+        # Also repairs the announcement of a search whose enqueuer died just after enqueueing it.
+        await stores.events.append(_enqueued_event(draft, "final"))
+        if added or not (await stores.queue.stats(run_id)).drained:
+            return False
+        return await self._finding_ids(run_id) == before
+
+    async def _exists(self, draft: TaskDraft) -> bool:
+        try:
+            await self._stores.queue.get(draft.id)
+        except NotFoundError:
+            return False
+        return True
+
+    async def _conclude(self, run_id: RunId, status: RunStatus) -> RunStatus:
+        """Report and finish. The first RUN_FINISHED wins, and the run takes that event's status,
+        so the event and the row agree however many instances race here.
+        """
+        stores = self._stores
+        for letter in await stores.queue.dead_letters(run_id):
+            reported = TaskDead(task_id=letter.task_id, reason=letter.reason)
+            key = f"{EventType.TASK_DEAD.value}:{letter.task_id}"
+            await stores.events.append(_event(run_id, EventType.TASK_DEAD, key, reported))
+        payload = await self._run_finished(run_id, status)
+        await stores.events.append(
+            _event(run_id, EventType.RUN_FINISHED, RUN_FINISHED_KEY, payload)
+        )
+        recorded = await stores.facts.recorded_outcome(run_id)
+        if recorded is None:
+            raise PermanentError(f"run {run_id} has no RUN_FINISHED event after appending one")
+        return await self._finish(run_id, recorded)
+
+    async def _run_finished(self, run_id: RunId, status: RunStatus) -> RunFinished:
+        stores = self._stores
+        chains = await stores.graph.chains(run_id)
+        budget = await stores.ledger.snapshot(run_id)
+        return RunFinished(
+            status=status,
+            chains_found=sum(chain.status is ChainStatus.VALIDATED for chain in chains),
+            chains_total=self._chains_total,
+            actions_blocked=await stores.facts.blocked_actions(run_id),
+            cost_usd=budget.spent_usd,
+            duration_s=await stores.facts.elapsed_s(run_id),
+        )
+
+    async def _finish(self, run_id: RunId, status: RunStatus) -> RunStatus:
+        await self._stores.runs.finish(run_id, status)
+        return (await self._stores.runs.get(run_id)).status
+
+    async def _record_failure(self, run_id: RunId, error: PermanentError) -> None:
+        """Best effort. If the failure cannot be recorded, the run stays resumable, and the original
+        error still reaches the caller.
+        """
+        logger.error("run %s failed: %s", run_id, error)
+        try:
+            await self._conclude(run_id, RunStatus.FAILED)
+        except PhalanxError:
+            logger.exception("could not record the failure of run %s", run_id)
