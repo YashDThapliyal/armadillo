@@ -71,8 +71,9 @@ async def _kill_a_lease_holder(swarm: Swarm, conn: asyncpg.Connection) -> None:
 
 async def _campaign(directory: Path) -> Campaign:
     one = await run_swarm(directory / "one", processes=1)
-    four = await run_swarm(directory / "four", processes=4)
-    four_again = await run_swarm(directory / "four-again", processes=4)
+    # The slower model holds each lease long enough for all four processes to get work.
+    four = await run_swarm(directory / "four", processes=4, worker_prefix=(sys.executable)
+    four_again = await run_swarm(directory / "four-again", processes=4, worker_prefix=(sys.executable)
     one_again = await run_swarm(directory / "one-again", processes=1)
     killed = await run_swarm(
         directory / "killed",
