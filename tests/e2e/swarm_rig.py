@@ -157,8 +157,12 @@ def _environment(dsn: str) -> dict[str, str]:
 class Swarm:
     """The processes of one run. A kill reaches each by PID, with nothing in between."""
 
-    def __init__(self, dsn: str, directory: Path) -> None:
+    def __init__(
+        self, dsn: str, directory: Path, *, scenario: Path = SCENARIO, script: Path = SCRIPT
+    ) -> None:
         self.dsn = dsn
+        self.scenario = scenario
+        self._script = script
         directory.mkdir(parents=True, exist_ok=True)
         self._directory = directory
         self._env = _environment(dsn)
@@ -179,7 +183,7 @@ class Swarm:
             "orchestrator",
             (
                 *(sys.executable, "-m", "phalanx.orchestrator", "start"),
-                *("--run-id", RUN, "--scenario", str(SCENARIO)),
+                *("--run-id", RUN, "--scenario", str(self.scenario)),
                 *("--poll-interval-s", "0.05", "--seed", str(SEED)),
                 *("--budget-usd", str(BUDGET_USD)),
             ),
@@ -190,8 +194,8 @@ class Swarm:
             f"worker-{len(self.workers)}",
             (
                 *prefix,
-                *("--run-id", RUN, "--scenario", str(SCENARIO), "--mode", "scripted"),
-                *("--script", str(SCRIPT), "--concurrency", str(CONCURRENCY)),
+                *("--run-id", RUN, "--scenario", str(self.scenario), "--mode", "scripted"),
+                *("--script", str(self._script), "--concurrency", str(CONCURRENCY)),
             ),
         )
         self.workers.append(worker)
@@ -267,7 +271,7 @@ def _retrier() -> Retrier:
 
 
 async def _read_store_views(
-    dsn: str,
+    dsn: str, scenario: Path
 ) -> tuple[tuple[Chain, ...], tuple[Finding, ...], tuple[Violation, ...]]:
     """Through the real stores and the real snapshot loader, so these are what they would show."""
     database: Database = await open_database(
@@ -284,7 +288,7 @@ async def _read_store_views(
         loader = PostgresSnapshotLoader(
             database, retrier=_retrier(), timeout_ms=SNAPSHOT_TIMEOUT_MS
         )
-        entry = {c.root for c in load_scenario(SCENARIO).entry_capabilities}
+        entry = {c.root for c in load_scenario(scenario).entry_capabilities}
         violations = check_invariants(await loader.load(RUN), entry)
         return await graph.chains(RUN), await graph.findings(RUN), violations
     finally:
@@ -294,7 +298,7 @@ async def _read_store_views(
 async def _read_record(
     swarm: Swarm, conn: asyncpg.Connection, exits: tuple[int, tuple[int, ...]]
 ) -> RunRecord:
-    chains, findings, violations = await _read_store_views(swarm.dsn)
+    chains, findings, violations = await _read_store_views(swarm.dsn, swarm.scenario)
     evidence = await conn.fetch("SELECT id FROM evidence WHERE run_id = $1 ORDER BY id", RUN)
     held = await conn.fetch(
         "SELECT capability FROM attacker_capabilities WHERE run_id = $1 ORDER BY capability", RUN
@@ -335,10 +339,12 @@ async def run_swarm(
     processes: int,
     worker_prefix: Sequence[str] = _MODULE_WORKER,
     midway: Midway = _nothing_midway,
+    scenario: Path = SCENARIO,
+    script: Path = SCRIPT,
 ) -> RunRecord:
     """One whole run: orchestrator, then workers, then whatever ``midway`` does to them."""
     async with _fresh_database() as dsn:
-        swarm = Swarm(dsn, directory)
+        swarm = Swarm(dsn, directory, scenario=scenario, script=script)
         conn = await _connect(dsn)
         try:
             async with asyncio.timeout(RUN_DEADLINE_S):

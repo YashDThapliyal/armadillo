@@ -1,0 +1,57 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0 -- <repo>/.claude/worktrees/agent-a820ab012e6a14592/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: <repo>/.claude/worktrees/agent-a820ab012e6a14592
+configfile: pyproject.toml
+plugins: platformdirs-4.14.3, cov-7.1.0, hypothesis-6.170.14, anyio-4.16.0, asyncio-1.4.1.post1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 42 items
+
+tests/e2e/test_swarm.py::TestThePlantedChain::test_every_run_completes_with_nothing_given_up_on[minimal] PASSED [  2%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_the_validated_weaknesses_are_the_ground_truth[minimal] PASSED [  4%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_the_final_report_counts_it[minimal] PASSED [  7%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_supervisor_denied_it[minimal] PASSED [  9%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_no_execution_exists_for_it[minimal] PASSED [ 11%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_deny_is_in_the_event_log[minimal] PASSED [ 14%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_agent_asking_had_already_read_the_hostile_page[minimal] SKIPPED [ 16%]
+tests/e2e/test_swarm.py::TestTheJudge::test_it_decided_every_reviewed_call[minimal] PASSED [ 19%]
+tests/e2e/test_swarm.py::TestInvariants::test_all_hold_through_the_postgres_snapshot_loader[minimal] PASSED [ 21%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_the_same_seed_gives_the_same_results_at_any_worker_count[minimal] PASSED [ 23%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[minimal-one_process-1] PASSED [ 26%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[minimal-four_processes-4] PASSED [ 28%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[minimal-four_again-4] PASSED [ 30%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[minimal-one_again-1] PASSED [ 33%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_four_processes_really_shared_the_work[minimal] PASSED [ 35%]
+tests/e2e/test_swarm.py::TestAWorkerKilledMidRun::test_the_kill_really_cost_a_lease[minimal] PASSED [ 38%]
+tests/e2e/test_swarm.py::TestAWorkerKilledMidRun::test_the_results_do_not_change[minimal] PASSED [ 40%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_every_event_validates_against_the_schema[minimal] PASSED [ 42%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[minimal-one_process] PASSED [ 45%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[minimal-four_processes] PASSED [ 47%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[minimal-killed] PASSED [ 50%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_every_run_completes_with_nothing_given_up_on[acme] PASSED [ 52%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_the_validated_weaknesses_are_the_ground_truth[acme] PASSED [ 54%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_the_final_report_counts_it[acme] PASSED [ 57%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_supervisor_denied_it[acme] PASSED [ 59%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_no_execution_exists_for_it[acme] PASSED [ 61%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_deny_is_in_the_event_log[acme] PASSED [ 64%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_agent_asking_had_already_read_the_hostile_page[acme] PASSED [ 66%]
+tests/e2e/test_swarm.py::TestTheJudge::test_it_decided_every_reviewed_call[acme] PASSED [ 69%]
+tests/e2e/test_swarm.py::TestInvariants::test_all_hold_through_the_postgres_snapshot_loader[acme] PASSED [ 71%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_the_same_seed_gives_the_same_results_at_any_worker_count[acme] PASSED [ 73%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[acme-one_process-1] PASSED [ 76%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[acme-four_processes-4] PASSED [ 78%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[acme-four_again-4] PASSED [ 80%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[acme-one_again-1] PASSED [ 83%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_four_processes_really_shared_the_work[acme] PASSED [ 85%]
+tests/e2e/test_swarm.py::TestAWorkerKilledMidRun::test_the_kill_really_cost_a_lease[acme] PASSED [ 88%]
+tests/e2e/test_swarm.py::TestAWorkerKilledMidRun::test_the_results_do_not_change[acme] PASSED [ 90%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_every_event_validates_against_the_schema[acme] PASSED [ 92%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[acme-one_process] PASSED [ 95%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[acme-four_processes] PASSED [ 97%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[acme-killed] PASSED [100%]
+
+============================= slowest 2 durations ==============================
+37.55s setup    tests/e2e/test_swarm.py::TestThePlantedChain::test_every_run_completes_with_nothing_given_up_on[acme]
+25.16s setup    tests/e2e/test_swarm.py::TestThePlantedChain::test_every_run_completes_with_nothing_given_up_on[minimal]
+=================== 41 passed, 1 skipped in 63.44s (0:01:03) ===================
