@@ -205,7 +205,7 @@ Reviewer: Codex. Findings: critical 0, major 2, minor 2.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `api/launcher.py`: a resumed kill skips the last-worker check, so a run can lose all workers | Fix dispatched. |
-| Major | `api/launcher.py`: two requests can log one death twice | Fix dispatched: key the stop event by worker incarnation. |
-| Minor | `ui/runs.js`: the button is disabled when a pending kill needs its retry | Fix dispatched. |
+| Major | `api/launcher.py`: a resumed kill skips the last-worker check, so a run can lose all workers | Fixed. A resumed kill rechecks the rule and returns the same 409. |
+| Major | `api/launcher.py`: two requests can log one death twice | Fixed. The stop event is keyed by worker incarnation, independent of request. |
+| Minor | `ui/runs.js`: the button is disabled when a pending kill needs its retry | Fixed. The button stays enabled while a kill is pending, reusing its key. |
 | Minor | `orchestrator.py`: budget dedupe reads lag behind unrelated open transactions, so replay history can miss a brief change | Open, accepted. The live meter corrects itself on the next poll, and only the replayed meter history of a transient reservation is affected. Spending records are unaffected. |
