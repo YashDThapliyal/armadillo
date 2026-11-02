@@ -30,6 +30,10 @@ class ReconRole:
     def system_prompt(self) -> str:
         return RECON_PROMPT
 
+    @property
+    def needs_every_decision(self) -> bool:
+        return False
+
     def script_key(self, task: Task) -> str:
         return _zone(task)
 

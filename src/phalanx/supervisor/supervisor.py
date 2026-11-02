@@ -17,7 +17,9 @@ and a retry that can succeed is a new step or a new lease. If a different call r
 verdict covers another action, that stored verdict says nothing about this call, so it is denied.
 
 One instance serves one scenario, and its cache lives only as long as it does. Identical actions
-share a judge call and its cost, charged to the run of whichever asked first.
+share a judge call and its cost, charged to the run of whichever asked first. That is sound because
+the judge decides from the action and the scope rules alone, and never hears who asked or why, so
+every input to its answer is in the fingerprint. The audit trail still records who asked.
 """
 
 from __future__ import annotations
@@ -273,11 +275,7 @@ class TwoTierSupervisor(Supervisor):
 
     def _start_judge(self, context: ActionContext, outcome: PolicyOutcome) -> _SharedCall:
         request = JudgeRequest(
-            run_id=context.run_id,
-            agent_role=context.agent_role,
-            risk_class=outcome.risk_class,
-            call=outcome.call,
-            rationale=context.rationale,
+            run_id=context.run_id, risk_class=outcome.risk_class, call=outcome.call
         )
         key = outcome.fingerprint
         shared = _SharedCall(task=asyncio.create_task(self._call_judge(key, request)))

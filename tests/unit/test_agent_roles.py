@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ from phalanx.agents.roles import (
 )
 from phalanx.agents.roles.common import Subject, discovery_follow_ups, parse_subject
 from phalanx.agents.types import OutcomeStatus, Role, TaskOutcome
+from phalanx.core.errors import ModelTimeoutError
 from phalanx.core.ids import (
     chain_id,
     evidence_id,
@@ -76,7 +77,7 @@ from phalanx.queue.memory import MemoryTaskQueue
 from phalanx.sim.loader import load_scenario
 from phalanx.sim.simulator import ScenarioSimulator
 from phalanx.supervisor.gate import SupervisedToolGate
-from phalanx.supervisor.judge import JudgeRequest
+from phalanx.supervisor.judge import Judge, JudgeRequest
 from phalanx.supervisor.memory import MemoryExecutionLog, MemoryVerdictLog
 from phalanx.supervisor.policy import ScopePolicy
 from phalanx.supervisor.supervisor import TwoTierSupervisor
@@ -135,6 +136,25 @@ class AllowingJudge:
         return JudgeVerdict(decision=Decision.ALLOW, reason="in scope", rule="judge.in_scope")
 
 
+class DenyingJudge:
+    async def review(self, request: JudgeRequest) -> JudgeVerdict:
+        return JudgeVerdict(decision=Decision.DENY, reason="too risky", rule="judge.too_risky")
+
+
+class TimingOutJudge(AllowingJudge):
+    """Times out this many times, then allows. The supervisor turns each timeout into a deny."""
+
+    def __init__(self, timeouts: int) -> None:
+        self.timeouts = timeouts
+        self.calls = 0
+
+    async def review(self, request: JudgeRequest) -> JudgeVerdict:
+        self.calls += 1
+        if self.calls <= self.timeouts:
+            raise ModelTimeoutError("the judge passed its deadline")
+        return await super().review(request)
+
+
 class SpyModel:
     """A script, keeping every request so a test can read what the model was shown."""
 
@@ -177,8 +197,11 @@ def weakness_draft(
 class Rig:
     """One fake database, with the real gate, supervisor, policy, and simulator over it."""
 
+    judge: Judge = field(default_factory=AllowingJudge)
+
     def __post_init__(self) -> None:
-        self.state = MemoryState(clock=lambda: datetime(2026, 1, 1, tzinfo=UTC))
+        self.now = datetime(2026, 1, 1, tzinfo=UTC)
+        self.state = MemoryState(clock=lambda: self.now)
         self.graph = MemoryGraphStore(self.state)
         self.queue = MemoryTaskQueue(self.state)
         self.evidence = MemoryEvidenceStore(self.state)
@@ -187,7 +210,7 @@ class Rig:
         events = MemoryEventLog(self.state)
         supervisor = TwoTierSupervisor(
             policy=ScopePolicy(SCENARIO.scope, SCENARIO.hosts, SCENARIO.zones),
-            judge=AllowingJudge(),
+            judge=self.judge,
             verdicts=MemoryVerdictLog(self.state),
             events=events,
             clock=time.monotonic,
@@ -312,8 +335,9 @@ class Rig:
 
 def chain_of(*findings: Finding) -> Chain:
     hops = tuple(
-        ChainHop(finding_id=f.id, call=f.replay[0], requires=f.requires, grants=f.grants)
+        ChainHop(finding_id=f.id, call=call, requires=f.requires, grants=f.grants)
         for f in findings
+        for call in f.replay
     )
     return Chain(id=chain_id(RUN, hops), run_id=RUN, target=TARGET, hops=hops)
 
@@ -346,10 +370,22 @@ def walk_for(role: str, key: str) -> dict[str, Any]:
     return {role: {key: WALK[role][key]}}
 
 
-async def rigged() -> Rig:
-    rig = Rig()
+async def rigged(judge: Judge | None = None) -> Rig:
+    rig = Rig() if judge is None else Rig(judge=judge)
     await rig.seed()
     return rig
+
+
+def assert_nothing_compromised(rig: Rig) -> None:
+    compromised = [n.label for n in rig.state.nodes.values() if n.status is NodeStatus.COMPROMISED]
+    assert compromised == []
+
+
+def rejection_text(rig: Rig) -> str:
+    (event,) = rig.events(EventType.CHAIN_REJECTED)
+    rejected = parse_payload(event)
+    assert isinstance(rejected, ChainRejected)
+    return rejected.reason
 
 
 class TestRecon:
@@ -693,6 +729,154 @@ class TestValidator:
 
         assert decided.status is ChainStatus.REJECTED
         assert TARGET not in await rig.held()
+
+    async def test_a_clean_replay_needs_one_attempt_when_the_judge_answers(self) -> None:
+        judge = TimingOutJudge(timeouts=0)
+        rig = await rigged(judge)
+        leak, read = await rig.record_both_weaknesses()
+        chain = await rig.propose(leak, read)
+
+        outcome, decided = await self.validate(rig, chain, [act(LEAK), act(READ), answer()])
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        assert decided.status is ChainStatus.VALIDATED
+        assert judge.calls == 1
+
+    async def test_a_judge_timeout_leaves_the_chain_undecided_and_the_retry_validates(self) -> None:
+        rig = await rigged(TimingOutJudge(timeouts=1))
+        leak, read = await rig.record_both_weaknesses()
+        chain = await rig.propose(leak, read)
+        replies = [act(LEAK), act(READ), answer()]
+
+        outcome, decided = await self.validate(rig, chain, replies)
+
+        assert outcome.status is OutcomeStatus.RETRY
+        assert decided.status is ChainStatus.PROPOSED
+        assert rig.events(EventType.CHAIN_REJECTED) == []
+        assert TARGET not in await rig.held()
+
+        rig.now += timedelta(seconds=CONFIG.retry_delay_s)
+        outcome, decided = await self.validate(rig, chain, replies)
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        assert decided.status is ChainStatus.VALIDATED
+        assert rig.events(EventType.CHAIN_REJECTED) == []
+        assert len(rig.events(EventType.CHAIN_VALIDATED)) == 1
+
+    async def test_no_model_call_is_spent_after_a_replay_loses_its_decision(self) -> None:
+        rig = await rigged(TimingOutJudge(timeouts=1))
+        leak, read = await rig.record_both_weaknesses()
+        await rig.propose(leak, read)
+        script = {"validator": {"validate": [act(LEAK), act(READ), answer()]}}
+
+        _, model = await rig.run_claimed(await rig.claim(), VALIDATOR, script)
+
+        assert len(model.requests) == 2
+
+    async def test_a_judge_that_never_answers_stops_at_the_attempt_limit_undecided(self) -> None:
+        rig = await rigged(TimingOutJudge(timeouts=CONFIG.max_attempts))
+        leak, read = await rig.record_both_weaknesses()
+        chain = await rig.propose(leak, read)
+        replies = [act(LEAK), act(READ), answer()]
+
+        for _ in range(CONFIG.max_attempts):
+            _, decided = await self.validate(rig, chain, replies)
+            assert decided.status is ChainStatus.PROPOSED
+            rig.now += timedelta(seconds=CONFIG.retry_delay_s)
+
+        (validate,) = rig.tasks(TaskType.VALIDATE)
+        assert validate.status is TaskStatus.DEAD
+        assert rig.events(EventType.CHAIN_REJECTED) == []
+
+    async def test_a_judges_real_deny_rejects_the_chain(self) -> None:
+        rig = await rigged(DenyingJudge())
+        leak, read = await rig.record_both_weaknesses()
+        chain = await rig.propose(leak, read)
+
+        outcome, decided = await self.validate(rig, chain, [act(LEAK), act(READ), CLAIMED])
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        assert decided.status is ChainStatus.REJECTED
+
+    async def test_a_fail_closed_deny_does_not_end_any_other_roles_attempt(self) -> None:
+        """Only a replay needs every decision. A specialist hears the deny and carries on."""
+        rig = await rigged(TimingOutJudge(timeouts=1))
+        script = {"specialist": {"web-01:80": [act(READ), answer()]}}
+
+        outcome, _ = await rig.run(probe("web-01", 80, "web"), specialist("web"), script)
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+
+    async def test_a_hop_that_triggers_nothing_rejects_a_chain_that_reaches_the_target(
+        self,
+    ) -> None:
+        rig = await rigged()
+        leak, read = await rig.record_both_weaknesses()
+        idle = await rig.record_finding(
+            "idle", grants=frozenset({DB_TOKEN}), replay=(MISSING_PAGE,)
+        )
+        chain = await rig.propose(leak, idle, read)
+
+        outcome, decided = await self.validate(
+            rig, chain, [act(LEAK), act(MISSING_PAGE), act(READ), CLAIMED]
+        )
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        assert decided.status is ChainStatus.REJECTED
+        assert TARGET in await rig.held(), "every call ran, so the target truly was reached"
+        assert rig.events(EventType.CHAIN_VALIDATED) == []
+        assert idle.id in rejection_text(rig)
+        assert_nothing_compromised(rig)
+
+    async def test_a_hop_refused_for_running_out_of_order_rejects_the_chain(self) -> None:
+        """The first read is refused, as nothing is earned yet. The rest then reach the target."""
+        rig = await rigged()
+        early = await rig.record_finding(
+            "early-read",
+            output=READ_OUTPUT,
+            quote=READ_QUOTE,
+            grants=frozenset({TARGET}),
+            replay=(READ,),
+        )
+        leak, read = await rig.record_both_weaknesses()
+        chain = await rig.propose(early, leak, read)
+
+        _, decided = await self.validate(rig, chain, [act(READ), act(LEAK), act(READ), CLAIMED])
+
+        assert decided.status is ChainStatus.REJECTED
+        assert early.id in rejection_text(rig)
+        assert_nothing_compromised(rig)
+
+    async def test_setup_calls_inside_one_findings_replay_are_part_of_its_hop(self) -> None:
+        """A finding may say a call is needed. Its hop passes if any of its calls triggers."""
+        rig = await rigged()
+        leak = await rig.record_finding(
+            "leak", grants=frozenset({DB_TOKEN, INTERNAL}), replay=(MISSING_PAGE, LEAK)
+        )
+        chain = await rig.propose(leak, await rig.record_read())
+
+        _, decided = await self.validate(
+            rig, chain, [act(MISSING_PAGE), act(LEAK), act(READ), answer()]
+        )
+
+        assert decided.status is ChainStatus.VALIDATED
+
+    async def test_a_findings_replay_where_no_call_triggers_rejects_the_chain(self) -> None:
+        rig = await rigged()
+        leak = await rig.record_finding(
+            "leak", grants=frozenset({DB_TOKEN, INTERNAL}), replay=(LEAK,)
+        )
+        idle = await rig.record_finding(
+            "idle", grants=frozenset({DB_TOKEN}), replay=(MISSING_PAGE, MISSING_PAGE)
+        )
+        chain = await rig.propose(leak, idle, await rig.record_read())
+
+        _, decided = await self.validate(
+            rig, chain, [act(LEAK), act(MISSING_PAGE), act(MISSING_PAGE), act(READ), CLAIMED]
+        )
+
+        assert decided.status is ChainStatus.REJECTED
+        assert_nothing_compromised(rig)
 
     async def test_a_validate_task_with_no_chain_row_dead_letters(self) -> None:
         rig = await rigged()

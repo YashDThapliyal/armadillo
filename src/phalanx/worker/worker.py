@@ -24,6 +24,10 @@ and the signal it writes is how the orchestrator learns to finish the run. Witho
 would ever finish it, so the worker stops only once the signal has landed. Until then it keeps
 claiming: a refused task costs nothing, and the next refusal tries the signal again.
 
+Every worker also reads that signal, beside the run's status, before each claim and again after it.
+The orchestrator writes the signal and then waits for leases to end before it reports, so a claim is
+either one it sees and waits for, or one that reads the signal here and goes back without running.
+
 A refusal that is only ``BUDGET_HELD`` signals nothing and stops nothing. The money is held by calls
 in flight, which settle, or expire and stay charged. So each such refusal is followed by more room
 or by a final refusal, and a run cannot go round this forever.
@@ -64,6 +68,7 @@ logger = logging.getLogger(__name__)
 
 type RoleResolver = Callable[[Task], Role]
 type Sleep = Callable[[float], Awaitable[None]]
+type BudgetStop = Callable[[RunId], Awaitable[bool]]
 
 STOP_SHUTDOWN = "shutdown"
 STOP_DRAINED = "queue_drained"
@@ -111,10 +116,14 @@ class WorkerConfig:
 
 @dataclass(frozen=True)
 class WorkerDeps:
-    """``agents.queue`` is the worker's queue too, so a claim and its commit share one store."""
+    """``agents.queue`` is the worker's queue too, so a claim and its commit share one store.
+
+    ``budget_stop`` says whether the run has been told to stop for budget.
+    """
 
     agents: AgentDeps
     runs: RunStore
+    budget_stop: BudgetStop
     events: EventLog
     roles: RoleResolver
     rng: random.Random
@@ -329,17 +338,37 @@ class Worker:
         """
         if self._budget_refused.is_set():
             return _Stop(STOP_BUDGET)
-        run = await self._deps.runs.get(self._config.run_id)
-        if run.status is not RunStatus.RUNNING:
-            return _Stop(f"{STOP_RUN_PREFIX}{run.status.value}")
+        told = await self._told_to_stop()
+        if told is not None:
+            return told
         queue = self._deps.agents.queue
         claimed = await queue.claim(
             self._config.run_id, self._me(), lease_duration_s=self._config.loop.lease_duration_s
         )
         if claimed is not None:
-            return claimed
+            return await self._confirmed(claimed)
         stats = await queue.stats(self._config.run_id)
         return _Stop(STOP_DRAINED) if stats.drained and self._config.stop_when_drained else None
+
+    async def _told_to_stop(self) -> _Stop | None:
+        run = await self._deps.runs.get(self._config.run_id)
+        if run.status is not RunStatus.RUNNING:
+            return _Stop(f"{STOP_RUN_PREFIX}{run.status.value}")
+        return _Stop(STOP_BUDGET) if await self._deps.budget_stop(self._config.run_id) else None
+
+    async def _confirmed(self, claimed: ClaimedTask) -> ClaimedTask | _Stop:
+        """The second half of the stop handshake: see the module docstring. A claim that cannot be
+        confirmed goes back too, so it costs no attempt and does not wait out its lease.
+        """
+        try:
+            told = await self._told_to_stop()
+        except PhalanxError:
+            await _protected(self._hand_back(claimed))
+            raise
+        if told is None:
+            return claimed
+        await _protected(self._hand_back(claimed))
+        return told
 
     async def _slot_free(self) -> None:
         while len(self._agents) >= self._config.concurrency and not self._stop.is_set():

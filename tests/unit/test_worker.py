@@ -42,6 +42,7 @@ from phalanx.core.types import (
     Capability,
     ChainId,
     ChainSearchPayload,
+    ClaimedTask,
     Event,
     EventDraft,
     EventType,
@@ -254,6 +255,7 @@ class Rig:
         self.model = GatedModel()
         self.sleep = ControlledSleep()
         self.log = events(self.state) if events else MemoryEventLog(self.state)
+        self.stop_answers: list[bool | Exception] = []
         role = ZoneRole(crash_on=crash_on)
         self.worker = Worker(
             WorkerDeps(
@@ -269,6 +271,7 @@ class Rig:
                     sleep=heartbeats_wait,
                 ),
                 runs=self.runs,
+                budget_stop=self.budget_stop,
                 events=self.log,
                 roles=roles or (lambda _: role),
                 rng=random.Random(0),  # noqa: S311 - jitter, not security
@@ -300,6 +303,13 @@ class Rig:
 
     def start(self) -> asyncio.Task[str]:
         return asyncio.create_task(self.worker.run())
+
+    async def budget_stop(self, run_id: RunId) -> bool:
+        """Answers from a list, one per read, and then says no signal has landed."""
+        answer = self.stop_answers.pop(0) if self.stop_answers else False
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 def _recon(zone: str) -> TaskDraft:
@@ -431,6 +441,58 @@ class TestStopsWithTheRun:
         assert rig.task("a").status is TaskStatus.COMPLETED
         assert rig.task("b").status is TaskStatus.PENDING
         assert rig.task("b").attempts == 0
+
+
+class TestBudgetStopSignal:
+    """The orchestrator's half of the handshake is that it reads leases after writing the signal.
+
+    This half is reading the signal after claiming. So either the orchestrator sees the lease and
+    waits, or the worker sees the signal and never starts the agent.
+    """
+
+    async def test_a_signal_that_has_landed_stops_claiming(self) -> None:
+        rig = Rig()
+        await rig.seed("a")
+        rig.stop_answers = [True]
+        assert await within(rig.worker.run()) == STOP_BUDGET
+        assert rig.task("a").status is TaskStatus.PENDING
+        assert rig.task("a").attempts == 0
+
+    async def test_a_signal_landing_during_the_claim_hands_the_task_back_unrun(self) -> None:
+        rig = Rig()
+        await rig.seed("a")
+        rig.stop_answers = [False, True]
+        assert await within(rig.worker.run()) == STOP_BUDGET
+        assert rig.task("a").status is TaskStatus.PENDING
+        assert rig.task("a").attempts == 0
+        assert rig.model.calls == []
+
+    async def test_the_run_finishing_during_the_claim_hands_the_task_back_unrun(self) -> None:
+        rig = Rig()
+        await rig.seed("a")
+        real_claim = rig.queue.claim
+
+        async def claim_then_finish(*args: Any, **kwargs: Any) -> ClaimedTask | None:
+            claimed = await real_claim(*args, **kwargs)
+            await rig.runs.finish(RUN, RunStatus.BUDGET_EXHAUSTED)
+            return claimed
+
+        rig.queue.claim = claim_then_finish  # type: ignore[method-assign]
+        assert await within(rig.worker.run()) == "run_budget_exhausted"
+        assert rig.task("a").status is TaskStatus.PENDING
+        assert rig.task("a").attempts == 0
+        assert rig.model.calls == []
+
+    async def test_a_claim_it_cannot_confirm_goes_back_rather_than_waiting_out_its_lease(
+        self,
+    ) -> None:
+        rig = Rig()
+        await rig.seed("a")
+        rig.stop_answers = [False, DatabaseUnavailableError("down"), True]
+        assert await within(rig.worker.run()) == STOP_BUDGET
+        assert rig.task("a").status is TaskStatus.PENDING
+        assert rig.task("a").attempts == 0
+        assert rig.model.calls == []
 
 
 class TestServingUntilTheRunEnds:

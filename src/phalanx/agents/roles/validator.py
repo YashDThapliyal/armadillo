@@ -2,15 +2,22 @@
 
 ``Role`` holds no gate and the loop issues only the calls a model asks for, so the model relays each
 hop's call. It cannot affect the result beyond failing to relay: ``build_commit`` validates a chain
-only if the attempt's executions are exactly the hop calls in order, and they reached the target.
-Its findings, rationale, and claimed grants are never read. A model that relays badly costs a false
-rejection. It can never cause a false validation.
+only if the attempt's executions are exactly the hop calls in order, every hop triggered a weakness,
+and together they reached the target. Its findings, rationale, and claimed grants are never read. A
+model that relays badly costs a false rejection. It can never cause a false validation.
 
-The replay must start from entry, which is ``ReplayAwareState``'s job in the gate.
+The replay must start from entry, which is ``ReplayAwareState``'s job in the gate. So a hop run
+before what it needs has been earned triggers nothing, and order is proved by each having triggered.
+
+Only a decision can reject. A deny by policy or judge, heard by the model, leaves the replay short
+and rejects the chain. A fail-closed deny means nobody decided, so ``needs_every_decision`` has the
+loop end the attempt as a retry before anything reaches ``build_commit``. The chain stays proposed.
+If the attempts run out the task dead-letters, and the chain is still undecided rather than refuted.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -29,6 +36,7 @@ from phalanx.core.ids import tool_call_fingerprint
 from phalanx.core.types import (
     Capability,
     Chain,
+    ChainHop,
     ChainStatus,
     EventDraft,
     EventType,
@@ -49,6 +57,25 @@ def _triggered(executions: Iterable[ToolExecution]) -> tuple[WeaknessId, ...]:
     return tuple(dict.fromkeys(weakness for x in executions for weakness in x.triggered))
 
 
+def _finding_of(run: tuple[ChainHop, ToolExecution]) -> FindingId:
+    return run[0].finding_id
+
+
+def first_idle_hop(chain: Chain, executions: tuple[ToolExecution, ...]) -> FindingId | None:
+    """The first finding whose calls triggered nothing, given one execution per ``ChainHop``.
+
+    A hop is one finding, not one call. ``ChainHop`` holds a single call, so a finding whose replay
+    takes several has several records in a row, and the chain's calls cannot be trimmed when it is
+    built, as only this log knows which ones trigger. So a setup call that triggers nothing is fine
+    if another call of the same finding triggers. A finding with no such call is a failed hop.
+    """
+    runs = zip(chain.hops, executions, strict=True)
+    for finding, calls in itertools.groupby(runs, key=_finding_of):
+        if not any(execution.triggered for _, execution in calls):
+            return finding
+    return None
+
+
 def rejection_reason(chain: Chain, executions: tuple[ToolExecution, ...]) -> str | None:
     """Why this replay does not prove the chain, or None if it does. Reads only trusted records."""
     expected = tuple(tool_call_fingerprint(hop.call) for hop in chain.hops)
@@ -57,8 +84,11 @@ def rejection_reason(chain: Chain, executions: tuple[ToolExecution, ...]) -> str
             f"replay was not exactly the hop calls in order: {len(executions)} calls ran "
             f"for {len(expected)} hops"
         )
+    idle = first_idle_hop(chain, executions)
+    if idle is not None:
+        return f"replay ran every hop call but the hop for finding {idle} triggered nothing"
     granted = frozenset[Capability]().union(*(x.granted for x in executions))
-    if chain.target not in granted or not _triggered(executions):
+    if chain.target not in granted:
         return f"replay ran every hop call but did not reach {chain.target}"
     return None
 
@@ -135,6 +165,10 @@ class ValidatorRole:
     @property
     def system_prompt(self) -> str:
         return VALIDATOR_PROMPT
+
+    @property
+    def needs_every_decision(self) -> bool:
+        return True
 
     def script_key(self, task: Task) -> str:
         return SCRIPT_KEY
