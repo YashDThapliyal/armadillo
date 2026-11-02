@@ -1,0 +1,21 @@
+# WP-F.1, WP-F.2 acceptance, 2026-11-02
+$ uv run ruff check .
+All checks passed!
+$ uv run ruff format --check .
+122 files already formatted
+$ uv run mypy --strict src
+Success: no issues found in 61 source files
+$ uv run lint-imports
+core is pure: it imports nothing else in phalanx KEPT
+Contracts: 1 kept, 0 broken.
+$ .venv/bin/pytest -q   (same environment as uv run, under a 500s alarm so nothing outlives the run)
+1651 passed in 81.01s (0:01:21)
+$ .venv/bin/pytest -q --cov=phalanx.supervisor tests/unit/test_supervisor_policy.py tests/unit/test_supervisor_judge.py tests/unit/test_supervisor.py tests/unit/test_tool_gate.py tests/integration/test_gate_postgres.py
+src/phalanx/supervisor/gate.py            38      0   100%
+src/phalanx/supervisor/judge.py           49      0   100%
+src/phalanx/supervisor/policy.py         108      0   100%
+src/phalanx/supervisor/supervisor.py     177      0   100%
+230 passed in 1.88s
+# Manual mutation check: 46 hand-written mutants of policy, judge, supervisor, and gate, each run
+# against the unit tests. All killed. One survived the first pass (removing the in-flight delete on
+# abandon), which led to test_a_newcomer_never_joins_a_call_that_is_still_dying.
