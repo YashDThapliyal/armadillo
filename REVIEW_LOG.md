@@ -163,3 +163,14 @@ Findings: critical 0, major 4, minor 1.
 | Major | `invariants.py`: completion time does not prove a search read the finding | Fixed. A completed run needs a completed final search over its exact finding set, using one key derivation shared by orchestrator and checker. |
 | Major | `chaos/harness.py`: database drops can hit only idle connections | Fixed. Drops fire only with a result write in flight, and evidence requires an interrupted write. This exposed one real defect, on seed 63, where a retried failure lost its original reason. Fixed in `agents/loop.py`. |
 | Minor | `worker.py`: cancellation during post-claim confirmation strands a known lease | Fixed with a shielded, bounded release. |
+
+## Phase 2 round 3 (fix diff)
+
+Findings: critical 0, major 4, minor 0.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `orchestrator.py`: a slow fence sweep can reclaim its own tasks and bury them | Fix dispatched: abandon and release a sweep nearing its lease, and dedupe held tasks. |
+| Major | `loop.py`: a judge budget hold charges attempts, so scheduling can lose work | Fix dispatched: the action stays blocked, and the task waits without penalty as with its own budget hold. |
+| Major | `invariants.py`: a stopped run excuses searches with no row at all | Fix dispatched: a stopped run still needs a chain search row. |
+| Major | `chaos/harness.py`: a sampled backend may have committed before termination, so evidence does not prove an interruption | Disagree that this is major. Justification: exact proof of write recovery comes from the deterministic integration tests that park a writer inside its transaction and kill it. Chaos adds randomized timing, and the only overclaim is the name and wording. Fix dispatched: rename the evidence to say the drop targeted in-flight writes. |
