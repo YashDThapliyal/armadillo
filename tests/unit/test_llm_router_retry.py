@@ -2,6 +2,7 @@
 
 import asyncio
 import random
+from typing import Any
 
 import pytest
 from test_llm_router_support import (
@@ -23,12 +24,9 @@ from test_llm_router_support import (
 from phalanx.core.errors import (
     BudgetExhaustedError,
 )
+from phalanx.llm.breaker import CircuitBreaker, CircuitBreakerConfig
 from phalanx.llm.interface import (
     Provider,
-)
-from phalanx.llm.router import (
-    CircuitBreakerConfig,
-    _CircuitBreaker,
 )
 
 
@@ -69,6 +67,28 @@ async def test_retry_after_is_honored_when_longer_than_the_jitter() -> None:
 
     assert rig.time.sleeps == [7.5]
     assert len(rig.primary.calls) == 2
+
+
+async def test_a_short_retry_after_pauses_the_provider_for_a_concurrent_caller() -> None:
+    primary = FakeProvider(CHEAP, rate_limited(retry_after_s=7.5))  # under the 8 s backoff cap
+    rig = Rig(primary)
+    second: list[asyncio.Task[Any]] = []
+
+    async def second_caller_arrives_during_the_pause() -> None:
+        if not second:
+            second.append(asyncio.ensure_future(rig.complete("other")))
+            for _ in range(50):
+                await asyncio.sleep(0)
+
+    rig.sleep_hook = second_caller_arrives_during_the_pause
+
+    first = await rig.complete()
+    other = await second[0]
+
+    assert other.provider is Provider.OPENAI  # failed over without touching the paused provider
+    assert [len(calls) for calls in primary.calls] == [1, 1]  # the first caller and its one retry
+    assert first.provider is Provider.ANTHROPIC
+    assert rig.time.sleeps == [7.5]
 
 
 async def test_shorter_retry_after_does_not_shorten_the_backoff() -> None:
@@ -209,7 +229,7 @@ async def test_only_one_probe_runs_at_a_time_while_the_others_use_the_failover()
 
 def test_a_late_success_from_before_the_circuit_opened_does_not_close_it() -> None:
     time = FakeTime()
-    breaker = _CircuitBreaker(
+    breaker = CircuitBreaker(
         CircuitBreakerConfig(failure_threshold=1, cooldown_s=COOLDOWN_S), time.clock
     )
     straggler = breaker.enter()
@@ -225,7 +245,7 @@ def test_a_late_success_from_before_the_circuit_opened_does_not_close_it() -> No
 
 def test_a_late_failure_from_before_the_circuit_opened_does_not_extend_the_cooldown() -> None:
     time = FakeTime()
-    breaker = _CircuitBreaker(
+    breaker = CircuitBreaker(
         CircuitBreakerConfig(failure_threshold=1, cooldown_s=COOLDOWN_S), time.clock
     )
     straggler = breaker.enter()

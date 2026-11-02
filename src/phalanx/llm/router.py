@@ -32,7 +32,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Protocol, Self
 
@@ -54,6 +53,7 @@ from phalanx.core.errors import (
 )
 from phalanx.core.types import Frozen, Reservation
 from phalanx.llm.anthropic import AnthropicAdapter, AnthropicToolChoice
+from phalanx.llm.breaker import CircuitBreaker, CircuitBreakerConfig, Permit
 from phalanx.llm.budget import to_ledger_usd
 from phalanx.llm.client import (
     AdapterReply,
@@ -124,11 +124,6 @@ class RateLimit(Frozen):
                 f"burst {self.burst} cannot give each of {process_share} processes one token"
             )
         return RateLimit(requests_per_second=self.requests_per_second / process_share, burst=burst)
-
-
-class CircuitBreakerConfig(Frozen):
-    failure_threshold: int = Field(ge=1)
-    cooldown_s: float = Field(gt=0, allow_inf_nan=False)
 
 
 class AccountingConfig(Frozen):
@@ -219,107 +214,6 @@ class Rng(Protocol):
         ...
 
 
-class _BreakerState(Enum):
-    CLOSED = auto()
-    OPEN = auto()
-    PROBING = auto()
-
-
-@dataclass(frozen=True, eq=False)
-class _Permit:
-    """Compared by identity: each probe permit is its own claim on the half-open circuit."""
-
-    is_probe: bool
-
-
-class _CircuitBreaker:
-    """Consecutive failures shift traffic away. After a cooldown, one probe tests the way back.
-
-    Results from calls that began before the circuit opened cannot close it: only a probe can.
-    At most one probe permit is live at a time, and it stays live until its holder reports.
-    """
-
-    def __init__(self, config: CircuitBreakerConfig, clock: Callable[[], float]) -> None:
-        self._config = config
-        self._clock = clock
-        self._state = _BreakerState.CLOSED
-        self._failures = 0
-        self._open_until = 0.0
-        self._held_until = 0.0
-        self._probe: _Permit | None = None
-        self._next_block: asyncio.Future[None] | None = None
-
-    def enter(self) -> _Permit | None:
-        """Ask to make one call. ``None`` means this provider should not be called now."""
-        now = self._clock()
-        if now < self._held_until:
-            return None
-        if self._state is _BreakerState.CLOSED:
-            return _Permit(is_probe=False)
-        if self._state is _BreakerState.OPEN and now >= self._open_until:
-            self._state = _BreakerState.PROBING
-            self._probe = _Permit(is_probe=True)
-            return self._probe
-        return None
-
-    def accepting(self) -> bool:
-        """Whether a normal call would be let through, without asking to make one."""
-        return self._state is _BreakerState.CLOSED and self._clock() >= self._held_until
-
-    def may_send(self, permit: _Permit) -> bool:
-        """Whether a permit from earlier still allows sending now. A probe must be the live one."""
-        if permit.is_probe:
-            return permit is self._probe and self._clock() >= self._held_until
-        return self.accepting()
-
-    def next_block(self) -> asyncio.Future[None]:
-        """Done the next time this provider becomes blocked. Waiters must not cancel it."""
-        if self._next_block is None:
-            self._next_block = asyncio.get_running_loop().create_future()
-        return self._next_block
-
-    def hold_for(self, seconds: float) -> None:
-        """Honor a provider's request to stay away, for every caller."""
-        self._held_until = max(self._held_until, self._clock() + seconds)
-        self._announce_block()
-
-    def succeeded(self, permit: _Permit) -> None:
-        if permit is self._probe or self._state is _BreakerState.CLOSED:
-            self._state = _BreakerState.CLOSED
-            self._failures = 0
-            self._probe = None
-
-    def failed(self, permit: _Permit) -> None:
-        if permit is self._probe:
-            self._open()
-        elif self._state is _BreakerState.CLOSED:
-            self._failures += 1
-            if self._failures >= self._config.failure_threshold:
-                self._open()
-
-    def abandoned(self, permit: _Permit) -> None:
-        """The call says nothing about the provider's health. Let the next caller probe instead.
-
-        Does nothing if the call already reported, so a settle cancelled after a probe's reply
-        cannot undo what the reply showed.
-        """
-        if permit is self._probe:
-            self._state = _BreakerState.OPEN
-            self._probe = None
-
-    def _open(self) -> None:
-        self._state = _BreakerState.OPEN
-        self._failures = 0
-        self._probe = None
-        self._open_until = self._clock() + self._config.cooldown_s
-        self._announce_block()
-
-    def _announce_block(self) -> None:
-        if self._next_block is not None:
-            self._next_block.set_result(None)
-            self._next_block = None
-
-
 class _ProviderSkippedError(TransientError):
     """The circuit is open or the provider asked us to wait, so no call was made."""
 
@@ -354,7 +248,7 @@ class _Shared:
     retry: RetryPolicy
     accounting: AccountingConfig
     buckets: Mapping[Provider, TokenBucket]
-    breakers: Mapping[Provider, _CircuitBreaker]
+    breakers: Mapping[Provider, CircuitBreaker]
     sleep: Callable[[float], Awaitable[None]]
     rng: Rng
     new_id: Callable[[], str]
@@ -459,17 +353,19 @@ class _MeteredAdapter:
         """How long to wait before retrying, or ``None`` to leave this provider."""
         retry = self._shared.retry
         retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
-        if attempt >= retry.max_retries or not self._breaker.accepting():
-            return None  # this also covers a long Retry-After, which holds the provider
+        if attempt >= retry.max_retries or (retry_after or 0.0) > retry.backoff_max_s:
+            return None  # a Retry-After beyond the backoff cap means: go elsewhere
         ceiling = min(retry.backoff_max_s, retry.backoff_base_s * 2**attempt)
-        return max(self._shared.rng.uniform(0.0, ceiling), retry_after or 0.0)
+        delay = max(self._shared.rng.uniform(0.0, ceiling), retry_after or 0.0)
+        # A circuit opened meanwhile, or a pause longer than this wait, ends the retries here.
+        return delay if self._breaker.accepting_after(delay) else None
 
     def _report_failure(
-        self, permit: _Permit, exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError
+        self, permit: Permit, exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError
     ) -> None:
         self._breaker.failed(permit)
         retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
-        if retry_after is not None and retry_after > self._shared.retry.backoff_max_s:
+        if retry_after is not None:
             self._breaker.hold_for(retry_after)
 
     async def _guarded(
@@ -499,7 +395,7 @@ class _MeteredAdapter:
             self._breaker.abandoned(permit)
             raise
 
-    async def _take_rate_token(self, permit: _Permit) -> None:
+    async def _take_rate_token(self, permit: Permit) -> None:
         """Wait for a token, raising ``_ProviderSkippedError`` if sending is no longer allowed.
 
         A block cancels the wait, and a cancelled waiter has taken no token. A token that arrives in
@@ -522,7 +418,7 @@ class _MeteredAdapter:
         raise _ProviderSkippedError(f"{self.provider} became blocked before this call was sent")
 
     async def _metered(
-        self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal, permit: _Permit
+        self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal, permit: Permit
     ) -> AdapterReply:
         """Expire, reserve, take a rate limit token, recheck, call, and settle, in that order.
 
@@ -666,7 +562,7 @@ class RoutedModelClient:
             # divided. A breaker is only this process's own evidence: each process learns of an
             # outage from its own calls, at the cost of up to one probe per process after cooldown.
             breakers={
-                provider: _CircuitBreaker(config.circuit_breaker, clock)
+                provider: CircuitBreaker(config.circuit_breaker, clock)
                 for provider in config.rate_limits
             },
             sleep=sleep,
