@@ -19,10 +19,14 @@ state that is already durable in the tasks table. Failing on it would turn a log
 queue outage and leave a claimed task unworked, while the record it would have added can still be
 read from the table. So this event failure is logged and work continues.
 
-A budget refusal stops this worker's claiming, since every further task would be refused too, and
-the signal it writes is how the orchestrator learns to finish the run. Without the signal nobody
+A final budget refusal stops this worker's claiming, since every further task would be refused too,
+and the signal it writes is how the orchestrator learns to finish the run. Without the signal nobody
 would ever finish it, so the worker stops only once the signal has landed. Until then it keeps
 claiming: a refused task costs nothing, and the next refusal tries the signal again.
+
+A refusal that is only ``BUDGET_HELD`` signals nothing and stops nothing. The money is held by calls
+in flight, which settle, or expire and stay charged. So each such refusal is followed by more room
+or by a final refusal, and a run cannot go round this forever.
 """
 
 from __future__ import annotations
@@ -400,7 +404,7 @@ class Worker:
                 return
             case OutcomeStatus.DEAD_LETTERED | OutcomeStatus.REFUSED:
                 await self._emit(_dead_event(claimed, reason))
-            case OutcomeStatus.RETRY | OutcomeStatus.LEASE_LOST:
+            case OutcomeStatus.RETRY | OutcomeStatus.LEASE_LOST | OutcomeStatus.BUDGET_HELD:
                 await self._report_handback(claimed, reason)
             case OutcomeStatus.BUDGET_EXHAUSTED:
                 await self._signal_budget_refused(claimed, reason)

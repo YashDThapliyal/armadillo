@@ -17,7 +17,12 @@ from phalanx.core.errors import (
     SerializationConflictError,
 )
 from phalanx.core.types import BudgetSnapshot, Reservation, RunId
-from phalanx.llm.budget import MemoryBudgetLedger, PostgresBudgetLedger, to_ledger_usd
+from phalanx.llm.budget import (
+    BudgetHeldError,
+    MemoryBudgetLedger,
+    PostgresBudgetLedger,
+    to_ledger_usd,
+)
 from phalanx.llm.interface import BudgetLedger, Usage
 
 LATER_S = 3600.0
@@ -231,6 +236,53 @@ class BudgetLedgerContract:
 
         snapshot = await harness.ledger.snapshot(RUN)
         assert (snapshot.reserved_usd, snapshot.spent_usd) == (0.0, 0.75)
+
+    async def test_a_refusal_with_money_only_held_says_so(self, harness: Harness) -> None:
+        await harness.add_run(RUN, budget_usd=1.0)
+        await harness.ledger.reserve(reservation("a", 0.6), expires_in_s=LATER_S)
+        with pytest.raises(BudgetHeldError):
+            await harness.ledger.reserve(reservation("b", 0.6), expires_in_s=LATER_S)
+        assert (await harness.ledger.snapshot(RUN)).reserved_usd == 0.6, "a refusal holds nothing"
+
+    async def test_a_request_too_big_for_the_budget_is_a_final_refusal(
+        self, harness: Harness
+    ) -> None:
+        await harness.add_run(RUN, budget_usd=1.0)
+        await harness.ledger.reserve(reservation("a", 0.1), expires_in_s=LATER_S)
+        with pytest.raises(BudgetExhaustedError) as refused:
+            await harness.ledger.reserve(reservation("b", 1.01), expires_in_s=LATER_S)
+        assert not isinstance(refused.value, BudgetHeldError)
+
+    async def test_spending_alone_makes_a_refusal_final(self, harness: Harness) -> None:
+        await harness.add_run(RUN, budget_usd=1.0)
+        await harness.ledger.reserve(reservation("a", 0.6), expires_in_s=LATER_S)
+        await harness.ledger.settle("a", usage=Usage(cost_usd=0.6))
+        with pytest.raises(BudgetExhaustedError) as refused:
+            await harness.ledger.reserve(reservation("b", 0.5), expires_in_s=LATER_S)
+        assert not isinstance(refused.value, BudgetHeldError)
+
+    async def test_a_request_that_exactly_fits_the_unspent_money_is_only_held(
+        self, harness: Harness
+    ) -> None:
+        """The boundary is exact in microdollars: 0.1 + 0.2 must not read as over 0.3."""
+        await harness.add_run(RUN, budget_usd=0.3)
+        await harness.ledger.reserve(reservation("a", 0.1), expires_in_s=LATER_S)
+        await harness.ledger.settle("a", usage=Usage(cost_usd=0.1))
+        await harness.ledger.reserve(reservation("b", 0.1), expires_in_s=LATER_S)
+        with pytest.raises(BudgetHeldError):
+            await harness.ledger.reserve(reservation("c", 0.2), expires_in_s=LATER_S)
+
+    async def test_a_held_refusal_turns_final_once_the_holder_expires_charged(
+        self, harness: Harness
+    ) -> None:
+        await harness.add_run(RUN, budget_usd=1.0)
+        await harness.ledger.reserve(reservation("dead", 0.6), expires_in_s=0.0)
+        with pytest.raises(BudgetHeldError):
+            await harness.ledger.reserve(reservation("b", 0.6), expires_in_s=LATER_S)
+        await harness.ledger.expire(RUN)
+        with pytest.raises(BudgetExhaustedError) as refused:
+            await harness.ledger.reserve(reservation("c", 0.6), expires_in_s=LATER_S)
+        assert not isinstance(refused.value, BudgetHeldError)
 
     async def test_late_settle_after_expiry_corrects_the_charge_exactly_once(
         self, harness: Harness

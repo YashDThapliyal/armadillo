@@ -198,6 +198,7 @@ def loop_config(settings: Settings) -> LoopConfig:
         heartbeat_interval_s=settings.heartbeat_interval_s,
         retry_delay_s=settings.worker_retry_delay_s,
         release_timeout_s=settings.worker_settle_timeout_s,
+        step_event_timeout_s=settings.worker_settle_timeout_s,
         max_attempts=settings.max_task_attempts,
     )
 
@@ -315,6 +316,7 @@ def _build_worker(
         queue=stores.queue,
         uow=stores.uow,
         executions=stores.executions,
+        events=stores.events,
     )
     deps = WorkerDeps(
         agents=agents,

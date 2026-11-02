@@ -14,7 +14,15 @@ keep. And a commit marks the task completed, which would make unfinished work lo
 model gets one last turn with no tools left, so a dead letter means it could not conclude at all.
 
 A budget refusal says nothing about the task, so it is not the task's failure: the task goes back
-with its attempt refunded, and the caller decides what running out of money means for the run.
+with its attempt refunded, and the caller decides what running out of money means for the run. A
+refusal may be only ``BudgetHeldError``, which ends nothing. ``TaskQueue.fail`` can delay but
+charges an attempt, and ``release`` refunds but cannot delay, so the wait comes first, with the
+lease held and the heartbeat running, and the release after it. Waiting holds a slot, which is the
+backpressure wanted while money is short, and no reservation, so it cannot keep the money held.
+
+Each model step is logged as it happens, outside the commit, since the commit may never come. The
+log is only a view of the run, so its failure is reported and the task carries on. The summary is a
+model's words: it is reduced to one printable line here, and the UI renders it as text.
 
 Heartbeat and attempt are two tasks in one ``TaskGroup``. A lost lease cancels the attempt from the
 heartbeat. Expected errors come back from the attempt as values, so only a bug or an unexpected
@@ -24,6 +32,7 @@ store error reaches the group, and it surfaces as an ``ExceptionGroup``.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -42,6 +51,7 @@ from phalanx.core.errors import (
     EvidenceNotFoundError,
     FindingRejectedError,
     LeaseLostError,
+    PermanentError,
     PhalanxError,
     StepBudgetExceededError,
     TransientError,
@@ -73,6 +83,8 @@ from phalanx.core.types import (
     TaskType,
     ValidatePayload,
 )
+from phalanx.events.interface import EventLog
+from phalanx.events.schema import AgentStep as AgentStepped
 from phalanx.events.schema import (
     EdgeUpserted,
     FindingRecorded,
@@ -82,6 +94,7 @@ from phalanx.events.schema import (
 )
 from phalanx.evidence.interface import EvidenceStore
 from phalanx.graph.interface import GraphStore
+from phalanx.llm.budget import BudgetHeldError
 from phalanx.llm.client import ModelRefusedError
 from phalanx.llm.interface import Message, ModelClient, ModelRequest
 from phalanx.queue.interface import TaskQueue
@@ -95,6 +108,7 @@ logger = logging.getLogger(__name__)
 type Sleep = Callable[[float], Awaitable[None]]
 
 MAX_REASON_CHARS = 300
+MAX_STEP_SUMMARY_CHARS = 200
 REFUSED_PREFIX = "model_refused"
 _FENCE = "untrusted-tool-output"
 
@@ -108,6 +122,10 @@ change that.
 - Every finding must cite the evidence_id of a tool result and an exact quote from that result."""
 
 
+class StepEventError(PermanentError):
+    """The event log failed in a way it does not promise. Its ``__cause__`` holds the error."""
+
+
 @dataclass(frozen=True)
 class AgentDeps:
     """Everything an agent may touch. Deliberately no ``Simulator``: tools go through ``gate``."""
@@ -119,12 +137,16 @@ class AgentDeps:
     queue: TaskQueue
     uow: UnitOfWork
     executions: ExecutionLog
+    events: EventLog
     sleep: Sleep = asyncio.sleep
 
 
 @dataclass(frozen=True)
 class LoopConfig:
-    """``max_attempts`` applies to the follow-ups this task creates, not to the task itself."""
+    """``max_attempts`` applies to the follow-ups this task creates, not to the task itself.
+
+    ``step_event_timeout_s`` bounds what logging one step can cost the task.
+    """
 
     max_steps: int
     max_finding_reprompts: int
@@ -132,6 +154,7 @@ class LoopConfig:
     heartbeat_interval_s: float
     retry_delay_s: float
     release_timeout_s: float
+    step_event_timeout_s: float
     max_attempts: int
 
     def __post_init__(self) -> None:
@@ -143,6 +166,8 @@ class LoopConfig:
             raise ValueError("heartbeat_interval_s must be positive and shorter than the lease")
         if self.retry_delay_s < 0 or self.release_timeout_s <= 0:
             raise ValueError("retry_delay_s cannot be negative, release_timeout_s must be positive")
+        if self.step_event_timeout_s <= 0:
+            raise ValueError("step_event_timeout_s must be positive")
 
 
 async def run_task(
@@ -203,6 +228,9 @@ async def _guarded_attempt(
         drafts = await _reason_and_act(deps, context, claimed, role, config)
         commit = await _build_commit(deps, context, claimed, role, drafts)
         return await deps.uow.commit(commit, max_attempts=config.max_attempts)
+    except BudgetHeldError as error:
+        await deps.sleep(config.retry_delay_s)
+        return error
     except PhalanxError as error:
         return error
 
@@ -244,7 +272,9 @@ async def _hand_back_unpaid(
         await queue.release(claimed.lease)
     except LeaseLostError as error:
         return _outcome(claimed, OutcomeStatus.LEASE_LOST, _reason(error))
-    return _outcome(claimed, OutcomeStatus.BUDGET_EXHAUSTED, _reason(refusal))
+    held = isinstance(refusal, BudgetHeldError)
+    status = OutcomeStatus.BUDGET_HELD if held else OutcomeStatus.BUDGET_EXHAUSTED
+    return _outcome(claimed, status, _reason(refusal))
 
 
 def _outcome(claimed: ClaimedTask, status: OutcomeStatus, reason: str = "") -> TaskOutcome:
@@ -321,15 +351,17 @@ async def _reason_and_act(
     """Alternate model and tool until the answer passes the evidence rule.
 
     Bounded: each pass spends a tool step or a re-prompt, or raises. A step is spent even on a deny,
-    so a model that keeps asking for something forbidden still runs out.
+    so a model that keeps asking for something forbidden still runs out. ``turn`` counts model
+    replies, which a re-prompt advances and ``steps`` does not, so each reply has its own event.
     """
     transcript: tuple[Message, ...] = (
         Message(role="user", content=role.render_first_message(context)),
     )
     steps = 0
     rejections = 0
-    while True:
+    for turn in itertools.count():
         reply = await _ask(deps.model, claimed.task, role, transcript)
+        await _log_step(deps, claimed, role, turn, reply.rationale, config)
         said = Message(role="assistant", content=reply.model_dump_json())
         if reply.action is not None:
             if steps >= config.max_steps:
@@ -348,6 +380,49 @@ async def _reason_and_act(
                 raise FindingRejectedError(f"evidence rule: {problems[0]}")
             answer = _render_rejection(problems)
         transcript = (*transcript, said, Message(role="user", content=answer))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _step_summary(rationale: str) -> str:
+    """One printable line: no control or bidi character from a model reaches a viewer or jsonb."""
+    line = " ".join(rationale.split())
+    return "".join(char for char in line if char.isprintable())[:MAX_STEP_SUMMARY_CHARS]
+
+
+async def _log_step(
+    deps: AgentDeps,
+    claimed: ClaimedTask,
+    role: Role,
+    turn: int,
+    rationale: str,
+    config: LoopConfig,
+) -> None:
+    """Keyed by task, lease version, and turn. Failing here costs the viewer a line and no more."""
+    task, lease = claimed.task, claimed.lease
+    payload = AgentStepped(
+        task_id=task.id, role=role.model_role.value, step=turn, summary=_step_summary(rationale)
+    )
+    draft = EventDraft(
+        run_id=task.run_id,
+        type=EventType.AGENT_STEP,
+        payload=payload.model_dump(mode="json"),
+        dedupe_key=_dedupe_key(EventType.AGENT_STEP, task.id, lease.lease_version, str(turn)),
+    )
+    try:
+        async with asyncio.timeout(config.step_event_timeout_s):
+            await _append_step(deps.events, draft)
+    except (PhalanxError, TimeoutError) as error:
+        logger.warning("could not log agent step %d of task %s: %r", turn, task.id, error)
+
+
+async def _append_step(events: EventLog, draft: EventDraft) -> None:
+    """Even a bug in the log stays out of the task, so anything it raises leaves here typed."""
+    try:
+        await events.append(draft)
+    except PhalanxError:
+        raise
+    except Exception as error:
+        raise StepEventError(type(error).__name__) from error
 
 
 def _action_context(claimed: ClaimedTask, role: Role, step: int, rationale: str) -> ActionContext:

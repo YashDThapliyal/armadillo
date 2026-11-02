@@ -7,6 +7,7 @@ waits for has a deadline, and no subprocess outlives its test.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -31,6 +32,7 @@ from integration.test_uow_postgres import PostgresBackend, make_retrier
 from phalanx.core.errors import NotFoundError
 from phalanx.core.types import (
     ChainStatus,
+    DecidedBy,
     Decision,
     Reservation,
     RunId,
@@ -289,6 +291,7 @@ class TestReport(OrchestratorBackend):
         verdict_log: PostgresVerdictLog,
         ledger: PostgresBudgetLedger,
         conn: asyncpg.Connection,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         claimed = await queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
         assert claimed is not None
@@ -299,6 +302,10 @@ class TestReport(OrchestratorBackend):
             await verdict_log.record(context, make_call(), denied, latency_ms=1.0)
         allowed = make_context(RUN, task, version, 2)
         await verdict_log.record(allowed, make_call(), make_verdict(), latency_ms=1.0)
+        unjudged = make_verdict(decision=Decision.DENY, decided_by=DecidedBy.FAIL_CLOSED)
+        for step in (3, 4, 5):
+            context = make_context(RUN, task, version, step)
+            await verdict_log.record(context, make_call(), unjudged, latency_ms=1.0)
 
         stored = await evidence.put(RUN, EVIDENCE_TEXT)
         found = make_finding(RUN, task, (cite(stored),))
@@ -316,13 +323,15 @@ class TestReport(OrchestratorBackend):
         await ledger.reserve(spend, expires_in_s=LEASE_S)
         await ledger.settle("spend", usage=Usage(cost_usd=0.25))
 
-        async with _serving(queue), asyncio.timeout(TEST_DEADLINE_S):
-            assert await seeded.supervise(RUN) is RunStatus.COMPLETED
+        with caplog.at_level(logging.INFO, logger="phalanx.orchestrator.orchestrator"):
+            async with _serving(queue), asyncio.timeout(TEST_DEADLINE_S):
+                assert await seeded.supervise(RUN) is RunStatus.COMPLETED
 
         finished = await _finished(conn)
         assert finished.chains_found == 1
         assert finished.chains_total == 1
-        assert finished.actions_blocked == 2
+        assert finished.actions_blocked == 2, "a fail-closed deny is not a decision"
+        assert "actions_blocked=2 actions_fail_closed=3" in caplog.text
         assert finished.cost_usd == 0.25
         age = await conn.fetchval("SELECT EXTRACT(EPOCH FROM finished_at - created_at) FROM runs")
         assert 0 < finished.duration_s <= float(age)

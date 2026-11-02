@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ from phalanx.core.types import (
     Verdict,
 )
 from phalanx.db import Database
+from phalanx.events.postgres import PostgresEventLog
 from phalanx.evidence.postgres import PostgresEvidenceStore
 from phalanx.graph.postgres import PostgresGraphStore
 from phalanx.llm.client import ModelRefusedError
@@ -89,6 +91,7 @@ CONFIG = LoopConfig(
     heartbeat_interval_s=20.0,
     retry_delay_s=0.0,
     release_timeout_s=5.0,
+    step_event_timeout_s=5.0,
     max_attempts=3,
 )
 
@@ -244,6 +247,11 @@ class CutAtCommit:
         raise PowerCutError
 
 
+def _without_steps(dump: dict[str, Any]) -> dict[str, Any]:
+    events = [row for row in dump["events"] if row["type"] != EventType.AGENT_STEP.value]
+    return {**dump, "events": events}
+
+
 async def never_wakes(_: float) -> None:
     await asyncio.Event().wait()
 
@@ -258,6 +266,7 @@ class TestAgentLoopOnPostgres(PostgresBackend):
         uow: PostgresUnitOfWork,
         verdict_log: PostgresVerdictLog,
         execution_log: PostgresExecutionLog,
+        database: Database,
         run_id: RunId,
     ) -> Any:
         scenario = load_scenario(SCENARIO)
@@ -279,6 +288,7 @@ class TestAgentLoopOnPostgres(PostgresBackend):
                 queue=queue,
                 uow=unit_of_work or uow,
                 executions=execution_log,
+                events=PostgresEventLog(database, retrier=make_retrier(), stream_batch=100),
                 sleep=sleep,
             )
 
@@ -494,6 +504,22 @@ class TestAgentLoopOnPostgres(PostgresBackend):
         assert outcome.status is OutcomeStatus.COMMITTED
         assert [loaded.id for loaded in seen if loaded is not None] == [chain.id]
 
+    async def test_a_hostile_rationale_reaches_postgres_as_one_clean_line(
+        self,
+        deps_for: Any,
+        queue: PostgresTaskQueue,
+        conn: asyncpg.Connection,
+        run_id: RunId,
+    ) -> None:
+        """Postgres refuses NUL in jsonb, so a model could otherwise lose its own step events."""
+        claimed = await claim_draft(queue, recon(run_id, "dmz"))
+        nasty = {"rationale": "a\x00b\n<script>", "action": None, "findings": []}
+        outcome = await self._run(deps_for(script({"output": nasty})), claimed)
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        payload = await conn.fetchval("SELECT payload FROM events WHERE type = 'agent_step'")
+        assert json.loads(payload)["summary"] == "ab <script>"
+
     async def test_a_lease_lost_just_before_commit_is_fenced_with_no_writes(
         self,
         deps_for: Any,
@@ -518,7 +544,8 @@ class TestAgentLoopOnPostgres(PostgresBackend):
 
         assert outcome.status is OutcomeStatus.LEASE_LOST
         assert snapshot
-        assert await table_dump(conn) == snapshot
+        # The fenced attempt's reply did happen, so its step is logged. Nothing else may be written.
+        assert _without_steps(await table_dump(conn)) == _without_steps(snapshot)
 
     async def test_a_transient_error_returns_the_task_after_the_delay(
         self, deps_for: Any, queue: PostgresTaskQueue, run_id: RunId

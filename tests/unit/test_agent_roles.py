@@ -113,6 +113,7 @@ CONFIG = LoopConfig(
     heartbeat_interval_s=20.0,
     retry_delay_s=1.0,
     release_timeout_s=1.0,
+    step_event_timeout_s=1.0,
     max_attempts=3,
 )
 RECON = ReconRole(max_output_tokens=TOKENS)
@@ -233,6 +234,7 @@ class Rig:
             queue=self.queue,
             uow=self.uow,
             executions=self.executions,
+            events=MemoryEventLog(self.state),
             sleep=never,
         )
         async with asyncio.timeout(DEADLINE_S):

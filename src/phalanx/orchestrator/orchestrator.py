@@ -8,15 +8,21 @@ What workers rely on:
 
 - Stopping: a worker reads ``RunStore.get(run_id).status`` before every ``TaskQueue.claim`` and
   stops claiming once it is not ``RUNNING``. ``claim`` does not check this itself.
-- Budget refusals: a worker whose call the budget refused hands the task back, writes a lasting
-  ``TASK_RETURNED`` event under ``BUDGET_REFUSED_KEY_PREFIX``, and stops. Any such event ends a run
-  as ``BUDGET_EXHAUSTED``, so a refusal cannot burn the queue and read as a finished run.
+- Budget refusals: a worker whose call could never fit, as spent plus that call is over the budget
+  with nothing else reserved, hands the task back, writes a lasting ``TASK_RETURNED`` event under
+  ``BUDGET_REFUSED_KEY_PREFIX``, and stops. Any such event ends a run as ``BUDGET_EXHAUSTED``, so a
+  refusal cannot burn the queue and read as a finished run. A refusal that is only money held by
+  calls in flight writes no such event, and that task is simply tried again.
 - Concurrency: the limit is not enforced here. A worker entrypoint reads
   ``Settings.max_concurrent_agents`` through ``load_settings`` and passes it down as a parameter.
 
 Why the budget test ignores reservations: a reservation is sized for the worst case and mostly
 refunded on settling, so a burst of them can fill the budget with almost nothing spent. An expired
-reservation does count, because ``BudgetLedger.expire`` turns it into spending.
+reservation does count, because ``BudgetLedger.expire`` turns it into spending. Polling calls it, so
+money a dead worker held becomes spending, and a refusal that was only held becomes final.
+
+``RunFinished.actions_blocked`` counts policy and judge decisions. A fail-closed deny blocks its
+action too, but nobody decided anything, so that count is reported beside it in the log.
 """
 
 from __future__ import annotations
@@ -389,6 +395,13 @@ class Orchestrator:
         stores = self._stores
         await self._report_dead_letters(run_id)
         payload = await self._run_finished(run_id, status)
+        logger.info(
+            "run %s concluding as %s: actions_blocked=%d actions_fail_closed=%d",
+            run_id,
+            status.value,
+            payload.actions_blocked,
+            await stores.facts.fail_closed_actions(run_id),
+        )
         await stores.events.append(
             _event(run_id, EventType.RUN_FINISHED, RUN_FINISHED_KEY, payload)
         )

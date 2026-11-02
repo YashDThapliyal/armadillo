@@ -132,6 +132,8 @@ class OutcomeStatus(StrEnum):
     REFUSED = "refused"
     # The run's budget cannot cover this task's next call. Handed back with its attempt refunded.
     BUDGET_EXHAUSTED = "budget_exhausted"
+    # The money is only held by calls in flight. Handed back after a wait, its attempt refunded.
+    BUDGET_HELD = "budget_held"
 
 
 class TaskOutcome(Frozen):
