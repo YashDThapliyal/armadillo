@@ -108,6 +108,6 @@ Findings: critical 0, major 2, minor 1.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `llm/router.py`, `ratelimit.py`: a restarted worker gets a full bucket, so crashes bypass the limit | Fix dispatched: buckets start empty and earn tokens at the configured rate. |
-| Major | `llm/router.py`: reservation omits text the adapter adds, and overhead settings accept zero | Fix dispatched: reserve from the serialized request body, with a positive framing margin. Residual, stated plainly: providers do not publish exact framing, so this is a conservative margin and not a proof. |
-| Minor | `test_llm_router_bounds.py`: billing in the test copies the reservation formula | Fix dispatched: billing computed from the request body the mock transport receives. |
+| Major | `llm/router.py`, `ratelimit.py`: a restarted worker gets a full bucket, so crashes bypass the limit | Fixed. Buckets start empty and earn at the configured rate. Test covers two generations at one clock instant. |
+| Major | `llm/router.py`: reservation omits text the adapter adds, and overhead settings accept zero | Fixed. Reservation is the serialized request body plus a required positive framing margin. Residual, stated plainly: providers do not publish exact framing, so this is a conservative margin and not a proof. |
+| Minor | `test_llm_router_bounds.py`: billing in the test copies the reservation formula | Fixed. Billing comes from bytes the mock transport receives, across both adapters. Replacing the measurement with content-only counting fails 288 tests. |
