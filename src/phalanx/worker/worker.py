@@ -31,8 +31,10 @@ back without running.
 
 A refusal that is only ``BUDGET_HELD`` signals nothing and stops nothing. The money is held by calls
 in flight, which settle, or expire and stay charged. So each such refusal is followed by more room
-or by a final refusal, and a run cannot go round this forever. This is about the task's own calls.
-A judge's refusal reaches the agent as an undecided action, charged an attempt like any other.
+or by a final refusal, and a run cannot go round this forever. A judge refused for budget is the
+same refusal: the supervisor marks its deny with the ledger's answer and the agent loop raises that
+answer, so it is handed back unpaid like the task's own calls. Only a deny that decided nothing for
+any other reason reaches the agent as an undecided action, charged an attempt.
 """
 
 from __future__ import annotations

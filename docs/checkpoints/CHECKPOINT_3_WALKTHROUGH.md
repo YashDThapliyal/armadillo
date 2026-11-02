@@ -96,7 +96,7 @@ It does not guarantee that a task runs once. A task can run several times. Only 
 - `queue/postgres.py:346-362`: fail. Retryable goes back to the queue, otherwise it is buried. `text or UNSPECIFIED_REASON` exists because `dead_letters.reason` must not be empty.
 - `queue/postgres.py:364-379`: return to the queue. It tries the update and lets the index decide. A check first would race, since a rival's uncommitted row is invisible to a query. The index sees it, and makes the update wait for that rival.
 - `queue/postgres.py:381-400`: `_write_fenced`. Zero rows means a lost lease, unless a connection was lost during this same call.
-- `queue/postgres.py:402-410`: `_has_landed` looks at the row, and accepts this version with a status this method writes.
+- `queue/postgres.py:402-414`: `_has_landed` looks at the row, and accepts this version with a status this method writes.
 
 ### Failure scenarios
 
@@ -138,10 +138,10 @@ It does not guarantee that a task runs once. A task can run several times. Only 
 ### Limits and residual risk
 
 - **Execution is at-least-once.** A zombie keeps calling the model and tools until its next heartbeat. Those writes are not fenced: verdicts, evidence, executions, and step events all land under its old version. They are append-only and keyed by version, so they cannot reach shared state without a commit. Model spend by a zombie is real.
-- **`_has_landed` overclaims a little.** `queue/postgres.py:403` says only the holder can make that state. Burial at `queue/postgres.py:127-137` keeps the version and writes `dead`, and `dead` is in `_FAIL_LANDED`. So suppose a `fail` is lost, then a claimer buries the expired task, then the retry runs. The retry reports success. The task's state is right, but the holder's error text is not the recorded reason. The outcome can say `RETRY` for a dead task. The worker reads the true status at `worker/worker.py:494-495`, so its event is right.
+- **`_has_landed` overclaims a little.** `queue/postgres.py:403-407` now says the same: it is usually the holder's write, but a burial can look the same. (The docstring once said only the holder can make that state.) Burial at `queue/postgres.py:127-137` keeps the version and writes `dead`, and `dead` is in `_FAIL_LANDED`. So suppose a `fail` is lost, then a claimer buries the expired task, then the retry runs. The retry reports success. The task's state is right, but the holder's error text is not the recorded reason. The outcome can say `RETRY` for a dead task. The worker reads the true status at `worker/worker.py:496-497`, so its event is right.
 - **The exhausted pending case is defensive.** No write in this file creates it. `_RETRY_LATER` requires attempts left, and release refunds. The only test that reaches it sets the row by hand at `tests/integration/test_queue_postgres_recovery.py:66-69`.
 - **A lost claim costs an attempt.** On a task's last attempt, this can bury it without any work being done.
-- **Claim returning None does not mean empty.** Every eligible row may be locked. See `worker/worker.py:341-343`.
+- **Claim returning None does not mean empty.** Every eligible row may be locked. See `worker/worker.py:343-345`.
 - **Error mapping is a list.** An asyncpg error nobody listed is treated as permanent, so that task would be buried.
 - **The transaction has no total deadline.** `command_timeout` is per statement. Claim is kept short by the burial budget.
 
@@ -170,34 +170,34 @@ File: `uow/postgres.py`.
 
 ### Guided read
 
-- `uow/postgres.py:1-22`: the module note. It gives the order of writes and the reason for each.
-- `uow/postgres.py:54`: the lock. It selects by ID only, and the version check happens in Python. So a wrong version is a clear result rather than a missing row.
-- `uow/postgres.py:56-62`: a second layer. The statement that ends the lease restates the fence.
-- `uow/postgres.py:67-72`: the citation check in SQL. `strpos` reads stored content. One row comes back per failing citation.
-- `uow/postgres.py:75-81`: finding insert with no conflict target, for the same reason as tasks.
-- `uow/postgres.py:108-112`: chain decision. `status = 'proposed'` means a waiter re-checks against the winner's row and matches nothing. `$3::text <> 'proposed'` means a re-proposal changes nothing.
-- `uow/postgres.py:124-126`: the pending search lock. It has no `SKIP LOCKED`, so it waits.
-- `uow/postgres.py:131-145`: refuses a commit naming another run, before touching the database.
-- `uow/postgres.py:148-157`: `_holds_fence`, the most important function here. There are four outcomes:
+- `uow/postgres.py:1-25`: the module note. It gives the order of writes and the reason for each.
+- `uow/postgres.py:57`: the lock. It selects by ID only, and the version check happens in Python. So a wrong version is a clear result rather than a missing row.
+- `uow/postgres.py:59-65`: a second layer. The statement that ends the lease restates the fence.
+- `uow/postgres.py:70-75`: the citation check in SQL. `strpos` reads stored content. One row comes back per failing citation.
+- `uow/postgres.py:78-84`: finding insert with no conflict target, for the same reason as tasks.
+- `uow/postgres.py:111-115`: chain decision. `status = 'proposed'` means a waiter re-checks against the winner's row and matches nothing. `$3::text <> 'proposed'` means a re-proposal changes nothing.
+- `uow/postgres.py:127-129`: the pending search lock. It has no `SKIP LOCKED`, so it waits.
+- `uow/postgres.py:134-148`: refuses a commit naming another run, before touching the database.
+- `uow/postgres.py:151-160`: `_holds_fence`, the most important function here. There are four outcomes:
   - No row, wrong run, or wrong version: `LeaseLostError`.
   - This version, `completed`: return False, meaning "this lease already finished it".
   - This version, any other status except leased: `LeaseLostError`. This catches a burial, which keeps the version.
   - This version, `leased`: proceed.
-- `uow/postgres.py:165-171`: checks reporters. A merged finding's insert is a no-op, which fires no foreign key, so this must be explicit.
-- `uow/postgres.py:174-195`: the evidence rule. Absent evidence outranks a bad quote, so the error does not depend on order. A NUL is answered without asking, since Postgres cannot accept it as a parameter.
-- `uow/postgres.py:202-222`: writes a finding. No row inserted and no matching identity means a real conflict. Citations always merge. Findings themselves are append-only (`0001_initial.sql:252-253`).
-- `uow/postgres.py:225-227`: findings in ID order, so two commits lock in one order.
-- `uow/postgres.py:230-261`: a new chain gets hops. An existing one gets a decision.
-- `uow/postgres.py:287-294`: one attempt is one transaction, run by the retrier.
-- `uow/postgres.py:296-315`: `_apply`, the actual order. Read it line by line:
-  - `uow/postgres.py:300-301`: fence first. Already done returns at once, with no writes.
-  - `uow/postgres.py:302-304`: checks, before any write.
-  - `uow/postgres.py:305-310`: findings, nodes, edges, capabilities, chains.
-  - `uow/postgres.py:311`: follow-ups, chain searches last.
-  - `uow/postgres.py:312-313`: events, in the caller's order.
-  - `uow/postgres.py:314`: completion. It raises if the fence somehow fails.
-- `uow/postgres.py:317-327`: sorts ordinary tasks before searches.
-- `uow/postgres.py:329-356`: coalescing. Section 5.4 traces it.
+- `uow/postgres.py:168-174`: checks reporters. A merged finding's insert is a no-op, which fires no foreign key, so this must be explicit.
+- `uow/postgres.py:177-198`: the evidence rule. Absent evidence outranks a bad quote, so the error does not depend on order. A NUL is answered without asking, since Postgres cannot accept it as a parameter.
+- `uow/postgres.py:205-225`: writes a finding. No row inserted and no matching identity means a real conflict. Citations always merge. Findings themselves are append-only (`0001_initial.sql:252-253`).
+- `uow/postgres.py:228-230`: findings in ID order, so two commits lock in one order.
+- `uow/postgres.py:233-264`: a new chain gets hops. An existing one gets a decision.
+- `uow/postgres.py:290-297`: one attempt is one transaction, run by the retrier.
+- `uow/postgres.py:299-318`: `_apply`, the actual order. Read it line by line:
+  - `uow/postgres.py:303-304`: fence first. Already done returns at once, with no writes.
+  - `uow/postgres.py:305-307`: checks, before any write.
+  - `uow/postgres.py:308-313`: findings, nodes, edges, capabilities, chains.
+  - `uow/postgres.py:314`: follow-ups, chain searches last.
+  - `uow/postgres.py:315-316`: events, in the caller's order.
+  - `uow/postgres.py:317`: completion. It raises if the fence somehow fails.
+- `uow/postgres.py:320-330`: sorts ordinary tasks before searches.
+- `uow/postgres.py:332-359`: coalescing. Section 5.4 traces it.
 
 The database adds a check at COMMIT: `0001_initial.sql:276-278` refuses a finding with no citation. It is deferred, which is why citations may follow their finding.
 
@@ -209,20 +209,20 @@ The database adds a check at COMMIT: `0001_initial.sql:276-278` refuses a findin
 
 **A citation names evidence from another run.**
 
-1. `uow/postgres.py:70` joins on this run's ID, so the row comes back absent.
-2. `uow/postgres.py:191-193` raises `EvidenceNotFoundError`.
+1. `uow/postgres.py:73` joins on this run's ID, so the row comes back absent.
+2. `uow/postgres.py:194-196` raises `EvidenceNotFoundError`.
 3. The exception rolls back at `db.py:101`, though nothing was written yet.
 
 **A quote is not in the evidence.**
 
-1. `uow/postgres.py:71` returns the row, since `strpos` is 0.
-2. `uow/postgres.py:194-195` raises `FindingRejectedError`.
+1. `uow/postgres.py:74` returns the row, since `strpos` is 0.
+2. `uow/postgres.py:197-198` raises `FindingRejectedError`.
 
 **A finding's ID clashes with a different stored finding.**
 
 1. The insert returns no row.
-2. `_SAME_FINDING` at `uow/postgres.py:215` also returns nothing.
-3. `uow/postgres.py:216` raises `PermanentError`.
+2. `_SAME_FINDING` at `uow/postgres.py:218` also returns nothing.
+3. `uow/postgres.py:219` raises `PermanentError`.
 
 **Two commits deadlock.**
 
@@ -232,9 +232,9 @@ The database adds a check at COMMIT: `0001_initial.sql:276-278` refuses a findin
 
 **A worker's own `release` or `fail` races its commit.**
 
-1. The commit waits on the row lock at `uow/postgres.py:150`.
+1. The commit waits on the row lock at `uow/postgres.py:153`.
 2. It then reads `pending` at this version, or a higher version.
-3. `uow/postgres.py:155-156` raises `LeaseLostError`. See `tests/integration/test_uow_postgres_races.py:162`.
+3. `uow/postgres.py:158-159` raises `LeaseLostError`. See `tests/integration/test_uow_postgres_races.py:162`.
 
 ### Limits and residual risk
 
@@ -242,8 +242,8 @@ The database adds a check at COMMIT: `0001_initial.sql:276-278` refuses a findin
 - **`commit.granted` is trusted.** `attacker_capabilities` at `0001_initial.sql:126-133` has no foreign key to executions. The rule that grants come from executions lives in `agents/loop.py:596-597`, not in the schema.
 - **The evidence rule is narrow.** It proves the quote is in evidence from the same run. It does not prove the same task produced it, or that the finding follows from it. A quote of one character passes (`0001_initial.sql:94`).
 - **First writer wins on finding text.** On a merge, title, detail, `grants`, and `replay` stay as first reported. Only citations union. A bad first report stays. The validator is what protects against it.
-- **`already_committed` reports zero counts.** `uow/postgres.py:301` has no counts to give. They are not used for state.
-- **The note and the code differ on events.** The note at `uow/postgres.py:13-17` places events under step 3, before follow-ups. The code writes them after follow-ups (`uow/postgres.py:311-313`). So a commit writes events while holding the search lock. Those keys carry the task and lease version, so they do not contend across tasks. The behaviour is safe. The note is out of date.
+- **`already_committed` reports zero counts.** `uow/postgres.py:304` has no counts to give. They are not used for state.
+- **The note and the code differ on events.** The note once placed events under step 3, before follow-ups. It now lists them as step 5, after follow-ups, as the code does (`uow/postgres.py:314-316`). So a commit writes events while holding the search lock. Those keys carry the task and lease version, so they do not contend across tasks. The behaviour is safe, and the note has been corrected.
 - **Exhausting coalesce attempts costs an attempt** if the retrier also runs out. The error is transient, so `fail` charges it.
 
 ### Review log
@@ -487,7 +487,7 @@ File: `agents/loop.py`.
 
 1. `agents/loop.py:258` catches only `PhalanxError`, so it reaches the group.
 2. The group raises an `ExceptionGroup` from `run_task`.
-3. `worker/worker.py:154-155` wraps it, and `worker/worker.py:466-476` records a retryable failure.
+3. `worker/worker.py:156-157` wraps it, and `worker/worker.py:468-478` records a retryable failure.
 4. A task that keeps crashing runs out of attempts.
 
 **The model never stops asking for tools.**
@@ -526,9 +526,9 @@ File: `agents/loop.py`.
 ### Limits and residual risk
 
 - **The fence is structural, but the model is not.** The fence stops output posing as a closed block. It does not stop a model from being persuaded. A persuaded model can ask for a bad call, which the gate decides. It can also report a false finding with a real quote, which only a validator replay can disprove.
-- **A heartbeat can race a commit.** The heartbeat's update waits on the row lock the commit holds. After COMMIT it matches zero rows, and `agents/loop.py:241` cancels the attempt. If that lands before the attempt finishes, the outcome is `LEASE_LOST` for work that committed. The state is right. Only the outcome understates. The worker reads the true status at `worker/worker.py:494-495`.
+- **A heartbeat can race a commit.** The heartbeat's update waits on the row lock the commit holds. After COMMIT it matches zero rows, and `agents/loop.py:241` cancels the attempt. If that lands before the attempt finishes, the outcome is `LEASE_LOST` for work that committed. The state is right. Only the outcome understates. The worker reads the true status at `worker/worker.py:496-497`.
 - **A lost lease is noticed only on the next beat.** Until then the attempt keeps spending. With a real model, this costs money.
-- **A stale docstring exists next door.** `worker/worker.py:34-35` says a judge's refusal reaches the agent as an undecided action charged an attempt. `agents/loop.py:416-429` and `REVIEW_LOG.md:174` say otherwise, and the code agrees with them. A refusal is refunded.
+- **A stale docstring existed next door, now corrected.** `worker/worker.py:34-37` said a judge's refusal reaches the agent as an undecided action charged an attempt. `agents/loop.py:416-429` and `REVIEW_LOG.md:174` say otherwise, and the code agrees with them: a budget refusal is refunded. Only a deny that decided nothing for another reason is charged.
 - **A long judge outage buries tasks.** Each undecided attempt is charged. Past the limit, the task is a dead letter, which the report shows. It is correct and visible, but work is lost for that run.
 - **Step events can outlive an attempt.** `agents/loop.py:31-33` says so. The log is a view of what happened, not of what committed.
 - **`TaskCompleted` counts what was reported, not what was new.** See `agents/loop.py:645-646`.
@@ -548,16 +548,16 @@ File: `agents/loop.py`.
 
 ### 5.1 What happens if a lease expires mid-commit, in both orders?
 
-Expiry alone changes nothing. No timer runs. The commit never reads `lease_expires_at` (`uow/postgres.py:54`). Only the claim search does (`queue/postgres.py:89`). So the only real question is who locks the row first.
+Expiry alone changes nothing. No timer runs. The commit never reads `lease_expires_at` (`uow/postgres.py:57`). Only the claim search does (`queue/postgres.py:89`). So the only real question is who locks the row first.
 
 **Order A: the commit locks first, and the lease expires while it runs.**
 
-1. The holder runs `_LOCK_TASK` (`uow/postgres.py:150`). It holds the row lock.
-2. `uow/postgres.py:157` sees this version and `leased`, and proceeds.
+1. The holder runs `_LOCK_TASK` (`uow/postgres.py:153`). It holds the row lock.
+2. `uow/postgres.py:160` sees this version and `leased`, and proceeds.
 3. The expiry time passes. Nothing happens.
 4. A claimer's search finds the row eligible at `queue/postgres.py:89`.
 5. The row is locked, so `SKIP LOCKED` at `queue/postgres.py:93` passes over it. The claimer takes another task, or gets None at `queue/postgres.py:301-302`.
-6. The holder writes everything. `_COMPLETE` matches (`uow/postgres.py:57-62`). COMMIT lands.
+6. The holder writes everything. `_COMPLETE` matches (`uow/postgres.py:60-65`). COMMIT lands.
 7. The row is now `completed`, so `queue/postgres.py:86` excludes it from then on.
 
 The commit wins, although its lease had expired. This is deliberate (`uow/postgres.py:5-9`). Test: `tests/integration/test_uow_postgres_races.py:117`.
@@ -568,7 +568,7 @@ The commit wins, although its lease had expired. This is deliberate (`uow/postgr
 2. Attempts remain, so `queue/postgres.py:304` runs `_LEASE_LOCKED`. The version becomes v+1.
 3. The holder's `_LOCK_TASK` has no `SKIP LOCKED`, so it blocks.
 4. The claim commits. Under READ COMMITTED, the holder's statement returns the row as committed (`db.py:98-99`).
-5. `uow/postgres.py:151` sees v+1, not v, and raises `LeaseLostError`. This was the first statement, so nothing was written.
+5. `uow/postgres.py:154` sees v+1, not v, and raises `LeaseLostError`. This was the first statement, so nothing was written.
 6. It is a permanent error, so `db.py:168` does not retry it.
 7. `agents/loop.py:258-259` returns it, and `agents/loop.py:275-276` reports `LEASE_LOST`.
 
@@ -577,7 +577,7 @@ Test: `tests/integration/test_uow_postgres_races.py:87`.
 **Variants of order B.**
 
 - The claim rolls back. The holder gets the lock at version v, proceeds, and wins.
-- The claim buried the task, as attempts were gone. The version stays v, and the status is `dead`. `uow/postgres.py:155-156` still raises `LeaseLostError`.
+- The claim buried the task, as attempts were gone. The version stays v, and the status is `dead`. `uow/postgres.py:158-159` still raises `LeaseLostError`.
 
 **What the loser leaves behind.** Its verdicts, evidence, and executions remain under version v. `agents/loop.py:596` reads only the current attempt's version, so they grant nothing. The new holder starts fresh.
 
@@ -590,12 +590,12 @@ The client cannot tell whether COMMIT landed. The design does not try to tell at
 1. COMMIT runs as the context at `db.py:101` exits.
 2. The socket error is mapped at `db.py:77-78` to `DatabaseUnavailableError`.
 3. It is a `TransientError`, so `db.py:168` catches it and backs off.
-4. `uow/postgres.py:290-292` opens a new transaction, and `_holds_fence` runs.
+4. `uow/postgres.py:293-295` opens a new transaction, and `_holds_fence` runs.
 
 **Case 1: COMMIT landed.**
 
-1. `uow/postgres.py:151` finds the same version. `uow/postgres.py:153-154` finds `completed`, and returns False.
-2. `uow/postgres.py:300-301` returns `CommitResult(already_committed=True)` with no writes.
+1. `uow/postgres.py:154` finds the same version. `uow/postgres.py:156-157` finds `completed`, and returns False.
+2. `uow/postgres.py:303-304` returns `CommitResult(already_committed=True)` with no writes.
 3. `agents/loop.py:273-274` reports `COMMITTED`.
 
 Only this lease could have completed the task at this version, so this answer is sound.
@@ -607,7 +607,7 @@ Only this lease could have completed the task at this version, so this answer is
 
 **Case 3: COMMIT did not land, and a claim got there first.**
 
-1. The version is now higher. `uow/postgres.py:151-152` raises `LeaseLostError`.
+1. The version is now higher. `uow/postgres.py:154-155` raises `LeaseLostError`.
 
 **Case 4: The old transaction is still alive on the server.**
 
@@ -619,11 +619,11 @@ Only this lease could have completed the task at this version, so this answer is
 
 1. `db.py:177` raises the last error. `agents/loop.py:258-259` returns it.
 2. `agents/loop.py:279-284` calls `queue.fail` with `retryable=True`.
-3. If the database is still down, `fail` raises. `run_task` passes it up (`agents/loop.py:203-204`). `worker/worker.py:422-423` logs it, and the lease expires.
+3. If the database is still down, `fail` raises. `run_task` passes it up (`agents/loop.py:203-204`). `worker/worker.py:424-425` logs it, and the lease expires.
 4. If the commit had in fact landed, `fail` matches zero rows. `completed` is not in `_FAIL_LANDED`, so it raises `LeaseLostError`.
 5. `agents/loop.py:285-287` reports `LEASE_LOST`. The state is correct. The outcome understates it, as the docstring says at `agents/loop.py:267-270`.
 
-**The queue's own writes** use a different method, as they have no results to re-check. See `queue/postgres.py:381-410`, traced in section 1.
+**The queue's own writes** use a different method, as they have no results to re-check. See `queue/postgres.py:381-414`, traced in section 1.
 
 ### 5.3 Why does an expired task go straight to claimed rather than back through pending?
 
@@ -645,18 +645,18 @@ Contrast `release` and `fail`. They do go to `pending`, so they must handle the 
 
 The rule: no search may start until the trigger's results are committed. There are four paths, and one exception.
 
-The draft is made at `agents/loop.py:601-602`. It reaches `_coalesce_chain_search` (`uow/postgres.py:329-356`) after all the commit's results are written (`uow/postgres.py:311`).
+The draft is made at `agents/loop.py:601-602`. It reaches `_coalesce_chain_search` (`uow/postgres.py:332-359`) after all the commit's results are written (`uow/postgres.py:314`).
 
 **Path 1: no search pending, and this ID is new.**
 
-1. The insert succeeds at `uow/postgres.py:347`.
+1. The insert succeeds at `uow/postgres.py:350`.
 2. The row is uncommitted, so no claimer can see it.
 3. It becomes visible in the same COMMIT as the results.
 
 **Path 2: a search is pending.**
 
 1. The insert is a no-op, because of `0001_initial.sql:44-45`.
-2. `uow/postgres.py:349` locks that search, whatever its ID. It is held until this transaction ends.
+2. `uow/postgres.py:352` locks that search, whatever its ID. It is held until this transaction ends.
 3. Claimers pass over it with `SKIP LOCKED` (`queue/postgres.py:93`).
 4. This commit lands, and the lock is released.
 5. A claim now takes the search. Its context loads after the claim (`agents/loop.py:251`).
@@ -675,10 +675,10 @@ Test: `tests/integration/test_uow_postgres_races.py:246`.
 
 **Path 4: a claim took the search first.**
 
-1. The lock at `uow/postgres.py:349` comes back empty, either because a claim moved it, or because this statement waited for a claim that then committed.
+1. The lock at `uow/postgres.py:352` comes back empty, either because a claim moved it, or because this statement waited for a claim that then committed.
 2. That search may have read the graph already, so it cannot be trusted to see these results.
-3. `uow/postgres.py:351` finds this draft's ID does not exist. The loop tries the insert again, which adds a new search.
-4. The loop is bounded (`uow/postgres.py:346`). Past the bound, `uow/postgres.py:353` rolls the whole commit back as a conflict, and the retry starts clean.
+3. `uow/postgres.py:354` finds this draft's ID does not exist. The loop tries the insert again, which adds a new search.
+4. The loop is bounded (`uow/postgres.py:349`). Past the bound, `uow/postgres.py:356` rolls the whole commit back as a conflict, and the retry starts clean.
 
 Test: `tests/integration/test_uow_postgres_races.py:219`.
 
@@ -686,7 +686,7 @@ Test: `tests/integration/test_uow_postgres_races.py:219`.
 
 **The exception: the ID exists and nothing is pending.**
 
-`uow/postgres.py:351-352` returns False, adding nothing. The note calls it a plain duplicate of an earlier trigger (`uow/postgres.py:341`). Test: `tests/integration/test_uow_postgres_races.py:308`.
+`uow/postgres.py:354-355` returns False, adding nothing. The note calls it a plain duplicate of an earlier trigger (`uow/postgres.py:344`). Test: `tests/integration/test_uow_postgres_races.py:308`.
 
 It can be reached like this:
 
@@ -716,14 +716,14 @@ Each has only one route, and the model is not on it.
 
 **The capability route, traced backward from the table.**
 
-1. `attacker_capabilities` is written only at `graph/postgres.py:149-153`, called from `uow/postgres.py:308`.
+1. `attacker_capabilities` is written only at `graph/postgres.py:149-153`, called from `uow/postgres.py:311`.
 2. That reads `commit.granted`, set at `agents/loop.py:608`.
 3. That comes from `agents/loop.py:596-597`, the `ExecutionLog` for this exact attempt.
 4. Execution rows are written at `supervisor/gate.py:104-116`, with `granted` from the simulator's outcome at `supervisor/gate.py:102`.
 5. The gate reaches that line only after an allow (`supervisor/gate.py:91-93`).
 6. The schema refuses an execution without a matching allow (`0001_initial.sql:204-205`).
 
-A `CommitPlan` has no grants field, so even a role cannot add one (`agents/types.py:78-90`). `Finding.grants` is stored in `findings` at `uow/postgres.py:211`, not in the capabilities table. Test: `tests/unit/test_agent_loop.py:568`.
+A `CommitPlan` has no grants field, so even a role cannot add one (`agents/types.py:78-90`). `Finding.grants` is stored in `findings` at `uow/postgres.py:214`, not in the capabilities table. Test: `tests/unit/test_agent_loop.py:568`.
 
 **What claimed grants can do.** They steer the search for candidate chains (`agents/roles/chainer.py:7-8`). A chain becomes validated only from the execution log, from entry state (`agents/roles/validator.py:79-93` and `agents/roles/replay_state.py:30-31`). So a false claim costs a false proposal, and it ends in a rejection.
 
