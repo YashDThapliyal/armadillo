@@ -1,0 +1,13 @@
+WP-U.2 review fixes, round 2: kill retries respect the last worker and log one death
+
+1. A resumed kill whose recorded worker is still alive rechecks the last-worker rule and returns
+   the same 409 "last_worker" as a new request. tests/integration/test_api_launcher.py,
+   test_a_resumed_kill_still_refuses_the_last_worker.
+2. WORKER_STOPPED is keyed by worker incarnation (PID, start time, worker ID), not by request, so
+   two requests that reach the same dead worker log one death.
+   test_two_requests_for_one_worker_log_one_death.
+3. ui/runs.js: a pending kill of the current run keeps the button enabled whatever the live count,
+   and the retry reuses the same Idempotency-Key. ui/runs.test.js (4 tests).
+
+Each test failed before its fix. Gates: ruff check, ruff format --check, mypy --strict src,
+lint-imports, pytest (full), node --test ui/*.test.js (77 pass).

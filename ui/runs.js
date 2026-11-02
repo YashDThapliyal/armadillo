@@ -86,7 +86,9 @@ export class RunControls {
     picker.disabled = this.runs.length === 0;
     const run = this.runs.find((r) => r.id === this.current);
     // Two, because the server refuses to kill the last worker: the run could never finish.
-    $("chaos").disabled = !run || run.live_workers < 2;
+    // A kill already sent but not confirmed may be retried whatever the count now says.
+    const retrying = this.pendingKill?.runId === this.current;
+    $("chaos").disabled = !run || (run.live_workers < 2 && !retrying);
   }
 
   pick(runId) {

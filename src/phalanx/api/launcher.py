@@ -236,23 +236,30 @@ class RunLauncher:
         await asyncio.gather(*self._watchers, return_exceptions=True)
         await self._stop(self._registry.running())
 
+    async def _live_workers_of(self, run_id: RunId) -> list[Child]:
+        candidates = self._registry.running_of_run(run_id, ChildRole.WORKER)
+        return [child for child in candidates if await self._registry.is_same_process(child)]
+
     async def _choose_victim(self, run_id: RunId) -> tuple[Child, bool]:
         """A worker holding a task if there is one, since killing an idle worker shows nothing.
 
         Refuses the last worker: with none left the orchestrator would wait out its deadline.
         """
-        candidates = self._registry.running_of_run(run_id, ChildRole.WORKER)
-        live = [child for child in candidates if await self._registry.is_same_process(child)]
+        live = await self._live_workers_of(run_id)
         if not live:
             raise ApiError(
                 HTTP_NOT_FOUND, "no_worker", "This API has no running worker for that run."
             )
-        if len(live) == 1:
-            raise ApiError(HTTP_CONFLICT, "last_worker", "Refusing to kill the last worker.")
+        self._refuse_the_last(live)
         async with asyncio.timeout(self._spec.event_timeout_s):
             holders = await self._catalog.lease_holders(run_id)
         victim = next((child for child in live if child.pid in holders), live[0])
         return victim, victim.pid in holders
+
+    @staticmethod
+    def _refuse_the_last(live: Sequence[Child]) -> None:
+        if len(live) <= 1:
+            raise ApiError(HTTP_CONFLICT, "last_worker", "Refusing to kill the last worker.")
 
     async def kill_worker(self, run_id: RunId, request_id: str) -> KillReport:
         """Log ``CHAOS_INJECTED``, signal, then log ``WORKER_STOPPED``. Safe to retry by request ID.
@@ -284,7 +291,7 @@ class RunLauncher:
         # finds the record and finishes the kill on the same worker.
         async with asyncio.timeout(self._spec.event_timeout_s):
             await self._events.append(draft)
-        await self._land_kill(victim, request_id)
+        await self._land_kill(victim)
         return self._report(run_id, request_id, victim.pid, held_a_task, replayed=False)
 
     async def _resume_kill(self, run_id: RunId, request_id: str, target: str) -> KillReport:
@@ -298,10 +305,13 @@ class RunLauncher:
         workers = self._registry.of_run(run_id, ChildRole.WORKER)
         victim = next((child for child in workers if child.pid == pid), None)
         if victim is not None:
-            await self._land_kill(victim, request_id)
+            if await self._registry.is_same_process(victim):
+                # Another request may have killed a worker since the record was made.
+                self._refuse_the_last(await self._live_workers_of(run_id))
+            await self._land_kill(victim)
         return self._report(run_id, request_id, pid, None, replayed=True)
 
-    async def _land_kill(self, victim: Child, request_id: str) -> None:
+    async def _land_kill(self, victim: Child) -> None:
         """Idempotent: a worker already dead by SIGKILL is not signaled, and the event has a key."""
         running = victim.process.returncode is None
         if running and not await self._registry.send(victim, signal.SIGKILL):
@@ -310,9 +320,9 @@ class RunLauncher:
             code = await victim.process.wait()
         if code != -signal.SIGKILL:
             raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
-        await self._announce_stopped(victim, request_id)
+        await self._announce_stopped(victim)
 
-    async def _announce_stopped(self, victim: Child, request_id: str) -> None:
+    async def _announce_stopped(self, victim: Child) -> None:
         """SIGKILL gives a worker no chance to log its own stop, so the killer logs it."""
         run_id = victim.run_id
         async with asyncio.timeout(self._spec.event_timeout_s):
@@ -324,7 +334,7 @@ class RunLauncher:
                         run_id,
                         EventType.WORKER_STOPPED,
                         stopped.model_dump(mode="json"),
-                        _request_key(request_id),
+                        _incarnation_key(victim, worker_id),
                     )
                 )
 
@@ -343,6 +353,11 @@ class RunLauncher:
 
 def _request_key(request_id: str) -> str:
     return f"kill:{request_id}"
+
+
+def _incarnation_key(victim: Child, worker_id: WorkerId) -> str:
+    """Independent of the request: any retry of any request to kill this process is one death."""
+    return f"stopped:{victim.pid}:{victim.started}:{worker_id}"
 
 
 def _injected_key(request_id: str) -> str:
