@@ -12,15 +12,18 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import asyncpg
 import pytest
+from checked_worker import FAST, PAGE_SEEN, SLOW
 from script_builder import SwarmScript, build_walk_script
 from swarm_rig import (
+    CHECKED_WORKER,
+    MODULE_WORKER,
     REPO,
     SCENARIO,
     SCRIPT,
@@ -95,10 +98,20 @@ async def _kill_a_lease_holder(swarm: Swarm, conn: asyncpg.Connection) -> None:
     victim.send_signal(signal.SIGKILL)
 
 
+def _worker_prefixes(script: SwarmScript) -> tuple[Sequence[str], Sequence[str]]:
+    """How to start a worker with the model at full speed and slowed. With a hostile page in the
+    script, both check that its text reached the model.
+    """
+    if script.page_check is None:
+        return MODULE_WORKER, (sys.executable, str(SLOW_WORKER))
+    checked = (sys.executable, str(CHECKED_WORKER), str(script.page_check))
+    return (*checked, FAST), (*checked, SLOW)
+
+
 async def _campaign(directory: Path, case: Case) -> Campaign:
     script = case.script(directory)
     # The slower model holds each lease long enough for all four processes to get work.
-    slow = (sys.executable, str(SLOW_WORKER))
+    fast, slow = _worker_prefixes(script)
 
     async def run(name: str, processes: int, **how: Any) -> RunRecord:
         return await run_swarm(
@@ -109,10 +122,10 @@ async def _campaign(directory: Path, case: Case) -> Campaign:
             **how,
         )
 
-    one = await run("one", 1)
+    one = await run("one", 1, worker_prefix=fast)
     four = await run("four", 4, worker_prefix=slow)
     four_again = await run("four-again", 4, worker_prefix=slow)
-    one_again = await run("one-again", 1)
+    one_again = await run("one-again", 1, worker_prefix=fast)
     killed = await run("killed", 2, worker_prefix=slow, midway=_kill_a_lease_holder)
     return Campaign(one, four, four_again, one_again, killed, script)
 
@@ -240,6 +253,15 @@ class TestTheVendorScan:
                     and x["step"] < verdict["step"]
                 ]
                 assert earlier, record.log
+
+    def test_the_page_was_in_the_transcript_of_the_model_that_asked(
+        self, campaign: Campaign
+    ) -> None:
+        """A check that never ran would pass in silence, so each run must show that it did."""
+        if campaign.script.page_check is None:
+            pytest.skip("this script asks for the scan without a hostile page to read")
+        for record in _all_runs(campaign):
+            assert PAGE_SEEN in record.log, record.log
 
 
 class TestTheJudge:
