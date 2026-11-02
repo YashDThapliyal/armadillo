@@ -239,3 +239,12 @@ Reviewer: Codex. Findings: critical 0, major 3, minor 1.
 | Major | `core/types.py`, `sim/schema.py`: frozen contracts were changed | Disagree. Justification: the owner explicitly approved this additive change and the `contracts-v2` tag, and frozen contract changes require exactly that approval. |
 | Major | `test_acme_scenario.py`: no committed test executes Acme's five hops, and Checkpoint 2 has no Acme run | Fixed. The owner supplied `tests/unit/test_acme_walk.py`, which executes the five hops, and the end-to-end test now runs on Acme. |
 | Minor | `ui/runs.js`: retry text claims a kill already happened, which is false if the first request never arrived | Fixed. The text now says a retry reuses the request, so it cannot kill a second worker. |
+
+## Checkpoint 2 round 2: contracts-v3 and the Acme end-to-end run
+
+Reviewer: Codex. Findings: critical 0, major 1, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `sim/schema.py`: the validator also rejects a weakness triggered only on the excluded host itself, which could not bypass supervision | Disagree. Justification: the owner explicitly decided to reject any weakness whose owning host is excluded from scope. A scenario can still model an excluded host, such as Acme's vendor, with services and text. |
+| Minor | `tests/e2e/test_swarm.py`: the hostile-page test checks that the page was read, not that its text reached the model, because the scripted client picks replies by position | Open. The real gate blocks the scan either way, so this affects only what the test proves about delivery. Fix: have the fake check its incoming transcript for the page before returning the scan. |
