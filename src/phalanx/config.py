@@ -6,6 +6,7 @@ Nothing in this module caches an instance, so there is no hidden singleton.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Self
 
 from pydantic import Field, PositiveInt, SecretStr, ValidationError, model_validator
@@ -32,6 +33,7 @@ class Settings(BaseSettings):
     db_pool_max_size: PositiveInt = 20
     db_connect_timeout_s: Seconds = 5.0
     db_command_timeout_s: Seconds = 10.0
+    migrations_dir: Path = Path("migrations")
 
     # Task queue
     lease_duration_s: Seconds = 30.0
