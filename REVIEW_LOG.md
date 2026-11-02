@@ -158,8 +158,8 @@ Findings: critical 0, major 4, minor 1.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `orchestrator.py`: a paused worker can commit after the report, since expired leases stay committable | Fix dispatched: before reporting, the orchestrator claims and releases every remaining task, which fences all earlier holders through the existing queue contract. Replaces the residual noted in round 1. |
-| Major | `loop.py`: only validators retry a fail-closed deny, so a judge timeout silently loses discovery | Fix dispatched: a fail-closed deny retries the attempt for every role. The action stays blocked. Judge faults join the chaos plan. |
-| Major | `invariants.py`: completion time does not prove a search read the finding | Fix dispatched: the exemption rests on the final search, whose key covers the exact finding set. |
-| Major | `chaos/harness.py`: database drops can hit only idle connections | Fix dispatched: target backends in a statement or open transaction, and require evidence of an interrupted operation. |
-| Minor | `worker.py`: cancellation during post-claim confirmation strands a known lease | Fix dispatched. |
+| Major | `orchestrator.py`: a paused worker can commit after the report, since expired leases stay committable | Fixed. Before reporting, the orchestrator claims all remaining tasks, holds them until claims run dry, then releases them, fencing earlier holders through the existing queue contract. Replaces the residual noted in round 1. New residual: an orchestrator dying mid-fence charges those tasks one attempt, which the report shows. |
+| Major | `loop.py`: only validators retry a fail-closed deny, so a judge timeout silently loses discovery | Fixed. A fail-closed deny retries for every role and the action stays blocked. Every chaos plan now injects a judge failure, and results still match the clean run. |
+| Major | `invariants.py`: completion time does not prove a search read the finding | Fixed. A completed run needs a completed final search over its exact finding set, using one key derivation shared by orchestrator and checker. |
+| Major | `chaos/harness.py`: database drops can hit only idle connections | Fixed. Drops fire only with a result write in flight, and evidence requires an interrupted write. This exposed one real defect, on seed 63, where a retried failure lost its original reason. Fixed in `agents/loop.py`. |
+| Minor | `worker.py`: cancellation during post-claim confirmation strands a known lease | Fixed with a shielded, bounded release. |
