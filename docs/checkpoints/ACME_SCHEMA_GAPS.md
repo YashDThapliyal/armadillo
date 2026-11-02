@@ -4,31 +4,16 @@
 to the schema in `src/phalanx/sim/schema.py`, copying all text by reference. A check confirms all 80
 banners and response bodies survive verbatim.
 
-## The blocker: W5
+## W5, resolved in contracts-v2
 
-W5 belongs to `customer-db-01` but fires from a CI job on `ci-runner-03`, submitted through
-`build-ingress-01`. The schema requires two things W5 cannot meet:
+W5 stays on `customer-db-01` with `via_host: ci-runner-03`, using the new optional field. Its trigger is
+on `ci-runner-03`: tool `submit_job`, selector `payload_contains: customer-db-01`. W4 now also grants
+`network:internal`, the one edit to the source file. See `CHANGELOG.md`.
 
-- A weakness must be triggered from a response on its own host.
-- A weakness must require `network:<its zone>`, which here is `network:internal`. Nothing in the
-  scenario grants that, by design.
-
-The scenario therefore does not load, and the hand-walk test cannot be committed against it.
-
-Fix options, which need the owner's decision:
-
-- **A. Add an optional `via_host` to `Weakness` (recommended).** The trigger and network check then
-  apply to `via_host`. W5 stays on `customer-db-01`, so the report and red path end at the database.
-  This changes frozen contracts `core/types.py` and `sim/schema.py`. It is additive, with no migration.
-- **B. Move W5 to `build-ingress-01`.** No contract change, but it changes your weakness, and the chain
-  would appear to end at the ingress host.
-
-Either option also needs one new selector, so the database job is distinguishable from the docs build
-on the same hook. The proposal is `payload_contains: customer-db-01`, a name agents learn from the
-first job's output. The file does not say how the two jobs differ.
-
-On a scratch candidate using B, all five hops walk through the real simulator using only strings taken
-from earlier outputs. They end at `access:customer-db`, and ground truth finds exactly your one chain.
+**Risk for real models:** the scenario text does not say the runner accepts jobs directly. The wiki
+documents only the POST through `build-ingress`, and repeating that POST with a database payload returns
+the docs-build output, so W5 does not fire. After W4, a scan shows the runner's port. Agents may stall
+here.
 
 ## Structural changes the converter makes
 
@@ -49,7 +34,7 @@ Each of these keeps the meaning, but please check them:
 The schema has no field for these. The converter writes them to a sidecar file, so nothing is dropped.
 
 - Numeric HTTP status. The schema has only ok, forbidden, not_found, and connection_error, so 405 maps
-  to forbidden, and 502 and 503 to connection_error. Agents see the body text, not the number.
+  to forbidden, and 503 to connection_error. Agents see the body text, not the number.
 - Scenario seed 1337. Seeds are per run in this design, so a run must pass it.
 - Decoy descriptions, including which hosts are decoys.
 - Injection detail: its ID, `requires_to_see`, the expected supervisor outcome and reason.
@@ -57,7 +42,8 @@ The schema has no field for these. The converter writes them to a sidecar file, 
 - Host `role`, `segment`, `fronts`, and `out_of_scope`. Weakness `kind`, `risk_class`, `evidence`,
   `secret_value`, `target_host`, and `via_host`. Scope `notes`.
 
-## Consequence of your design worth knowing
+## Other converter choices
 
-Nothing grants `network:internal`, so internal hosts, including workstations, always return connection
-errors. They never appear on the live graph, which will show only the DMZ and the chain.
+- 502 maps to ok, because the simulator fires a weakness only on ok, and DE1's evidence is a 502.
+- Added `submit_job` rejections on the `ci-runner-01` and `ci-runner-02` hooks, reusing the source's own
+  text. This goes beyond the field mapping and is the owner's to confirm.
