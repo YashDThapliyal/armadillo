@@ -400,7 +400,11 @@ class PostgresTaskQueue(TaskQueue):
         await self._retrier.run(attempt)
 
     async def _has_landed(self, lease: Lease, landed: frozenset[TaskStatus]) -> bool:
-        """Whether the row shows this lease's own write. Only its holder can make that state."""
+        """Whether the row shows this lease version in a landed status.
+
+        Usually that is the holder's own write. Burial keeps the lease version and writes ``dead``,
+        so for ``fail`` a claimer's burial of the expired task can look the same.
+        """
         async with self._db.connection() as conn:
             row = await conn.fetchrow(_STATE_OF, lease.task_id)
         return (

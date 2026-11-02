@@ -10,11 +10,14 @@ Order inside the transaction, and why:
 2. Check every citation, in SQL against the stored evidence, before writing anything.
 3. Write findings before citations (the citation trigger is deferred to COMMIT, so citations may
    follow), nodes before edges, findings before chains, in ID order so that two commits touching the
-   same rows take their locks in one order and cannot deadlock. Events keep the caller's order, so
-   keyed events listed in opposite orders can still deadlock: Postgres aborts one, and it retries.
+   same rows take their locks in one order and cannot deadlock.
 4. Follow-ups, chain searches last. A search can wait on another transaction's pending row, so by
    then this transaction must hold nothing that the other could be waiting for.
-5. Mark the task completed.
+5. Events, after the follow-ups, so a commit writes them while it may hold a search lock. Their
+   keys carry the task and lease version, so they do not contend across tasks. They keep the
+   caller's order, so keyed events listed in opposite orders can still deadlock: Postgres aborts
+   one, and it retries.
+6. Mark the task completed.
 
 Retrying is safe. ``SerializationConflictError`` means rolled back. ``DatabaseUnavailableError`` can
 hide a COMMIT that landed, and then the retry finds the task completed at this very lease version,
