@@ -46,8 +46,8 @@ failover:
 # through process_share, so burst must be at least the number of processes. Real limits depend on
 # the account's tier: set these to match it.
 rate_limits:
-  anthropic: {requests_per_second: 10.0, burst: 20}
-  openai: {requests_per_second: 10.0, burst: 20}
+  anthropic: {requests_per_second: 2.0, burst: 8}
+  openai: {requests_per_second: 2.0, burst: 8}
 
 circuit_breaker:
   failure_threshold: 5 # consecutive failures before traffic shifts
