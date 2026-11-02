@@ -1,0 +1,50 @@
+WP-I.1 Chaos mode: acceptance output
+
+STATUS: the harness works, but the done gate does NOT reliably pass at this commit. The suite found
+two real bugs outside this WP's files (below). Both fixes were tried only in a temp copy of the
+package, outside the worktree. Neither is in this commit.
+
+Command for each suite run: uv run pytest tests/chaos -q --tb=short
+Default suite: 5 seeds, each one clean and one chaos run. About 50s when no orchestrator dies.
+Each chaos run: 2 SIGKILLs with replacements, 2 pg_terminate_backend drops, 3 scripted model errors.
+
+== Code exactly as committed: suite x5 ==
+1: 1 failed, 145 passed                seed 3: worker died
+2: 146 passed
+3: 1 failed, 135 passed, 10 errors     seed 1: orchestrator died; seed 2: worker died
+4: 2 failed, 144 passed                seeds 2 and 3: workers died
+5: 146 passed
+3 of 5 suite runs red, 5 of 25 seed runs affected.
+Every failure was the bug below. No run showed changed results or a broken invariant when it could
+finish, and a run whose orchestrator died never finished, so it has nothing to compare.
+
+== Code exactly as committed: full gate ==
+Run A: ruff, format, mypy, lint-imports pass; pytest 1 failed, 2471 passed (seed 1, worker died)
+Run B: ruff, format, mypy, lint-imports pass; pytest 1 failed, 2451 passed, 20 errors
+       (seed 1 worker died; seeds 3 and 5 orchestrator died)
+Everything else in the repository passed in both runs.
+
+== The bugs ==
+When a backend is terminated, asyncpg can raise InternalClientError ("cannot switch to state N;
+another operation (2) is in progress") if the connection is used after the server's FATAL message
+and before the socket closes. That class derives directly from Exception, so these miss it:
+1. src/phalanx/db.py: _DATABASE_ERRORS and _UNAVAILABLE. The error leaves typed_db_errors raw, even
+   from pool.release's reset, and ends a worker (exit 1) or the orchestrator (a stalled run).
+2. src/phalanx/llm/budget.py: _UNAVAILABLE_ERRORS. The orchestrator's ledger.expire path, hit
+   separately on seed 12 after fix 1.
+The trigger is a timing race, so no seed reproduces it every time. Seeds 1, 2, 3, 5 and 12 have shown
+it. Repeat CHAOS_SEEDS=1,2,3 a few times.
+
+== With both one-line fixes, in the temp copy only ==
+Fix 1 alone, suite x5: 146 passed, five times
+Fix 1 alone, seeds 1-30: 291 passed, 10 errors (seed 12, bug 2)
+Fixes 1 and 2, seeds 1-30: 301 passed
+The full gate was not run with the fixes.
+
+== Coverage of phalanx.chaos, in-process only ==
+evidence 99%, harness 98%, model 100%, plan 100%. worker.py reports 0% because it runs only as a
+subprocess, where this measurement does not reach it. The chaos runs do exercise it.
+
+== Limit ==
+The chaos seed picks the faults, not the simulator seed: the script's evidence IDs are tied to
+simulator seed 7, so clean and chaos runs always share that one.
