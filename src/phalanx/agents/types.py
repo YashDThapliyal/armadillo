@@ -102,6 +102,15 @@ class Role(Protocol):
     @property
     def max_output_tokens(self) -> int: ...
 
+    @property
+    def needs_every_decision(self) -> bool:
+        """Whether an action the supervisor could not decide makes this attempt worth nothing.
+
+        If so, a fail-closed deny ends the attempt as a retry, with nothing committed. Otherwise the
+        model hears the deny like any other, and carries on without that action.
+        """
+        ...
+
     def script_key(self, task: Task) -> str:
         """Selects a scripted reply in tests. Real providers ignore it."""
         ...

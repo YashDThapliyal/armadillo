@@ -6,13 +6,30 @@ idempotent or first-writer-wins, which is what makes that safe.
 
 What workers rely on:
 
-- Stopping: a worker reads ``RunStore.get(run_id).status`` before every ``TaskQueue.claim`` and
-  stops claiming once it is not ``RUNNING``. ``claim`` does not check this itself.
+- Stopping: a worker reads ``RunStore.get(run_id).status`` before every ``TaskQueue.claim``, and
+  again after it, and stops claiming once it is not ``RUNNING``. ``claim`` does not check this.
 - Budget refusals: a worker whose call could never fit, as spent plus that call is over the budget
   with nothing else reserved, hands the task back, writes a lasting ``TASK_RETURNED`` event under
   ``BUDGET_REFUSED_KEY_PREFIX``, and stops. Any such event ends a run as ``BUDGET_EXHAUSTED``, so a
   refusal cannot burn the queue and read as a finished run. A refusal that is only money held by
   calls in flight writes no such event, and that task is simply tried again.
+- Budget stop: the same key is the stop signal for every worker, read beside the run's status, and
+  the orchestrator writes it too on finding the budget spent. The row cannot be the signal, since
+  a finished run's status never changes and the final status is not known until after the check.
+
+The budget stop's order, so that work in flight is counted: write the signal, wait until no lease
+is live, then report. A worker reads the signal after its claim and the orchestrator reads leases
+after its signal, so any claim is either seen by the orchestrator or handed back unrun. An expired
+lease counts as gone, as claiming has stopped and nobody will reclaim it. So the wait ends within a
+lease duration of a worker dying. A healthy worker keeps its lease alive until its attempt ends,
+which its step limit and model deadlines bound, and its next paid call is refused anyway.
+
+What this cannot close: an attempt whose lease expired with no reclaim can still commit, since the
+fence checks the lease version and not the clock. A zombie that wakes after the report writes rows
+the report did not count. Nothing in the frozen contracts lets the orchestrator fence that out.
+
+At the end of a run, whatever its status, the invariants are checked against the status being
+concluded. A violation, or a check that cannot run, makes the run ``FAILED``, and it still reports.
 - Concurrency: the limit is not enforced here. A worker entrypoint reads
   ``Settings.max_concurrent_agents`` through ``load_settings`` and passes it down as a parameter.
 
@@ -27,15 +44,18 @@ action too, but nobody decided anything, so that count is reported beside it in 
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from phalanx.agents.roles import recon_draft
+from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.chains import find_chains
 from phalanx.core.errors import NotFoundError, PermanentError, PhalanxError, TransientError
 from phalanx.core.ids import node_id, task_id
+from phalanx.core.invariants import check_invariants
 from phalanx.core.types import (
     BudgetSnapshot,
     ChainSearchPayload,
@@ -50,7 +70,10 @@ from phalanx.core.types import (
     Run,
     RunId,
     RunStatus,
+    Task,
     TaskDraft,
+    TaskId,
+    TaskStatus,
     TaskType,
     Weakness,
     WeaknessId,
@@ -75,6 +98,8 @@ from phalanx.sim.schema import Scenario
 logger = logging.getLogger(__name__)
 
 RUN_STARTED_KEY = "run_started"
+BUDGET_STOP_KEY = f"{BUDGET_REFUSED_KEY_PREFIX}orchestrator"
+DEFAULT_MAX_FINAL_SEARCHES = 3
 # The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
 _BUDGET_TOLERANCE_USD = 1e-6
 
@@ -98,13 +123,19 @@ class OrchestratorConfig:
     Reservations cover a call's worst case, so spending rarely reaches the budget exactly. Set this
     to what the cheapest useful call reserves, so that a run this short of money ends as
     ``BUDGET_EXHAUSTED`` before its tasks start failing their reservations.
+
+    ``max_final_searches``: how many final chain searches may die for one set of findings before
+    the run gives up and finishes as ``FAILED``. A dead search covers nothing, so none is enough.
     """
 
     poll_interval_s: float
     max_task_attempts: int
     budget_floor_usd: float = 0.0
+    max_final_searches: int = DEFAULT_MAX_FINAL_SEARCHES
 
     def __post_init__(self) -> None:
+        if self.max_final_searches < 1:
+            raise ValueError("max_final_searches must be at least 1")
         if not (math.isfinite(self.poll_interval_s) and self.poll_interval_s > 0):
             raise ValueError("poll_interval_s must be positive and finite")
         if self.max_task_attempts < 1:
@@ -154,6 +185,24 @@ def _enqueued_event(draft: TaskDraft, subject: str) -> EventDraft:
     return _event(draft.run_id, EventType.TASK_ENQUEUED, key, payload)
 
 
+def _final_search(run_id: RunId, findings: tuple[FindingId, ...], generation: int) -> TaskDraft:
+    """Keyed by the findings, so one set fires once per generation, and a retry has a new ID."""
+    return TaskDraft(
+        id=task_id(run_id, TaskType.CHAIN_SEARCH, f"final:{generation}:" + ",".join(findings)),
+        run_id=run_id,
+        type=TaskType.CHAIN_SEARCH,
+        payload=ChainSearchPayload(),
+    )
+
+
+def _budget_meter(budget: BudgetSnapshot) -> BudgetUpdated:
+    return BudgetUpdated(
+        budget_usd=budget.budget_usd,
+        reserved_usd=budget.reserved_usd,
+        spent_usd=budget.spent_usd,
+    )
+
+
 class Orchestrator:
     """Seeds runs and supervises them. An instance holds no state about any run."""
 
@@ -170,6 +219,7 @@ class Orchestrator:
         self._config = config
         self._sleep = sleep
         self._chains_total = planted_chain_total(scenario)
+        self._entry = tuple(capability.root for capability in scenario.entry_capabilities)
 
     async def seed_run(self, run_id: RunId, *, seed: int, budget_usd: float) -> Run:
         """Create a run and its starting state. Calling it again changes nothing.
@@ -314,8 +364,9 @@ class Orchestrator:
         budget = await stores.ledger.snapshot(run_id)
         await self._report_budget(run_id, budget)
         await self._report_dead_letters(run_id)
-        if self._budget_spent(budget) or await stores.facts.budget_refused(run_id):
-            return await self._conclude(run_id, RunStatus.BUDGET_EXHAUSTED)
+        signalled = await stores.facts.budget_refused(run_id)
+        if signalled or self._budget_spent(budget):
+            return await self._stop_for_budget(run_id, budget, signalled=signalled)
         if not (await stores.queue.stats(run_id)).drained:
             return None
         if await self._every_finding_was_searched(run_id):
@@ -325,21 +376,35 @@ class Orchestrator:
     def _budget_spent(self, budget: BudgetSnapshot) -> bool:
         return budget.budget_usd - budget.spent_usd <= self._config.budget_floor_usd
 
+    async def _stop_for_budget(
+        self, run_id: RunId, budget: BudgetSnapshot, *, signalled: bool
+    ) -> RunStatus | None:
+        """Tell the workers, then report once nothing can still commit. See the module docstring.
+
+        The signal is durable and read back on every poll, so a new instance takes up the wait. A
+        worker's refusal is already the signal, and needs no second one.
+        """
+        stores = self._stores
+        if not signalled:
+            await stores.events.append(
+                _event(run_id, EventType.BUDGET_UPDATED, BUDGET_STOP_KEY, _budget_meter(budget))
+            )
+        if await stores.facts.live_leases(run_id) > 0:
+            return None
+        return await self._conclude(run_id, RunStatus.BUDGET_EXHAUSTED)
+
     async def _report_budget(self, run_id: RunId, budget: BudgetSnapshot) -> None:
         """Keyed by the values, so a change logs once with no memory of the last one, however many
         instances poll. A value that comes back is not logged again, and that can only be
         ``reserved_usd``, since spending never falls. The UI's meter reads the budget and spending.
         """
-        payload = BudgetUpdated(
-            budget_usd=budget.budget_usd,
-            reserved_usd=budget.reserved_usd,
-            spent_usd=budget.spent_usd,
-        )
         key = (
             f"{EventType.BUDGET_UPDATED.value}:{budget.budget_usd:.6f}:"
             f"{budget.reserved_usd:.6f}:{budget.spent_usd:.6f}"
         )
-        await self._stores.events.append(_event(run_id, EventType.BUDGET_UPDATED, key, payload))
+        await self._stores.events.append(
+            _event(run_id, EventType.BUDGET_UPDATED, key, _budget_meter(budget))
+        )
 
     async def _report_dead_letters(self, run_id: RunId) -> None:
         """A task buried inside ``claim`` has no agent to report it, so this is its only report."""
@@ -360,45 +425,70 @@ class Orchestrator:
 
         An enqueue that adds nothing is not proof of being finished. It may have coalesced into a
         pending search, or another instance's search for this set may be running, or may already
-        have produced new findings. So the answer is yes only if the queue is still drained and the
-        set is unchanged after that. A drained queue stays drained, as only a task in flight or an
-        orchestrator can add a task, and an orchestrator adding one has seen a newer set.
+        have produced new findings. So the answer is yes only if a search for this set completed,
+        the queue is still drained, and the set is unchanged after that. A drained queue stays
+        drained, as only a task in flight or an orchestrator can add a task, and an orchestrator
+        adding one has seen a newer set.
         """
         stores = self._stores
         before = await self._finding_ids(run_id)
-        draft = TaskDraft(
-            id=task_id(run_id, TaskType.CHAIN_SEARCH, "final:" + ",".join(before)),
-            run_id=run_id,
-            type=TaskType.CHAIN_SEARCH,
-            payload=ChainSearchPayload(),
-        )
-        added = await stores.queue.enqueue(draft, max_attempts=self._config.max_task_attempts)
-        if not added and not await self._exists(draft):
+        if not await self._final_search_completed(run_id, before):
             return False
-        # Also repairs the announcement of a search whose enqueuer died just after enqueueing it.
-        await stores.events.append(_enqueued_event(draft, "final"))
-        if added or not (await stores.queue.stats(run_id)).drained:
+        if not (await stores.queue.stats(run_id)).drained:
             return False
         return await self._finding_ids(run_id) == before
 
-    async def _exists(self, draft: TaskDraft) -> bool:
+    async def _final_search_completed(self, run_id: RunId, findings: tuple[FindingId, ...]) -> bool:
+        """Walk this set's generations of search. Only a completed one covers the set.
+
+        A dead search did no work, and a superseded one handed its work to another that may have
+        died too, so each moves on to the next generation. Deaths are bounded and supersessions need
+        no bound, as each one needs a search that was pending, and the queue here is drained.
+
+        Raises ``PermanentError`` past the limit, which finishes the run as ``FAILED``: these
+        findings were never searched, so the run cannot say it found every chain.
+        """
+        deaths = 0
+        for generation in itertools.count():
+            draft = _final_search(run_id, findings, generation)
+            added = await self._stores.queue.enqueue(
+                draft, max_attempts=self._config.max_task_attempts
+            )
+            task = await self._task(draft.id)
+            if task is None:
+                return False
+            # Also repairs the announcement of a search whose enqueuer died just after enqueueing.
+            await self._stores.events.append(_enqueued_event(draft, "final"))
+            if added or task.status in (TaskStatus.PENDING, TaskStatus.LEASED):
+                return False
+            if task.status is TaskStatus.COMPLETED:
+                return True
+            if task.status is TaskStatus.DEAD:
+                deaths += 1
+            if deaths >= self._config.max_final_searches:
+                break
+        raise PermanentError(
+            f"{deaths} final chain searches died, so {len(findings)} findings were never searched"
+        )
+
+    async def _task(self, task: TaskId) -> Task | None:
         try:
-            await self._stores.queue.get(draft.id)
+            return await self._stores.queue.get(task)
         except NotFoundError:
-            return False
-        return True
+            return None
 
     async def _conclude(self, run_id: RunId, status: RunStatus) -> RunStatus:
-        """Report and finish. The first RUN_FINISHED wins, and the run takes that event's status,
-        so the event and the row agree however many instances race here.
+        """Check, report, and finish. The first RUN_FINISHED wins, and the run takes that event's
+        status, so the event and the row agree however many instances race here.
         """
         stores = self._stores
         await self._report_dead_letters(run_id)
-        payload = await self._run_finished(run_id, status)
+        outcome = await self._audited(run_id, status)
+        payload = await self._run_finished(run_id, outcome)
         logger.info(
             "run %s concluding as %s: actions_blocked=%d actions_fail_closed=%d",
             run_id,
-            status.value,
+            outcome.value,
             payload.actions_blocked,
             await stores.facts.fail_closed_actions(run_id),
         )
@@ -409,6 +499,30 @@ class Orchestrator:
         if recorded is None:
             raise PermanentError(f"run {run_id} has no RUN_FINISHED event after appending one")
         return await self._finish(run_id, recorded)
+
+    async def _audited(self, run_id: RunId, status: RunStatus) -> RunStatus:
+        """``status`` if the invariants hold for a run concluding with it, and otherwise ``FAILED``.
+
+        The row still says running, and a running run may have open tasks, so the check reads the
+        status being concluded. A snapshot that cannot be read is a failure and never a pass. An
+        outage is a ``TransientError``, which passes through to wait for the next poll.
+        """
+        try:
+            snapshot = await self._stores.facts.snapshot(run_id)
+        except PermanentError as error:
+            logger.error("run %s: could not check invariants: %s", run_id, error)  # noqa: TRY400
+            return RunStatus.FAILED
+        concluding = snapshot.model_copy(update={"run_status": status})
+        violations = check_invariants(concluding, self._entry)
+        for violation in violations:
+            logger.error(
+                "run %s violates %s: %s: %s",
+                run_id,
+                violation.invariant.value,
+                violation.detail,
+                ", ".join(violation.ids),
+            )
+        return RunStatus.FAILED if violations else status
 
     async def _run_finished(self, run_id: RunId, status: RunStatus) -> RunFinished:
         stores = self._stores

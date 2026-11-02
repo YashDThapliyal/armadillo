@@ -10,12 +10,15 @@ Limits, stated plainly so no check pretends to prove more than the schema record
 - A task's follow-ups are not linked to the parent that emitted them. "Follow-ups exist" checks
   that every ``task_enqueued`` event names a task row. A follow-up that was neither inserted nor
   announced by an event is undetectable.
+- A chain search announced but not inserted coalesced into a search that was pending, and nothing
+  records which. So the check is whether some search could have done the work: see ``_covers``.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection
+from datetime import datetime
 from enum import StrEnum
 
 from phalanx.core.ids import finding_id
@@ -31,6 +34,7 @@ from phalanx.core.types import (
 
 # Still going, or stopped early on purpose. A budget stop and a failure leave tasks in place.
 _MAY_LEAVE_TASKS = frozenset({RunStatus.RUNNING, RunStatus.BUDGET_EXHAUSTED, RunStatus.FAILED})
+_OPEN_TASK_STATUSES = frozenset({TaskStatus.PENDING, TaskStatus.LEASED})
 
 
 class InvariantName(StrEnum):
@@ -56,6 +60,7 @@ class TaskRow(Frozen):
     id: str
     type: TaskType
     status: TaskStatus
+    updated_at: datetime
 
 
 class FindingRow(Frozen):
@@ -99,10 +104,11 @@ class ExecutionRow(Frozen):
 
 
 class EnqueuedEvent(Frozen):
-    """A ``task_enqueued`` event: the task it announced."""
+    """A ``task_enqueued`` event: the task it announced, and when, on the same clock as the rows."""
 
     task_id: str
     task_type: TaskType
+    occurred_at: datetime
 
 
 class RunSnapshot(Frozen):
@@ -163,16 +169,38 @@ def check_no_duplicate_findings(snapshot: RunSnapshot) -> tuple[Violation, ...]:
     )
 
 
+def _covers(search: TaskRow, announced: EnqueuedEvent, run_status: RunStatus) -> bool:
+    """Whether this search could have done the work of one announced but never inserted.
+
+    - Still open: it has yet to read the graph, so it reads everything this announcement was for.
+    - Completed: only at or after the announcement. One that finished earlier read an older graph.
+    - Dead: it did no work, so it covers nothing in a run that claims to be finished, where a later
+      completed search must have repaired the loss. A run stopped early owes no such repair: if the
+      search was open at the announcement, the work was left in place like any unfinished task.
+    - Superseded: covers nothing itself. It handed over to a pending search, which has its own row.
+    """
+    if search.status in _OPEN_TASK_STATUSES:
+        return True
+    held_the_work = search.status is TaskStatus.COMPLETED or (
+        search.status is TaskStatus.DEAD and run_status in _MAY_LEAVE_TASKS
+    )
+    return held_the_work and search.updated_at >= announced.occurred_at
+
+
 def check_follow_ups_exist(snapshot: RunSnapshot) -> tuple[Violation, ...]:
-    """Every announced task has a row. A coalesced chain search is announced but never inserted
-    when another search already covers it, so a missing one is fine if the run has a search row.
+    """Every announced task has a row, or is a chain search that coalesced into a search that
+    covers it.
     """
     have = {t.id for t in snapshot.tasks}
-    has_search = any(t.type is TaskType.CHAIN_SEARCH for t in snapshot.tasks)
+    searches = tuple(t for t in snapshot.tasks if t.type is TaskType.CHAIN_SEARCH)
     missing = {
         e.task_id
         for e in snapshot.enqueued
-        if e.task_id not in have and not (e.task_type is TaskType.CHAIN_SEARCH and has_search)
+        if e.task_id not in have
+        and not (
+            e.task_type is TaskType.CHAIN_SEARCH
+            and any(_covers(search, e, snapshot.run_status) for search in searches)
+        )
     }
     return _violation(
         InvariantName.FOLLOW_UPS_EXIST, missing, "task_enqueued event names a task with no row"
@@ -221,8 +249,7 @@ def check_execution_has_allow(snapshot: RunSnapshot) -> tuple[Violation, ...]:
 def check_finished_run_has_no_open_tasks(snapshot: RunSnapshot) -> tuple[Violation, ...]:
     if snapshot.run_status in _MAY_LEAVE_TASKS:
         return ()
-    open_statuses = {TaskStatus.PENDING, TaskStatus.LEASED}
-    stuck = {t.id for t in snapshot.tasks if t.status in open_statuses}
+    stuck = {t.id for t in snapshot.tasks if t.status in _OPEN_TASK_STATUSES}
     return _violation(
         InvariantName.FINISHED_RUN_HAS_NO_OPEN_TASKS,
         stuck,

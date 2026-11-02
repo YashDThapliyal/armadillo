@@ -17,8 +17,14 @@ import pytest
 from phalanx.agents.roles import recon_draft
 from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.chains import find_chains
-from phalanx.core.errors import DatabaseUnavailableError, NotFoundError, PermanentError
+from phalanx.core.errors import (
+    DatabaseUnavailableError,
+    NotFoundError,
+    PermanentError,
+    PhalanxError,
+)
 from phalanx.core.ids import chain_id, finding_id, node_id, task_id, tool_call_fingerprint
+from phalanx.core.invariants import EnqueuedEvent, InvariantName, RunSnapshot, TaskRow
 from phalanx.core.types import (
     BudgetSnapshot,
     Capability,
@@ -171,6 +177,27 @@ class MemoryFacts(RunFacts):
 
     def __init__(self, state: MemoryState) -> None:
         self._state = state
+        self.snapshots: list[RunSnapshot | PhalanxError] = []
+
+    async def live_leases(self, run_id: RunId) -> int:
+        now = self._state.clock()
+        return sum(
+            task.run_id == run_id
+            and task.lease_expires_at is not None
+            and task.lease_expires_at > now
+            for task in self._state.tasks.values()
+        )
+
+    async def snapshot(self, run_id: RunId) -> RunSnapshot:
+        """Answers from a list, one per read, and then with a run that has nothing to check."""
+        answer = (
+            self.snapshots.pop(0)
+            if self.snapshots
+            else RunSnapshot(run_id=run_id, run_status=self._state.runs[run_id].status)
+        )
+        if isinstance(answer, PhalanxError):
+            raise answer
+        return answer
 
     async def blocked_actions(self, run_id: RunId) -> int:
         return sum(
@@ -233,13 +260,14 @@ class World:
         self.uow = MemoryUnitOfWork(self.state)
         self.ledger = MemoryBudgetLedger(clock=lambda: self.ledger_now[0])
         self.ledger.add_run(RUN, budget_usd=BUDGET_USD)
+        self.facts = MemoryFacts(self.state)
         self.stores = OrchestratorStores(
             runs=self.runs,
             queue=self.queue,
             graph=self.graph,
             events=self.events,
             ledger=self.ledger,
-            facts=MemoryFacts(self.state),
+            facts=self.facts,
         )
 
     def orchestrator(
@@ -491,11 +519,79 @@ class TestStopping:
         assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
         assert world.chain_searches() == 2
 
-    async def test_a_dead_final_search_does_not_refire(self, world: World) -> None:
-        polls = Polls([world.complete_all, world.bury_one])
+    async def test_a_dead_final_search_covers_nothing_and_gets_another_generation(
+        self, world: World
+    ) -> None:
+        searches_at_retry: list[int] = []
+        finished_at_retry: list[int] = []
+
+        async def run_the_retry() -> None:
+            searches_at_retry.append(world.chain_searches())
+            finished_at_retry.append(len(await world.all_events(EventType.RUN_FINISHED)))
+            await world.complete_all()
+
+        polls = Polls([world.complete_all, world.bury_one, run_the_retry])
         orchestrator = await world.seeded(polls)
         assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
-        assert world.chain_searches() == 1
+        assert searches_at_retry == [2]
+        assert finished_at_retry == [0]
+        assert final_search("final:1:").id in world.state.tasks
+
+    async def test_final_searches_dying_past_the_limit_fail_the_run_and_say_why(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        limited = OrchestratorConfig(
+            poll_interval_s=POLL_INTERVAL_S, max_task_attempts=MAX_ATTEMPTS, max_final_searches=2
+        )
+        await world.seeded()
+        polls = Polls([world.complete_all, world.bury_one, world.bury_one])
+        orchestrator = world.orchestrator(polls, config=limited)
+
+        with pytest.raises(PermanentError, match="2 final chain searches died"):
+            await orchestrator.supervise(RUN)
+
+        assert world.chain_searches() == 2
+        assert (await world.runs.get(RUN)).status is RunStatus.FAILED
+        assert (await world.finished_payload()).status is RunStatus.FAILED
+        assert any(
+            record.levelname == "ERROR" and "2 final chain searches died" in record.getMessage()
+            for record in caplog.records
+        )
+
+    async def test_a_new_finding_set_starts_its_generations_afresh(self, world: World) -> None:
+        async def search_dies_having_found_more() -> None:
+            await world.bury_one()
+            await world.commit_finding("found-meanwhile")
+
+        limited = OrchestratorConfig(
+            poll_interval_s=POLL_INTERVAL_S, max_task_attempts=MAX_ATTEMPTS, max_final_searches=1
+        )
+        await world.seeded()
+        await world.complete_all()
+        await world.queue.enqueue(final_search("final:0:"), max_attempts=MAX_ATTEMPTS)
+        await world.queue.enqueue(recon_draft(RUN, "more"), max_attempts=MAX_ATTEMPTS)
+        polls = Polls([search_dies_having_found_more, world.complete_all])
+        orchestrator = world.orchestrator(polls, config=limited)
+        assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
+
+    async def test_a_superseded_final_search_covers_nothing_and_counts_as_no_death(
+        self, world: World
+    ) -> None:
+        limited = OrchestratorConfig(
+            poll_interval_s=POLL_INTERVAL_S, max_task_attempts=MAX_ATTEMPTS, max_final_searches=1
+        )
+        await world.seeded()
+        await world.complete_all()
+        await world.queue.enqueue(final_search("final:0:"), max_attempts=MAX_ATTEMPTS)
+        claimed = await world.claim()
+        await world.queue.enqueue(final_search("racing"), max_attempts=MAX_ATTEMPTS)
+        await world.queue.release(claimed.lease)
+        assert world.state.tasks[claimed.task.id].status is TaskStatus.SUPERSEDED
+        await world.complete_all()
+
+        orchestrator = world.orchestrator(Polls([world.complete_all]), config=limited)
+        assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
+        assert final_search("final:1:").id in world.state.tasks
 
     async def test_a_coalesced_final_search_does_not_finish_the_run(self, world: World) -> None:
         """Stats said drained, but a search was pending. The enqueue joined it, adding no row."""
@@ -523,7 +619,7 @@ class TestStopping:
         """Stats said drained, then this set's own search turned out to be waiting to run."""
         await world.seeded()
         await world.complete_all()
-        search = final_search("final:")
+        search = final_search("final:0:")
         await world.queue.enqueue(search, max_attempts=MAX_ATTEMPTS)
         stores = replace(world.stores, queue=_StaleFirstStats(world.state))
         orchestrator = world.orchestrator(Polls([world.complete_all]), stores=stores)
@@ -537,12 +633,14 @@ class TestStopping:
         await world.seeded()
         await world.complete_all()
         # This set was already searched, so the enqueue that follows adds no row.
-        await world.queue.enqueue(final_search("final:"), max_attempts=MAX_ATTEMPTS)
+        await world.queue.enqueue(final_search("final:0:"), max_attempts=MAX_ATTEMPTS)
         await world.complete_all()
         stores = replace(world.stores, queue=_FindingLandsDuringEnqueue(world.state, world))
         orchestrator = world.orchestrator(Polls([world.complete_all] * 3), stores=stores)
         assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
-        searched_after_the_finding = final_search("final:" + ",".join(sorted(world.state.findings)))
+        searched_after_the_finding = final_search(
+            "final:0:" + ",".join(sorted(world.state.findings))
+        )
         assert searched_after_the_finding.id in world.state.tasks
 
     async def test_a_search_whose_announcement_was_lost_is_announced_on_resume(
@@ -551,7 +649,7 @@ class TestStopping:
         """Died between enqueueing the final search and appending its event."""
         orchestrator = await world.seeded(Polls([world.complete_all]))
         await world.complete_all()
-        draft = final_search("final:")
+        draft = final_search("final:0:")
         await world.queue.enqueue(draft, max_attempts=MAX_ATTEMPTS)
         await world.complete_all()
         assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
@@ -574,6 +672,182 @@ class TestStopping:
         polls = Polls([worker_recovers, world.complete_all])
         assert await world.orchestrator(polls).supervise(RUN) is RunStatus.COMPLETED
         assert polls.count >= 2
+
+
+class TestBudgetStopSequence:
+    async def test_workers_are_told_before_the_report_and_it_waits_for_a_live_lease(
+        self, world: World
+    ) -> None:
+        orchestrator = await world.seeded()
+        claimed = await world.claim()
+        await world.spend(BUDGET_USD)()
+        seen: list[tuple[bool, int, RunStatus]] = []
+
+        async def the_agent_commits() -> None:
+            seen.append(
+                (
+                    await world.facts.budget_refused(RUN),
+                    len(await world.all_events(EventType.RUN_FINISHED)),
+                    (await world.runs.get(RUN)).status,
+                )
+            )
+            stored = await world.evidence.put(RUN, EVIDENCE_TEXT)
+            found = make_finding(claimed.task.id, stored, "in-flight")
+            chain = make_validated((found.id,), ("w1",))
+            commit = TaskCommit(lease=claimed.lease, findings=(found,), chains=(chain,))
+            await world.uow.commit(commit, max_attempts=MAX_ATTEMPTS)
+
+        orchestrator = world.orchestrator(Polls([the_agent_commits]))
+        assert await orchestrator.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+        assert seen == [(True, 0, RunStatus.RUNNING)]
+        assert (await world.finished_payload()).chains_found == 1
+
+    async def test_an_expired_lease_does_not_hold_the_report(self, world: World) -> None:
+        await world.seeded()
+        await world.claim()
+        await world.spend(BUDGET_USD)()
+        world.clock.advance(LEASE_S * 2)
+        assert await world.orchestrator().supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+
+    async def test_a_new_instance_takes_up_the_wait(self, world: World) -> None:
+        """Nothing about the wait is in memory: the signal and the lease are both in the store."""
+        await world.seeded()
+        claimed = await world.claim()
+        await world.spend(BUDGET_USD)()
+
+        async def dies_after_one_poll(_: float) -> None:
+            raise asyncio.CancelledError
+
+        doomed = Orchestrator(world.scenario, world.stores, CONFIG, sleep=dies_after_one_poll)
+        with pytest.raises(asyncio.CancelledError):
+            await doomed.supervise(RUN)
+        assert (await world.runs.get(RUN)).status is RunStatus.RUNNING
+
+        async def finish() -> None:
+            await world.queue.complete(claimed.lease)
+
+        resumed = world.orchestrator(Polls([finish]))
+        assert await resumed.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+
+    async def test_the_signal_is_written_once_however_many_polls(self, world: World) -> None:
+        orchestrator = await world.seeded()
+        claimed = await world.claim()
+        await world.spend(BUDGET_USD)()
+
+        async def wait() -> None:
+            return None
+
+        async def finish() -> None:
+            await world.queue.complete(claimed.lease)
+
+        orchestrator = world.orchestrator(Polls([wait, wait, finish]))
+        await orchestrator.supervise(RUN)
+        keyed = [
+            event
+            for event in await world.all_events()
+            if (event.dedupe_key or "").startswith(BUDGET_REFUSED_KEY_PREFIX)
+        ]
+        assert len(keyed) == 1
+
+
+def _violating_snapshot() -> RunSnapshot:
+    """Breaks two invariants: an announced task with no row, and a recorded finding with none."""
+    return RunSnapshot(
+        run_id=RUN,
+        run_status=RunStatus.RUNNING,
+        recorded_finding_ids=("ghost-finding",),
+        enqueued=(
+            EnqueuedEvent(
+                task_id="ghost-task",
+                task_type=TaskType.PROBE,
+                occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
+            ),
+        ),
+    )
+
+
+class TestInvariantsAtTheEnd:
+    async def _finish_clean_work(self, world: World) -> Orchestrator:
+        return await world.seeded(Polls([world.complete_all, world.complete_all]))
+
+    async def test_a_clean_run_keeps_its_status(self, world: World) -> None:
+        orchestrator = await self._finish_clean_work(world)
+        assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
+
+    async def test_every_violation_is_logged_and_the_run_fails_with_its_report(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        orchestrator = await self._finish_clean_work(world)
+        world.facts.snapshots = [_violating_snapshot()]
+
+        assert await orchestrator.supervise(RUN) is RunStatus.FAILED
+
+        assert (await world.runs.get(RUN)).status is RunStatus.FAILED
+        assert (await world.finished_payload()).status is RunStatus.FAILED
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert any("ghost-finding" in e and InvariantName.NO_LOST_FINDINGS in e for e in errors)
+        assert any("ghost-task" in e and InvariantName.FOLLOW_UPS_EXIST in e for e in errors)
+
+    async def test_a_budget_stop_with_a_violation_fails_too(self, world: World) -> None:
+        orchestrator = await world.seeded(Polls([world.spend(BUDGET_USD)]))
+        world.facts.snapshots = [_violating_snapshot()]
+        assert await orchestrator.supervise(RUN) is RunStatus.FAILED
+        assert (await world.finished_payload()).status is RunStatus.FAILED
+
+    async def test_the_check_reads_the_status_being_concluded_not_the_one_on_the_row(
+        self, world: World
+    ) -> None:
+        """The row says running, and a running run may have open tasks. A completed one may not."""
+        orchestrator = await self._finish_clean_work(world)
+        open_task = TaskRow(
+            id="open",
+            type=TaskType.PROBE,
+            status=TaskStatus.PENDING,
+            updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        world.facts.snapshots = [
+            RunSnapshot(run_id=RUN, run_status=RunStatus.RUNNING, tasks=(open_task,))
+        ]
+        assert await orchestrator.supervise(RUN) is RunStatus.FAILED
+
+    async def test_a_check_that_cannot_run_is_an_error_and_not_a_pass(
+        self, world: World, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        orchestrator = await self._finish_clean_work(world)
+        world.facts.snapshots = [PermanentError("rows do not form a snapshot")]
+
+        assert await orchestrator.supervise(RUN) is RunStatus.FAILED
+
+        assert (await world.finished_payload()).status is RunStatus.FAILED
+        assert any(
+            r.levelname == "ERROR" and "rows do not form a snapshot" in r.getMessage()
+            for r in caplog.records
+        )
+
+    async def test_an_outage_during_the_check_waits_for_the_next_poll_and_passes_nothing(
+        self, world: World
+    ) -> None:
+        polls = Polls([world.complete_all, world.complete_all])
+        orchestrator = await world.seeded(polls)
+        world.facts.snapshots = [DatabaseUnavailableError("down")]
+
+        assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
+
+        assert world.facts.snapshots == []
+        assert len(await world.all_events(EventType.RUN_FINISHED)) == 1
+
+    async def test_a_failure_being_recorded_stays_failed_when_the_check_cannot_run(
+        self, world: World
+    ) -> None:
+        await world.seeded()
+        world.facts.snapshots = [PermanentError("no snapshot")]
+        stores = replace(
+            world.stores, ledger=_FailingLedger(world.ledger, [PermanentError("schema is gone")])
+        )
+        orchestrator = world.orchestrator(Polls(), stores=stores)
+        with pytest.raises(PermanentError, match="schema is gone"):
+            await orchestrator.supervise(RUN)
+        assert (await world.runs.get(RUN)).status is RunStatus.FAILED
 
 
 class TestBudget:
@@ -655,7 +929,7 @@ class TestRunFinished:
         )
 
     async def test_dead_letters_finish_completed_and_are_reported(self, world: World) -> None:
-        polls = Polls([world.bury_one, world.bury_one])
+        polls = Polls([world.bury_one, world.bury_one, world.complete_all])
         orchestrator = await world.seeded(polls)
         assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED
         assert (await world.finished_payload()).status is RunStatus.COMPLETED
@@ -705,7 +979,7 @@ class TestRunFinished:
         """This instance decided COMPLETED, but another's BUDGET_EXHAUSTED reached the log first."""
         await world.seeded()
         await world.complete_all()
-        await world.queue.enqueue(final_search("final:"), max_attempts=MAX_ATTEMPTS)
+        await world.queue.enqueue(final_search("final:0:"), max_attempts=MAX_ATTEMPTS)
         await world.complete_all()
         winner = RunFinished(
             status=RunStatus.BUDGET_EXHAUSTED,

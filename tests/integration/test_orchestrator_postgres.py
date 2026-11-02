@@ -29,7 +29,7 @@ from contracts.helpers import (
     make_verdict,
 )
 from integration.test_uow_postgres import PostgresBackend, make_retrier
-from phalanx.core.errors import NotFoundError
+from phalanx.core.errors import NotFoundError, PermanentError
 from phalanx.core.types import (
     ChainStatus,
     DecidedBy,
@@ -37,6 +37,7 @@ from phalanx.core.types import (
     Reservation,
     RunId,
     RunStatus,
+    TaskType,
     WeaknessId,
     WorkerId,
 )
@@ -48,6 +49,7 @@ from phalanx.graph.postgres import PostgresGraphStore
 from phalanx.llm.budget import PostgresBudgetLedger
 from phalanx.llm.interface import Usage
 from phalanx.orchestrator.orchestrator import (
+    DEFAULT_MAX_FINAL_SEARCHES,
     Orchestrator,
     OrchestratorConfig,
     OrchestratorStores,
@@ -251,7 +253,7 @@ class TestStopping(OrchestratorBackend):
         assert finished.status is RunStatus.BUDGET_EXHAUSTED
         assert finished.cost_usd == BUDGET_USD
 
-    async def test_a_dead_final_search_still_completes_and_reports_it(
+    async def test_final_searches_that_keep_dying_fail_the_run_and_never_complete_it(
         self, seeded: Orchestrator, queue: PostgresTaskQueue, conn: asyncpg.Connection
     ) -> None:
         async def fail_everything() -> None:
@@ -265,13 +267,152 @@ class TestStopping(OrchestratorBackend):
         worker = asyncio.create_task(fail_everything())
         try:
             async with asyncio.timeout(TEST_DEADLINE_S):
+                with pytest.raises(PermanentError, match="final chain searches died"):
+                    await seeded.supervise(RUN)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        assert await _run_status(conn) == "failed"
+        assert (await _finished(conn)).status is RunStatus.FAILED
+        assert await _chain_search_count(conn) == DEFAULT_MAX_FINAL_SEARCHES
+        dead = await _count(conn, "SELECT count(*) FROM events WHERE type = 'task_dead'")
+        letters = await _count(conn, "SELECT count(*) FROM dead_letters")
+        assert dead == letters == 1 + DEFAULT_MAX_FINAL_SEARCHES
+
+    async def test_a_final_search_that_dies_once_is_run_again_and_the_run_completes(
+        self, seeded: Orchestrator, queue: PostgresTaskQueue, conn: asyncpg.Connection
+    ) -> None:
+        async def first_search_dies() -> None:
+            burying = True
+            while True:
+                claimed = await queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
+                if claimed is None:
+                    await asyncio.sleep(WAIT_STEP_S)
+                elif burying and claimed.task.type is TaskType.CHAIN_SEARCH:
+                    burying = False
+                    await queue.fail(
+                        claimed.lease, error="boom", retry_delay_s=0.0, retryable=False
+                    )
+                else:
+                    await queue.complete(claimed.lease)
+
+        worker = asyncio.create_task(first_search_dies())
+        try:
+            async with asyncio.timeout(TEST_DEADLINE_S):
                 assert await seeded.supervise(RUN) is RunStatus.COMPLETED
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
-        assert await _chain_search_count(conn) == 1
-        dead = await _count(conn, "SELECT count(*) FROM events WHERE type = 'task_dead'")
-        assert dead == await _count(conn, "SELECT count(*) FROM dead_letters") == 2
+        assert await _chain_search_count(conn) == 2
+        searched = "SELECT count(*) FROM tasks WHERE type = 'chain_search' AND status = 'completed'"
+        assert await _count(conn, searched) == 1
+
+
+class TestBudgetStopSequence(OrchestratorBackend):
+    async def test_a_commit_in_flight_when_the_budget_ends_lands_before_the_report_and_counts(
+        self,
+        seeded: Orchestrator,
+        queue: PostgresTaskQueue,
+        evidence: PostgresEvidenceStore,
+        uow: PostgresUnitOfWork,
+        ledger: PostgresBudgetLedger,
+        stores: OrchestratorStores,
+        conn: asyncpg.Connection,
+    ) -> None:
+        claimed = await queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
+        assert claimed is not None
+        spend = Reservation(id="spend", run_id=RUN, amount_usd=BUDGET_USD)
+        await ledger.reserve(spend, expires_in_s=LEASE_S)
+        await ledger.settle("spend", usage=Usage(cost_usd=BUDGET_USD))
+
+        async with asyncio.timeout(TEST_DEADLINE_S):
+            supervising = asyncio.create_task(seeded.supervise(RUN))
+            await _until(lambda: stores.facts.budget_refused(RUN))
+            await asyncio.sleep(FAST_POLL_S * 20)
+            assert not supervising.done()
+            assert await _run_finished_count(conn) == 0
+            assert await _run_status(conn) == "running"
+
+            stored = await evidence.put(RUN, EVIDENCE_TEXT)
+            found = make_finding(RUN, claimed.task.id, (cite(stored),))
+            chain = make_chain(
+                RUN,
+                (found.id,),
+                status=ChainStatus.VALIDATED,
+                weaknesses=(WeaknessId("leak-token"),),
+                evidence=(stored,),
+            )
+            commit = TaskCommit(lease=claimed.lease, findings=(found,), chains=(chain,))
+            await uow.commit(commit, max_attempts=MAX_ATTEMPTS)
+
+            assert await supervising is RunStatus.BUDGET_EXHAUSTED
+
+        finished = await _finished(conn)
+        assert finished.status is RunStatus.BUDGET_EXHAUSTED
+        assert finished.chains_found == 1
+        assert await _run_status(conn) == "budget_exhausted"
+
+    async def test_an_expired_lease_counts_as_gone_since_claiming_has_stopped(
+        self,
+        seeded: Orchestrator,
+        queue: PostgresTaskQueue,
+        ledger: PostgresBudgetLedger,
+        expire_lease: ExpireLease,
+        conn: asyncpg.Connection,
+    ) -> None:
+        held = await queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
+        assert held is not None
+        await expire_lease(held.lease)
+        spend = Reservation(id="spend", run_id=RUN, amount_usd=BUDGET_USD)
+        await ledger.reserve(spend, expires_in_s=LEASE_S)
+        await ledger.settle("spend", usage=Usage(cost_usd=BUDGET_USD))
+
+        async with asyncio.timeout(TEST_DEADLINE_S):
+            assert await seeded.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+        assert await _count(conn, "SELECT count(*) FROM tasks WHERE status = 'leased'") == 1
+
+
+class TestInvariantsAtTheEnd(OrchestratorBackend):
+    async def test_a_real_violation_fails_the_run_and_it_still_reports(
+        self,
+        seeded: Orchestrator,
+        queue: PostgresTaskQueue,
+        conn: asyncpg.Connection,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await conn.execute(
+            "INSERT INTO events (run_id, type, payload) VALUES ($1, 'finding_recorded', $2)",
+            RUN,
+            '{"finding_id": "ghost-finding"}',
+        )
+        async with _serving(queue), asyncio.timeout(TEST_DEADLINE_S):
+            assert await seeded.supervise(RUN) is RunStatus.FAILED
+        assert await _run_status(conn) == "failed"
+        assert (await _finished(conn)).status is RunStatus.FAILED
+        assert any(
+            record.levelname == "ERROR" and "ghost-finding" in record.getMessage()
+            for record in caplog.records
+        )
+
+    async def test_rows_that_cannot_be_read_fail_the_run_and_it_still_reports(
+        self,
+        seeded: Orchestrator,
+        queue: PostgresTaskQueue,
+        conn: asyncpg.Connection,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await conn.execute(
+            "INSERT INTO events (run_id, type, payload) VALUES ($1, 'task_enqueued', $2)",
+            RUN,
+            '{"not_a_task_id": "x"}',
+        )
+        async with _serving(queue), asyncio.timeout(TEST_DEADLINE_S):
+            assert await seeded.supervise(RUN) is RunStatus.FAILED
+        assert (await _finished(conn)).status is RunStatus.FAILED
+        assert any(
+            record.levelname == "ERROR" and "could not check" in record.getMessage()
+            for record in caplog.records
+        )
 
 
 async def _finished(conn: asyncpg.Connection) -> RunFinished:

@@ -61,6 +61,7 @@ from phalanx.core.types import (
     Capability,
     ChainSearchPayload,
     ClaimedTask,
+    DecidedBy,
     EventDraft,
     EventType,
     EvidenceId,
@@ -124,6 +125,14 @@ change that.
 
 class StepEventError(PermanentError):
     """The event log failed in a way it does not promise. Its ``__cause__`` holds the error."""
+
+
+class UndecidedActionError(TransientError):
+    """The supervisor reached no decision on an action this role cannot do without.
+
+    Nothing ran and nothing was decided, so the attempt proves nothing either way. Transient, so
+    the queue tries again under its attempt limit, and a new lease asks for a new decision.
+    """
 
 
 @dataclass(frozen=True)
@@ -368,6 +377,8 @@ async def _reason_and_act(
                 raise StepBudgetExceededError(f"used all {config.max_steps} tool steps")
             action = _action_context(claimed, role, steps, reply.rationale)
             gated = await deps.gate.run(action, reply.action)
+            if role.needs_every_decision and gated.verdict.decided_by is DecidedBy.FAIL_CLOSED:
+                raise UndecidedActionError(f"no decision at step {steps}: {gated.verdict.reason}")
             steps += 1
             answer = _render_outcome(gated, config.max_steps - steps)
         else:

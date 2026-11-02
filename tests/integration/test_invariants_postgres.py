@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import timedelta
 
 import asyncpg
 import pytest
 
-from phalanx.core.errors import NotFoundError
+from phalanx.core.errors import NotFoundError, PermanentError
 from phalanx.core.ids import evidence_id, finding_id
 from phalanx.core.invariants import InvariantName, check_invariants
 from phalanx.core.types import FindingKind, RunId
@@ -243,6 +244,45 @@ CASES: list[
     ("letter", _letter_not_dead, InvariantName.DEAD_LETTER_MATCHES_DEAD_TASK, ("t2",)),
     ("ungranted", _ungranted, InvariantName.CAPABILITY_WAS_GRANTED, ("admin:dc01",)),
 ]
+
+
+COALESCED_EVENT = '{"task_id": "coalesced", "task_type": "chain_search"}'
+
+
+async def _coalesced_announcement(conn: asyncpg.Connection, *, offset: timedelta) -> None:
+    """A completed search, and a search announced ``offset`` from its last update, with no row."""
+    await _task(conn, "cs", "chain_search")
+    await conn.execute(
+        "INSERT INTO events (run_id, type, payload, occurred_at) "
+        "SELECT 'r1', 'task_enqueued', $1, updated_at + $2::interval FROM tasks WHERE id = 'cs'",
+        COALESCED_EVENT,
+        offset,
+    )
+
+
+async def test_a_search_finished_before_a_coalesced_announcement_does_not_cover_it(
+    conn: asyncpg.Connection, loader: PostgresSnapshotLoader
+) -> None:
+    await seed_clean(conn)
+    await _coalesced_announcement(conn, offset=timedelta(minutes=1))
+    assert await _check(loader) == {(InvariantName.FOLLOW_UPS_EXIST, ("coalesced",))}
+
+
+async def test_a_search_finished_after_a_coalesced_announcement_covers_it(
+    conn: asyncpg.Connection, loader: PostgresSnapshotLoader
+) -> None:
+    await seed_clean(conn)
+    await _coalesced_announcement(conn, offset=timedelta(minutes=-1))
+    assert await _check(loader) == set()
+
+
+async def test_rows_that_cannot_form_a_snapshot_are_a_permanent_error(
+    conn: asyncpg.Connection, loader: PostgresSnapshotLoader
+) -> None:
+    await seed_clean(conn)
+    await _event(conn, "task_enqueued", {"no_task_id": "here"})
+    with pytest.raises(PermanentError, match="snapshot"):
+        await loader.load(RUN)
 
 
 @pytest.mark.parametrize(

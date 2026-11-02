@@ -155,6 +155,7 @@ class HostRole:
     model_role: ModelRole = ModelRole.RECON
     system_prompt: str = "You are a test agent."
     max_output_tokens: int = 256
+    needs_every_decision: bool = False
 
     def script_key(self, task: Task) -> str:
         return SCRIPT_KEY

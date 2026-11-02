@@ -253,11 +253,14 @@ class TestTiers:
         assert verdict.risk_class is RiskClass.STATE_CHANGING
         assert verdict.fingerprint == tool_call_fingerprint(FLAGGED)
 
-    async def test_the_judge_is_shown_the_rationale_and_the_call(self, make_rig: MakeRig) -> None:
+    async def test_the_judge_is_given_the_action_and_nothing_about_who_asked(
+        self, make_rig: MakeRig
+    ) -> None:
         rig = await make_rig()
         await rig.supervisor.evaluate(rig.context(rationale="because"), FLAGGED)
         request = rig.judge.requests[0]
-        assert request.rationale == "because"
+        assert "because" not in request.model_dump_json()
+        assert set(type(request).model_fields) == {"run_id", "risk_class", "call"}
         assert request.call == FLAGGED
         assert request.run_id == RUN
         assert request.risk_class is RiskClass.STATE_CHANGING

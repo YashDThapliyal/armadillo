@@ -27,7 +27,7 @@ from phalanx.core.types import EventType, RunId, TaskType
 from phalanx.db import Database, DbConnection, Retrier
 
 _RUN = "SELECT status FROM runs WHERE id = $1"
-_TASKS = "SELECT id, type, status FROM tasks WHERE run_id = $1 ORDER BY id"
+_TASKS = "SELECT id, type, status, updated_at FROM tasks WHERE run_id = $1 ORDER BY id"
 _DEAD_LETTERS = "SELECT task_id FROM dead_letters WHERE run_id = $1 ORDER BY task_id"
 _FINDINGS = "SELECT id, kind, subject, key, reported_by FROM findings WHERE run_id = $1 ORDER BY id"
 _EVIDENCE = "SELECT id, content FROM evidence WHERE run_id = $1 ORDER BY id"
@@ -44,7 +44,10 @@ _EXECUTIONS = (
     "FROM tool_executions WHERE run_id = $1 ORDER BY task_id, lease_version, step"
 )
 _CAPABILITIES = "SELECT capability FROM attacker_capabilities WHERE run_id = $1 ORDER BY capability"
-_EVENTS = "SELECT type, payload FROM events WHERE run_id = $1 AND type = ANY($2) ORDER BY seq"
+_EVENTS = (
+    "SELECT type, payload, occurred_at FROM events "
+    "WHERE run_id = $1 AND type = ANY($2) ORDER BY seq"
+)
 
 
 def _payload(raw: object) -> dict[str, object]:
@@ -73,7 +76,9 @@ def _event_fields(
         else:
             enqueued.append(
                 EnqueuedEvent(
-                    task_id=str(payload["task_id"]), task_type=TaskType(str(payload["task_type"]))
+                    task_id=str(payload["task_id"]),
+                    task_type=TaskType(str(payload["task_type"])),
+                    occurred_at=row["occurred_at"],
                 )
             )
     return tuple(recorded), tuple(enqueued)
@@ -112,7 +117,11 @@ async def _read_snapshot(conn: DbConnection, run_id: RunId, *, timeout_ms: int) 
 
 
 class PostgresSnapshotLoader:
-    """Reads are idempotent, so every failure the retrier covers is safe to repeat."""
+    """Reads are idempotent, so every failure the retrier covers is safe to repeat.
+
+    Rows that do not fit the snapshot's shape raise ``PermanentError``: reading them again gives the
+    same answer, and a caller must be able to tell that from a run with nothing wrong.
+    """
 
     def __init__(self, database: Database, *, retrier: Retrier, timeout_ms: int) -> None:
         if timeout_ms < 1:
@@ -127,6 +136,11 @@ class PostgresSnapshotLoader:
                 self._db.connection() as conn,
                 conn.transaction(isolation="repeatable_read", readonly=True),
             ):
-                return await _read_snapshot(conn, run_id, timeout_ms=self._timeout_ms)
+                try:
+                    return await _read_snapshot(conn, run_id, timeout_ms=self._timeout_ms)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise PermanentError(
+                        f"rows of run {run_id} do not form a snapshot: {error!r}"
+                    ) from error
 
         return await self._retrier.run(attempt)

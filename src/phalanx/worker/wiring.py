@@ -55,7 +55,7 @@ from phalanx.llm.budget import PostgresBudgetLedger
 from phalanx.llm.interface import ModelClient, ModelRole, Provider
 from phalanx.llm.router import RoutingConfig, build_routed_client, load_routing_config
 from phalanx.llm.scripted import ScriptedModelClient
-from phalanx.orchestrator.postgres import PostgresRunStore
+from phalanx.orchestrator.postgres import PostgresRunFacts, PostgresRunStore
 from phalanx.queue.postgres import PostgresTaskQueue
 from phalanx.sim.interface import Simulator
 from phalanx.sim.loader import load_scenario
@@ -99,6 +99,7 @@ class WorkerOptions:
 @dataclass(frozen=True)
 class _Stores:
     runs: PostgresRunStore
+    facts: PostgresRunFacts
     queue: PostgresTaskQueue
     events: PostgresEventLog
     graph: PostgresGraphStore
@@ -229,6 +230,7 @@ def _build_stores(db: Database, settings: Settings) -> _Stores:
     retrier = _retrier(settings)
     return _Stores(
         runs=PostgresRunStore(db, retrier=retrier),
+        facts=PostgresRunFacts(db, retrier=retrier),
         queue=PostgresTaskQueue(
             db, retrier=retrier, max_burials_per_claim=settings.queue_max_burials_per_claim
         ),
@@ -321,6 +323,7 @@ def _build_worker(
     deps = WorkerDeps(
         agents=agents,
         runs=stores.runs,
+        budget_stop=stores.facts.budget_refused,
         events=stores.events,
         roles=roles,
         rng=random.Random(),  # noqa: S311 - jitter, not security

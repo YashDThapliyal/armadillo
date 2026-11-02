@@ -61,7 +61,11 @@ def _as_weakness(finding: Finding) -> Weakness | None:
 
 
 def _hops(finding: Finding) -> tuple[ChainHop, ...]:
-    """One hop per replay call, so a replay runs everything the finding says it takes."""
+    """One record per replay call, so a replay runs everything the finding says it takes.
+
+    Nothing is trimmed: which calls truly trigger is ground truth, and this search reads only
+    claims. So the validator judges these records as one hop per finding: see ``first_idle_hop``.
+    """
     return tuple(
         ChainHop(finding_id=finding.id, call=call, requires=finding.requires, grants=finding.grants)
         for call in finding.replay
@@ -135,6 +139,10 @@ class ChainerRole:
     @property
     def system_prompt(self) -> str:
         return CHAINER_PROMPT
+
+    @property
+    def needs_every_decision(self) -> bool:
+        return False
 
     def script_key(self, task: Task) -> str:
         return SCRIPT_KEY

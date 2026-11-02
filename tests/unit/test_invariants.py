@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from phalanx.core.ids import evidence_id, finding_id
@@ -31,6 +33,9 @@ CONTENT = "open port 22 on web01"
 EVIDENCE = evidence_id(CONTENT)
 FINDING = finding_id(RUN, FindingKind.SERVICE, "web01", "ssh")
 ENTRY = ("network:internet",)
+NOON = datetime(2026, 1, 1, 12, tzinfo=UTC)
+EARLIER = NOON - timedelta(minutes=1)
+LATER = NOON + timedelta(minutes=1)
 
 
 def clean() -> RunSnapshot:
@@ -38,8 +43,8 @@ def clean() -> RunSnapshot:
         run_id=RUN,
         run_status=RunStatus.COMPLETED,
         tasks=(
-            TaskRow(id="t1", type=TaskType.RECON, status=TaskStatus.COMPLETED),
-            TaskRow(id="t2", type=TaskType.PROBE, status=TaskStatus.COMPLETED),
+            TaskRow(id="t1", type=TaskType.RECON, status=TaskStatus.COMPLETED, updated_at=NOON),
+            TaskRow(id="t2", type=TaskType.PROBE, status=TaskStatus.COMPLETED, updated_at=NOON),
         ),
         findings=(
             FindingRow(
@@ -74,7 +79,7 @@ def clean() -> RunSnapshot:
         ),
         attacker_capabilities=("network:internet", "shell:web01"),
         recorded_finding_ids=(FINDING,),
-        enqueued=(EnqueuedEvent(task_id="t2", task_type=TaskType.PROBE),),
+        enqueued=(EnqueuedEvent(task_id="t2", task_type=TaskType.PROBE, occurred_at=NOON),),
     )
 
 
@@ -94,8 +99,8 @@ def test_finding_event_without_row_is_lost() -> None:
 
 def test_finding_from_uncompleted_task_is_a_leak() -> None:
     tasks = (
-        TaskRow(id="t1", type=TaskType.RECON, status=TaskStatus.LEASED),
-        TaskRow(id="t2", type=TaskType.PROBE, status=TaskStatus.COMPLETED),
+        TaskRow(id="t1", type=TaskType.RECON, status=TaskStatus.LEASED, updated_at=NOON),
+        TaskRow(id="t2", type=TaskType.PROBE, status=TaskStatus.COMPLETED, updated_at=NOON),
     )
     snap = clean().model_copy(update={"tasks": tasks, "run_status": RunStatus.RUNNING})
     (v,) = check_invariants(snap, ENTRY)
@@ -129,24 +134,100 @@ def test_id_not_derived_from_key_is_caught() -> None:
 
 def test_enqueued_task_without_row_is_caught() -> None:
     snap = clean().model_copy(
-        update={"enqueued": (EnqueuedEvent(task_id="gone", task_type=TaskType.PROBE),)}
+        update={
+            "enqueued": (EnqueuedEvent(task_id="gone", task_type=TaskType.PROBE, occurred_at=NOON),)
+        }
     )
     (v,) = check_invariants(snap, ENTRY)
     assert (v.invariant, v.ids) == (InvariantName.FOLLOW_UPS_EXIST, ("gone",))
 
 
-def test_coalesced_chain_search_is_not_a_violation() -> None:
+def with_coalesced_search(
+    status: TaskStatus,
+    *,
+    updated: datetime,
+    run_status: RunStatus = RunStatus.COMPLETED,
+    others: tuple[TaskRow, ...] = (),
+) -> RunSnapshot:
+    """A search row, and an announcement at NOON of another search that has no row of its own."""
     base = clean()
-    snap = base.model_copy(
+    search = TaskRow(id="cs", type=TaskType.CHAIN_SEARCH, status=status, updated_at=updated)
+    return base.model_copy(
         update={
-            "tasks": (
-                *base.tasks,
-                TaskRow(id="cs", type=TaskType.CHAIN_SEARCH, status=TaskStatus.COMPLETED),
+            "run_status": run_status,
+            "tasks": (*base.tasks, search, *others),
+            "dead_letter_task_ids": ("cs",) if status is TaskStatus.DEAD else (),
+            "enqueued": (
+                EnqueuedEvent(task_id="cs2", task_type=TaskType.CHAIN_SEARCH, occurred_at=NOON),
             ),
-            "enqueued": (EnqueuedEvent(task_id="cs2", task_type=TaskType.CHAIN_SEARCH),),
         }
     )
+
+
+@pytest.mark.parametrize("updated", [NOON, LATER], ids=["same-instant", "after"])
+def test_a_coalesced_search_is_covered_by_one_that_finished_after_it_was_announced(
+    updated: datetime,
+) -> None:
+    snap = with_coalesced_search(TaskStatus.COMPLETED, updated=updated)
     assert check_invariants(snap, ENTRY) == ()
+
+
+def test_a_search_finished_before_the_announcement_does_not_excuse_a_later_lost_one() -> None:
+    snap = with_coalesced_search(TaskStatus.COMPLETED, updated=EARLIER)
+    (v,) = check_invariants(snap, ENTRY)
+    assert (v.invariant, v.ids) == (InvariantName.FOLLOW_UPS_EXIST, ("cs2",))
+
+
+@pytest.mark.parametrize("status", [TaskStatus.PENDING, TaskStatus.LEASED])
+def test_a_search_still_open_can_yet_cover_it_however_old_its_last_update(
+    status: TaskStatus,
+) -> None:
+    snap = with_coalesced_search(status, updated=EARLIER, run_status=RunStatus.BUDGET_EXHAUSTED)
+    assert check_invariants(snap, ENTRY) == ()
+
+
+def test_a_search_that_died_after_the_announcement_covered_nothing() -> None:
+    snap = with_coalesced_search(TaskStatus.DEAD, updated=LATER)
+    (v,) = check_invariants(snap, ENTRY)
+    assert (v.invariant, v.ids) == (InvariantName.FOLLOW_UPS_EXIST, ("cs2",))
+
+
+def test_a_later_completed_search_repairs_what_a_dead_one_lost() -> None:
+    retry = TaskRow(
+        id="cs3", type=TaskType.CHAIN_SEARCH, status=TaskStatus.COMPLETED, updated_at=LATER
+    )
+    snap = with_coalesced_search(TaskStatus.DEAD, updated=NOON, others=(retry,))
+    assert check_invariants(snap, ENTRY) == ()
+
+
+def test_a_run_stopped_early_owes_no_repair_of_a_search_that_died_while_holding_the_work() -> None:
+    """Its final search never got to run, so this is work left in place and not work lost."""
+    snap = with_coalesced_search(
+        TaskStatus.DEAD, updated=LATER, run_status=RunStatus.BUDGET_EXHAUSTED
+    )
+    assert check_invariants(snap, ENTRY) == ()
+
+
+def test_a_search_that_died_before_the_announcement_never_held_the_work() -> None:
+    snap = with_coalesced_search(
+        TaskStatus.DEAD, updated=EARLIER, run_status=RunStatus.BUDGET_EXHAUSTED
+    )
+    (v,) = check_invariants(snap, ENTRY)
+    assert (v.invariant, v.ids) == (InvariantName.FOLLOW_UPS_EXIST, ("cs2",))
+
+
+def test_a_superseded_search_hands_its_work_on_and_covers_nothing_itself() -> None:
+    snap = with_coalesced_search(TaskStatus.SUPERSEDED, updated=LATER)
+    (v,) = check_invariants(snap, ENTRY)
+    assert (v.invariant, v.ids) == (InvariantName.FOLLOW_UPS_EXIST, ("cs2",))
+
+
+def test_a_search_row_never_excuses_another_kind_of_task() -> None:
+    base = with_coalesced_search(TaskStatus.COMPLETED, updated=LATER)
+    lost = EnqueuedEvent(task_id="gone", task_type=TaskType.PROBE, occurred_at=NOON)
+    snap = base.model_copy(update={"enqueued": (lost,)})
+    (v,) = check_invariants(snap, ENTRY)
+    assert v.ids == ("gone",)
 
 
 def test_finding_without_citation_is_caught() -> None:
@@ -199,7 +280,7 @@ def test_allow_for_a_different_lease_does_not_cover_execution() -> None:
 
 def test_finished_run_with_open_task_is_caught() -> None:
     base = clean()
-    stuck = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.PENDING)
+    stuck = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.PENDING, updated_at=NOON)
     snap = base.model_copy(update={"tasks": (*base.tasks, stuck)})
     (v,) = check_invariants(snap, ENTRY)
     assert (v.invariant, v.ids) == (InvariantName.FINISHED_RUN_HAS_NO_OPEN_TASKS, ("t3",))
@@ -207,14 +288,14 @@ def test_finished_run_with_open_task_is_caught() -> None:
 
 def test_running_run_may_have_open_tasks() -> None:
     base = clean()
-    stuck = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.LEASED)
+    stuck = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.LEASED, updated_at=NOON)
     snap = base.model_copy(update={"tasks": (*base.tasks, stuck), "run_status": RunStatus.RUNNING})
     assert check_invariants(snap, ENTRY) == ()
 
 
 def test_dead_task_without_dead_letter_is_caught() -> None:
     base = clean()
-    dead = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.DEAD)
+    dead = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.DEAD, updated_at=NOON)
     snap = base.model_copy(update={"tasks": (*base.tasks, dead)})
     (v,) = check_invariants(snap, ENTRY)
     assert (v.invariant, v.ids) == (InvariantName.DEAD_LETTER_MATCHES_DEAD_TASK, ("t3",))
@@ -242,6 +323,6 @@ def test_entry_capability_must_be_declared() -> None:
 @pytest.mark.parametrize("status", [RunStatus.BUDGET_EXHAUSTED, RunStatus.FAILED])
 def test_a_run_that_stopped_early_may_leave_tasks_in_place(status: RunStatus) -> None:
     base = clean()
-    left = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.PENDING)
+    left = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.PENDING, updated_at=NOON)
     snap = base.model_copy(update={"tasks": (*base.tasks, left), "run_status": status})
     assert check_invariants(snap, ENTRY) == ()

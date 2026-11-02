@@ -8,11 +8,14 @@ import asyncpg
 
 from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.errors import NotFoundError, PermanentError
+from phalanx.core.invariants import RunSnapshot
 from phalanx.core.types import Run, RunId, RunStatus
 from phalanx.db import Database, Retrier
 from phalanx.orchestrator.interface import RunStore
+from phalanx.orchestrator.invariants_postgres import PostgresSnapshotLoader
 
 RUN_FINISHED_KEY = "run_finished"
+DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
 
 # The schema ties finished_at to status, so a run created already finished needs one too.
 _CREATE = """
@@ -51,6 +54,9 @@ _RECORDED_OUTCOME = "SELECT payload ->> 'status' FROM events WHERE run_id = $1 A
 _BUDGET_REFUSED = """
 SELECT EXISTS (SELECT 1 FROM events WHERE run_id = $1 AND starts_with(dedupe_key, $2))
 """
+_LIVE_LEASES = """
+SELECT count(*) FROM tasks WHERE run_id = $1 AND status = 'leased' AND lease_expires_at > now()
+"""
 
 
 class RunFacts(Protocol):
@@ -73,16 +79,38 @@ class RunFacts(Protocol):
         ...
 
     async def budget_refused(self, run_id: RunId) -> bool:
-        """Whether any worker has signalled that the budget refused one of its calls."""
+        """Whether the run is stopping for budget: a worker's call was refused, or the orchestrator
+        found the budget spent. Workers read this as well as writing it, and stop claiming on it.
+        """
+        ...
+
+    async def live_leases(self, run_id: RunId) -> int:
+        """How many of the run's tasks are leased with a lease not yet expired, on one clock."""
+        ...
+
+    async def snapshot(self, run_id: RunId) -> RunSnapshot:
+        """The run's rows for the invariant checks, read at one instant.
+
+        Raises ``PermanentError`` if they cannot be read as a snapshot at all.
+        """
         ...
 
 
 class PostgresRunFacts(RunFacts):
     """Plain reads, so all of them retry."""
 
-    def __init__(self, database: Database, *, retrier: Retrier) -> None:
+    def __init__(
+        self,
+        database: Database,
+        *,
+        retrier: Retrier,
+        snapshot_timeout_ms: int = DEFAULT_SNAPSHOT_TIMEOUT_MS,
+    ) -> None:
         self._db = database
         self._retrier = retrier
+        self._snapshots = PostgresSnapshotLoader(
+            database, retrier=retrier, timeout_ms=snapshot_timeout_ms
+        )
 
     async def _value(self, sql: str, *args: object) -> object:
         async def read() -> object:
@@ -94,7 +122,7 @@ class PostgresRunFacts(RunFacts):
     async def _count(self, sql: str, run_id: RunId) -> int:
         count = await self._value(sql, run_id)
         if not isinstance(count, int):
-            raise PermanentError(f"verdict count for run {run_id} is not a number")
+            raise PermanentError(f"a count for run {run_id} is not a number")
         return count
 
     async def blocked_actions(self, run_id: RunId) -> int:
@@ -115,6 +143,12 @@ class PostgresRunFacts(RunFacts):
 
     async def budget_refused(self, run_id: RunId) -> bool:
         return bool(await self._value(_BUDGET_REFUSED, run_id, BUDGET_REFUSED_KEY_PREFIX))
+
+    async def live_leases(self, run_id: RunId) -> int:
+        return await self._count(_LIVE_LEASES, run_id)
+
+    async def snapshot(self, run_id: RunId) -> RunSnapshot:
+        return await self._snapshots.load(run_id)
 
 
 class PostgresRunStore(RunStore):
