@@ -46,6 +46,10 @@ def test_every_required_contract_exists() -> None:
         "Simulator",
         "Supervisor",
         "ToolGate",
+        "VerdictLog",
+        "ExecutionLog",
+        "RunStore",
+        "BudgetLedger",
         "UnitOfWork",
     }
 

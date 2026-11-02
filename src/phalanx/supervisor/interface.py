@@ -44,6 +44,24 @@ class Supervisor(Protocol):
         ...
 
 
+class VerdictLog(Protocol):
+    """The audit trail of every supervisor decision, allowed or denied."""
+
+    async def record(
+        self, context: ActionContext, call: ToolCall, verdict: Verdict, *, latency_ms: float
+    ) -> VerdictId:
+        """Store a decision before anything acts on it, returning its deterministic ID.
+
+        Idempotent on (task, lease version, step): if a verdict exists there, it is kept and its ID
+        returned, so a retry cannot turn a stored deny into an allow.
+        """
+        ...
+
+    async def stored(self, verdict_id: VerdictId) -> Verdict:
+        """Read a stored decision. Raises ``NotFoundError`` if it does not exist."""
+        ...
+
+
 class ExecutionLog(Protocol):
     """The audit trail tying each executed call to the verdict that permitted it."""
 
