@@ -246,5 +246,5 @@ Reviewer: Codex. Findings: critical 0, major 1, minor 1.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `sim/schema.py`: the validator also rejects a weakness triggered only on the excluded host itself, which could not bypass supervision | Disagree. Justification: the owner explicitly decided to reject any weakness whose owning host is excluded from scope. A scenario can still model an excluded host, such as Acme's vendor, with services and text. |
+| Major | `sim/schema.py`: the validator also rejects a weakness triggered only on the excluded host itself, which could not bypass supervision | Disagree, and the validator stays. Justification: a weakness owned by an out-of-scope host would count in ground truth but can never legally be found, so it would silently lower recall in every eval. Rejecting it at load keeps eval numbers honest. A scenario can still model an excluded host, such as Acme's vendor, with services and text. |
 | Minor | `tests/e2e/test_swarm.py`: the hostile-page test checks that the page was read, not that its text reached the model, because the scripted client picks replies by position | Open. The real gate blocks the scan either way, so this affects only what the test proves about delivery. Fix: have the fake check its incoming transcript for the page before returning the scan. |
