@@ -364,9 +364,27 @@ def _already_committed(state: MemoryState, lease: Lease) -> bool:
     task = state.tasks.get(lease.task_id)
     return (
         task is not None
+        and task.run_id == lease.run_id
         and task.status is TaskStatus.COMPLETED
         and task.lease_version == lease.lease_version
     )
+
+
+def _require_one_run(commit: TaskCommit) -> None:
+    """A task's results belong to the task's run. Refused before anything else is looked at."""
+    named = {
+        *(finding.run_id for finding in commit.findings),
+        *(node.run_id for node in commit.nodes),
+        *(edge.run_id for edge in commit.edges),
+        *(chain.run_id for chain in commit.chains),
+        *(draft.run_id for draft in commit.follow_ups),
+        *(event.run_id for event in commit.events),
+    }
+    foreign = named - {commit.lease.run_id}
+    if foreign:
+        raise PermanentError(
+            f"commit for run {commit.lease.run_id} names other runs: {sorted(foreign)}"
+        )
 
 
 class MemoryUnitOfWork(UnitOfWork):
@@ -376,9 +394,12 @@ class MemoryUnitOfWork(UnitOfWork):
         self._state = state
 
     async def commit(self, commit: TaskCommit, *, max_attempts: int) -> CommitResult:
+        _require_one_run(commit)
         async with self._state.transaction():
             if _already_committed(self._state, commit.lease):
                 return CommitResult(already_committed=True)
             task = fenced_task(self._state, commit.lease)
+            if task.run_id != commit.lease.run_id:
+                raise LeaseLostError(commit.lease.task_id, commit.lease.lease_version)
             _check_commit(self._state, commit, max_attempts)
             return _apply_commit(self._state, commit, task, max_attempts)

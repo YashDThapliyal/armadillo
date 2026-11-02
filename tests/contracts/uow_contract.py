@@ -92,6 +92,10 @@ class Stores:
         )
 
 
+def _in_run(finding: Finding, run: RunId) -> Finding:
+    return finding.model_copy(update={"run_id": run})
+
+
 async def _assert_refused_and_unwritten(
     stores: Stores,
     commit: TaskCommit,
@@ -463,17 +467,66 @@ class UnitOfWorkContract(RunFixtures):
         result = await stores.commit(TaskCommit(lease=claimed.lease, findings=(good,)))
         assert result == CommitResult(new_findings=1)
 
-    async def test_a_follow_up_for_an_unknown_run_leaves_no_partial_state(
-        self, stores: Stores
+    # One commit, one run
+    @pytest.mark.parametrize(
+        "named_elsewhere", ["finding", "node", "edge", "chain", "follow_up", "event"]
+    )
+    @pytest.mark.parametrize("known_run", [True, False])
+    async def test_a_commit_naming_another_run_is_refused_and_unwritten(
+        self, stores: Stores, other_run_id: RunId, named_elsewhere: str, known_run: bool
+    ) -> None:
+        other = other_run_id if known_run else RunId("no-such-run")
+        claimed = await stores.claim()
+        good = await stores.finding(claimed)
+        foreign_node = make_node(other, "elsewhere")
+        foreign: dict[str, TaskCommit] = {
+            "finding": TaskCommit(lease=claimed.lease, findings=(_in_run(good, other),)),
+            "node": TaskCommit(lease=claimed.lease, nodes=(foreign_node,)),
+            "edge": TaskCommit(
+                lease=claimed.lease, edges=(make_edge(other, foreign_node, foreign_node),)
+            ),
+            "chain": TaskCommit(lease=claimed.lease, chains=(make_chain(other, (good.id,)),)),
+            "follow_up": TaskCommit(lease=claimed.lease, follow_ups=(recon(other),)),
+            "event": TaskCommit(lease=claimed.lease, events=(make_event(other),)),
+        }
+        mixed = foreign[named_elsewhere].model_copy(
+            update={"granted": frozenset({DMZ})},
+        )
+        before_other = await stores.graph.read_slice(other)
+        await _assert_refused_and_unwritten(stores, mixed, PermanentError)
+        assert await stores.graph.read_slice(other) == before_other
+
+    async def test_the_run_check_comes_before_the_lease_is_looked_at(
+        self, stores: Stores, other_run_id: RunId
+    ) -> None:
+        # Refusing it before the task is locked means a malformed commit can never hold that lock.
+        claimed = await stores.claim()
+        await stores.queue.complete(claimed.lease)
+        commit = TaskCommit(lease=claimed.lease, nodes=(make_node(other_run_id),))
+        with pytest.raises(PermanentError) as refused:
+            await stores.commit(commit)
+        assert not isinstance(refused.value, LeaseLostError)
+
+    async def test_a_lease_naming_the_wrong_run_is_fenced(
+        self, stores: Stores, other_run_id: RunId
+    ) -> None:
+        # Results that agree with a forged lease must not slip into the task's real run or another.
+        claimed = await stores.claim()
+        forged = claimed.lease.model_copy(update={"run_id": other_run_id})
+        commit = TaskCommit(lease=forged, nodes=(make_node(other_run_id),))
+        with pytest.raises(LeaseLostError):
+            await stores.commit(commit)
+        assert (await stores.graph.read_slice(other_run_id)).nodes == ()
+        assert (await stores.queue.get(claimed.task.id)).status is TaskStatus.LEASED
+
+    async def test_a_forged_lease_is_not_told_the_task_is_committed(
+        self, stores: Stores, other_run_id: RunId
     ) -> None:
         claimed = await stores.claim()
-        found = await stores.finding(claimed)
-        commit = TaskCommit(
-            lease=claimed.lease,
-            findings=(found,),
-            follow_ups=(recon(RunId("no-such-run")),),
-        )
-        await _assert_refused_and_unwritten(stores, commit, NotFoundError)
+        await stores.commit(TaskCommit(lease=claimed.lease))
+        forged = claimed.lease.model_copy(update={"run_id": other_run_id})
+        with pytest.raises(LeaseLostError):
+            await stores.commit(TaskCommit(lease=forged))
 
     async def test_zero_max_attempts_with_follow_ups_leaves_no_partial_state(
         self, stores: Stores

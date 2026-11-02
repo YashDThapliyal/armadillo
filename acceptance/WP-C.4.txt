@@ -1,0 +1,23 @@
+# WP-C.4 acceptance, 2026-11-02T13:28:13Z
+$ uv run ruff check .
+All checks passed!
+$ uv run ruff format --check .
+104 files already formatted
+$ uv run mypy --strict src
+Success: no issues found in 57 source files
+$ uv run lint-imports
+core is pure: it imports nothing else in phalanx KEPT
+Contracts: 1 kept, 0 broken.
+$ uv run pytest -q
+1310 passed in 83.57s (0:01:23)
+
+# New integration tests, five consecutive runs
+262 passed in 113.64s (0:01:53)
+262 passed in 44.54s
+262 passed in 40.44s
+262 passed in 40.42s
+262 passed in 40.43s
+
+# Mutation check: FOR UPDATE removed from the pending chain search lock
+tests/integration/test_uow_postgres_races.py -k TestCoalescedChainSearch
+5 failed, 5 passed, 5 deselected
