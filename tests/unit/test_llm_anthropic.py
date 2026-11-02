@@ -24,7 +24,12 @@ from phalanx.llm.anthropic import (
     AnthropicAdapter,
     AnthropicToolChoice,
 )
-from phalanx.llm.client import MalformedOutputExhaustedError, ModelPrice, StructuredClient
+from phalanx.llm.client import (
+    MalformedOutputExhaustedError,
+    ModelPrice,
+    ModelRefusedError,
+    StructuredClient,
+)
 from phalanx.llm.interface import Message, ModelRequest, ModelResponse, ModelRole, Provider
 
 FAKE_KEY = "sk-ant-test-NOT-A-REAL-KEY-0123456789"
@@ -215,21 +220,45 @@ async def test_missing_tool_call_recovers_and_the_reprompt_says_so() -> None:
     assert f"did not call the {OUTPUT_TOOL_NAME} tool" in turns[2]["content"]
 
 
-async def test_refusal_is_malformed_and_its_explanation_reaches_the_reprompt() -> None:
+async def test_refusal_raises_without_a_reprompt_and_reports_category_and_spend() -> None:
     server = Server(
         message(
             [],
             stop_reason="refusal",
-            stop_details={"type": "refusal", "category": None, "explanation": "out of scope"},
+            stop_details={"type": "refusal", "category": "cyber", "explanation": "out of scope"},
+            input_tokens=1000,
+            output_tokens=0,
         ),
         tool_call(GOOD_INPUT),
     )
 
-    await complete(server)
+    with pytest.raises(ModelRefusedError, match="out of scope") as caught:
+        await complete(server)
 
-    turns = server.body(1)["messages"]
-    assert [t["role"] for t in turns] == ["user", "user"]
-    assert "the model refused: out of scope" in turns[1]["content"]
+    assert len(server.requests) == 1
+    assert caught.value.category == "cyber"
+    assert caught.value.provider is Provider.ANTHROPIC
+    assert caught.value.usage.input_tokens == 1000
+    assert caught.value.usage.cost_usd == pytest.approx(0.004)
+
+
+async def test_refusal_wins_even_over_a_complete_tool_call() -> None:
+    server = Server(tool_call(GOOD_INPUT, stop_reason="refusal"))
+
+    with pytest.raises(ModelRefusedError, match="no explanation given") as caught:
+        await complete(server)
+
+    assert caught.value.category is None
+
+
+async def test_no_refusal_fallback_or_bypass_is_ever_requested() -> None:
+    server = Server(tool_call(GOOD_INPUT))
+
+    await complete(server, choice=AnthropicToolChoice.AUTO)
+
+    body = server.body(0)
+    assert not {"fallbacks", "fallback_credit_token"} & set(body)
+    assert "anthropic-beta" not in server.requests[0].headers
 
 
 async def test_truncated_tool_call_is_not_accepted_even_if_it_validates() -> None:

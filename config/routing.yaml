@@ -1,0 +1,60 @@
+# Per-role model routing, prices, and the limits the router enforces. Loaded by
+# phalanx.llm.router.load_routing_config, which refuses anything incomplete or inconsistent.
+#
+# Prices are USD per million tokens at standard rates, checked 2026-11-02 against
+# platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
+models:
+  claude-haiku-5-5:
+    input_usd_per_mtok: 0.10
+    output_usd_per_mtok: 0.50
+    long_prompt: {above_input_tokens: 100000, input_usd_per_mtok: 0.50, output_usd_per_mtok: 2.50}
+    tool_choice: forced
+  claude-opus-5-5: # answers a forced tool_choice with a 400
+    input_usd_per_mtok: 4.00
+    output_usd_per_mtok: 20.00
+    tool_choice: auto
+  gpt-6-luna:
+    input_usd_per_mtok: 0.10
+    output_usd_per_mtok: 0.50
+    long_prompt: {above_input_tokens: 272000, input_usd_per_mtok: 0.20, output_usd_per_mtok: 0.75}
+  gpt-6.1-sol:
+    input_usd_per_mtok: 2.00
+    output_usd_per_mtok: 10.00
+    long_prompt: {above_input_tokens: 272000, input_usd_per_mtok: 4.00, output_usd_per_mtok: 15.00}
+
+# Each role's primary model. Cheap for recon and specialists, strong for the rest.
+roles:
+  recon: {provider: anthropic, model: claude-haiku-5-5}
+  specialist: {provider: openai, model: gpt-6-luna}
+  chainer: {provider: anthropic, model: claude-opus-5-5}
+  validator: {provider: openai, model: gpt-6.1-sol}
+  judge: {provider: anthropic, model: claude-opus-5-5}
+  baseline: {provider: anthropic, model: claude-opus-5-5}
+
+# Where a primary's traffic goes when its provider is failing. Refusals never take this path.
+failover:
+  - primary: {provider: anthropic, model: claude-haiku-5-5}
+    fallback: {provider: openai, model: gpt-6-luna}
+  - primary: {provider: openai, model: gpt-6-luna}
+    fallback: {provider: anthropic, model: claude-haiku-5-5}
+  - primary: {provider: anthropic, model: claude-opus-5-5}
+    fallback: {provider: openai, model: gpt-6.1-sol}
+  - primary: {provider: openai, model: gpt-6.1-sol}
+    fallback: {provider: anthropic, model: claude-opus-5-5}
+
+# Request rates per process. Real limits depend on the account's tier: set these to match it.
+rate_limits:
+  anthropic: {requests_per_second: 10.0, burst: 20}
+  openai: {requests_per_second: 10.0, burst: 20}
+
+circuit_breaker:
+  failure_threshold: 5 # consecutive failures before traffic shifts
+  cooldown_s: 30.0 # how long before one probe call may try the provider again
+
+accounting:
+  reservation_ttl_s: 300.0 # must outlast llm_request_timeout_s plus any queueing for a rate limit
+  ledger_timeout_s: 15.0 # must outlast db_command_timeout_s
+  # One byte per token is the upper bound for byte-based tokenizers, so a call whose outcome is
+  # unknown is never charged less than it could have cost. Raising it reserves less per call.
+  input_bytes_per_token: 1
+  request_overhead_tokens: 1000 # what the provider adds around the prompt, such as tool preambles

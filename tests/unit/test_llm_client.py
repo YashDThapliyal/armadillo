@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -20,8 +21,10 @@ from phalanx.core.errors import (
 from phalanx.core.types import RunId
 from phalanx.llm.client import (
     AdapterReply,
+    LongPromptPrice,
     MalformedOutputExhaustedError,
     ModelPrice,
+    ModelRefusedError,
     StructuredClient,
     UnpricedModelError,
     checked_api_key,
@@ -143,11 +146,79 @@ async def test_bad_output_is_reprompted_with_the_validation_error(
 
 
 async def test_adapter_reported_problem_is_reprompted_even_if_the_text_is_valid() -> None:
-    adapter = FakeAdapter(reply(VALID, reason="the model refused: no"), reply(VALID))
+    adapter = FakeAdapter(reply(VALID, reason="the output was cut off"), reply(VALID))
 
     await client(adapter).complete(request(), Host)
 
-    assert "the model refused: no" in adapter.calls[1]["messages"][-1].content
+    assert "the output was cut off" in adapter.calls[1]["messages"][-1].content
+
+
+async def test_refusal_raises_at_once_without_a_reprompt_and_reports_its_spend() -> None:
+    refused = AdapterReply(
+        text="",
+        usage=Usage(input_tokens=1000, output_tokens=10),
+        refusal_reason="out of scope",
+        refusal_category="cyber",
+    )
+    adapter = FakeAdapter(refused, reply(VALID))
+
+    with pytest.raises(ModelRefusedError, match="out of scope") as caught:
+        await client(adapter).complete(request(), Host)
+
+    assert len(adapter.calls) == 1
+    assert isinstance(caught.value, PermanentError)
+    assert not isinstance(caught.value, MalformedModelOutputError)
+    assert caught.value.usage == Usage(
+        input_tokens=1000, output_tokens=10, cost_usd=(1000 * 2.0 + 10 * 10.0) / 1_000_000
+    )
+    assert caught.value.category == "cyber"
+    assert caught.value.provider is Provider.SCRIPTED
+    assert caught.value.model == MODEL
+
+
+async def test_refusal_during_a_reprompt_reports_the_earlier_attempts_too() -> None:
+    refused = AdapterReply(
+        text="", usage=Usage(input_tokens=500, output_tokens=0), refusal_reason="no"
+    )
+    adapter = FakeAdapter(reply("bad", tokens=100), refused)
+
+    with pytest.raises(ModelRefusedError) as caught:
+        await client(adapter).complete(request(), Host)
+
+    assert caught.value.usage.input_tokens == 600
+    assert caught.value.usage.output_tokens == 50
+
+
+def test_long_prompt_rates_apply_to_input_and_output_only_past_the_threshold() -> None:
+    price = ModelPrice(
+        input_usd_per_mtok=0.10,
+        output_usd_per_mtok=0.50,
+        long_prompt=LongPromptPrice(
+            above_input_tokens=100_000, input_usd_per_mtok=0.50, output_usd_per_mtok=2.50
+        ),
+    )
+
+    assert price.cost_usd(input_tokens=100_000, output_tokens=1000) == Decimal("0.0105")
+    assert price.cost_usd(input_tokens=100_001, output_tokens=1000) == Decimal("0.0525005")
+
+
+async def test_each_attempt_is_priced_on_its_own_prompt_length() -> None:
+    prices = {
+        MODEL: ModelPrice(
+            input_usd_per_mtok=1.0,
+            output_usd_per_mtok=1.0,
+            long_prompt=LongPromptPrice(
+                above_input_tokens=1000, input_usd_per_mtok=10.0, output_usd_per_mtok=10.0
+            ),
+        )
+    }
+    adapter = FakeAdapter(reply("bad", tokens=800), reply(VALID, tokens=800))
+
+    response = await StructuredClient(adapter, prices=prices, max_reprompts=1).complete(
+        request(), Host
+    )
+
+    assert response.usage.cost_usd == pytest.approx(2 * (800 + 400) / 1_000_000)
 
 
 async def test_empty_output_adds_no_empty_assistant_turn() -> None:
