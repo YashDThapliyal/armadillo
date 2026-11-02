@@ -45,7 +45,16 @@ one ends before the first lease can expire. Past that it hands back what it hold
 sweeps afresh, which costs nothing but the wait. A process stalled between the check and the claim
 can still outrun this. The sweep then sees the task come back, charged once, and stops. A queue too
 long for the share to cover never finishes a sweep, and says so in the log on every poll, so
-``fence_lease_s`` is sized to the slowest claims times the most tasks a run can leave open.
+Each failed sweep therefore doubles the lease and the time limit that follows from it, up to
+``OrchestratorConfig.fence_lease_limit_s``, so while the queue is finite and the cap is above the
+slowest claims times the tasks left open, a sweep fits eventually. The doubled value lives only in
+the instance: a restart begins again from ``fence_lease_s``, which costs failed sweeps and nothing
+else.
+
+A crash mid-sweep is safe because the sweep holds nothing outside the queue. Its claims are
+ordinary leases under ``FENCE_WORKER``, and a bumped ``lease_version`` only ever shuts earlier
+holders out, which is the sweep's purpose. Nothing else is written. The held leases expire, a later
+instance claims them back at the cost of one attempt each, and fences afresh.
 
 A failed run is not fenced. It stopped for a fault, not an orderly stop, and may be unable to.
 
@@ -136,6 +145,8 @@ FENCE_WORKER = WorkerId("orchestrator-budget-fence")
 DEFAULT_FENCE_LEASE_S = 30.0
 # A half, so the limit on starting a claim and the limit on one claim add up to the whole lease.
 _FENCE_SWEEP_SHARE = 0.5
+# Each failed sweep doubles its lease; by default the lease may grow to this many times the base.
+_FENCE_LEASE_GROWTH_CAP = 64
 # The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
 _BUDGET_TOLERANCE_USD = 1e-6
 
@@ -165,7 +176,8 @@ class OrchestratorConfig:
 
     ``fence_lease_s``: how long a budget stop's fence may hold each task before handing it back. If
     the orchestrator dies holding them it is how long the next one waits, and it also bounds how
-    long one sweep may take. See the module docstring.
+    long one sweep may take. A sweep that cannot finish doubles its lease for the next, up to
+    ``fence_lease_cap_s`` (default 64 times ``fence_lease_s``). See the module docstring.
     """
 
     poll_interval_s: float
@@ -173,8 +185,19 @@ class OrchestratorConfig:
     budget_floor_usd: float = 0.0
     max_final_searches: int = DEFAULT_MAX_FINAL_SEARCHES
     fence_lease_s: float = DEFAULT_FENCE_LEASE_S
+    fence_lease_cap_s: float | None = None
+
+    @property
+    def fence_lease_limit_s(self) -> float:
+        """The longest lease a sweep may grow to."""
+        if self.fence_lease_cap_s is None:
+            return self.fence_lease_s * _FENCE_LEASE_GROWTH_CAP
+        return self.fence_lease_cap_s
 
     def __post_init__(self) -> None:
+        cap = self.fence_lease_cap_s
+        if cap is not None and not (math.isfinite(cap) and cap >= self.fence_lease_s):
+            raise ValueError("fence_lease_cap_s must be finite and at least fence_lease_s")
         if not (math.isfinite(self.fence_lease_s) and self.fence_lease_s > 0):
             raise ValueError("fence_lease_s must be positive and finite")
         if self.max_final_searches < 1:
@@ -263,6 +286,9 @@ class Orchestrator:
         self._config = config
         self._sleep = sleep
         self._clock = clock
+        # Doubled by each sweep that cannot finish. Lost on a restart, which only costs a few
+        # extra failed sweeps, so it is never stored.
+        self._fence_lease_s = config.fence_lease_s
         self._chains_total = planted_chain_total(scenario)
         self._entry = tuple(capability.root for capability in scenario.entry_capabilities)
 
@@ -443,7 +469,7 @@ class Orchestrator:
     async def _fence_earlier_holders(self, run_id: RunId) -> bool:
         """True once no earlier holder can commit. See the module docstring."""
         queue = self._stores.queue
-        lease_s = self._config.fence_lease_s
+        lease_s = self._fence_lease_s
         limit_s = lease_s * _FENCE_SWEEP_SHARE
         started = self._clock()
         held: Mapping[TaskId, Lease] = {}
@@ -465,12 +491,14 @@ class Orchestrator:
         finally:
             released = await self._hand_back_fenced(tuple(held.values()))
         if not ran_dry:
+            self._fence_lease_s = min(lease_s * 2, self._config.fence_lease_limit_s)
             logger.warning(
                 "budget fence of run %s stopped after %d tasks to stay inside its %ss lease; "
-                "the next poll tries again, and fence_lease_s must grow if this keeps happening",
+                "the next poll tries again with a %ss lease",
                 run_id,
                 len(held),
                 lease_s,
+                self._fence_lease_s,
             )
         return released and ran_dry and others == 0
 

@@ -210,6 +210,11 @@ def check_follow_ups_exist(snapshot: RunSnapshot) -> tuple[Violation, ...]:
     never deleted, so a stopped run with no search row in any status lost what it announced. No
     other kind of task is ever excused, in any run, since a follow-up that is not a search cannot
     coalesce and is simply lost.
+
+    In a stopped run, a surviving chain search row of any status excuses a missing search
+    follow-up. The schema does not record which search absorbed which trigger, and a stopped run
+    makes no coverage claim, so nothing finer can be checked. A completed run is held to the exact
+    final search.
     """
     have = {t.id for t in snapshot.tasks}
     lost = {e.task_id for e in snapshot.enqueued if e.task_id not in have}

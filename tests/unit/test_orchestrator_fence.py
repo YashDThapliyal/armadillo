@@ -38,6 +38,7 @@ EXTRA_ZONES = ("second", "third")
 SLOW_POLLS = 3
 SHORT_LEASE_S = 0.2
 DEADLINE_S = 5.0
+EIGHT_SECONDS = 8.0
 
 
 class SlowClaims(MemoryTaskQueue):
@@ -93,13 +94,7 @@ async def test_a_sweep_slower_than_its_leases_costs_no_task_anything(world: Worl
     """The reproduction: 31 seconds per claim on a 30 second lease buried an untouched task."""
     queue = SlowClaims(world, every=OVER_THE_LEASE_S)
 
-    async def still_slow() -> None:
-        return None
-
-    async def the_store_recovers() -> None:
-        queue.every = 0.0
-
-    polls = Polls([*(still_slow for _ in range(SLOW_POLLS - 1)), the_store_recovers])
+    polls = Polls()
     orchestrator = world.orchestrator(polls, config=fence_config(), stores=over_queue(world, queue))
     await seeded_with_three_tasks(orchestrator, world)
     await world.spend(BUDGET_USD)()
@@ -112,6 +107,36 @@ async def test_a_sweep_slower_than_its_leases_costs_no_task_anything(world: Worl
     assert [task.attempts for task in tasks] == [0] * len(tasks), "a fence costs no attempt"
     assert all(task.lease_version >= 1 for task in tasks), "and every one was fenced"
     assert polls.count >= SLOW_POLLS, "each slow sweep gave up and left it to the next poll"
+
+
+async def test_a_sweep_too_short_for_the_queue_doubles_until_it_fits(world: World) -> None:
+    """Three tasks at 8 seconds each: a 30 second lease fences two and never the third."""
+    queue = SlowClaims(world, every=EIGHT_SECONDS)
+    polls = Polls()
+    orchestrator = world.orchestrator(polls, config=fence_config(), stores=over_queue(world, queue))
+    await seeded_with_three_tasks(orchestrator, world)
+    await world.spend(BUDGET_USD)()
+
+    assert await orchestrator.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+
+    assert polls.count >= 1, "the first sweep failed and the second, with twice the lease, fit"
+    assert await world.queue.dead_letters(RUN) == ()
+    tasks = tuple(world.state.tasks.values())
+    assert [task.status for task in tasks] == [TaskStatus.PENDING] * len(tasks)
+    assert [task.attempts for task in tasks] == [0] * len(tasks)
+    assert all(task.lease_version >= 1 for task in tasks)
+
+
+async def test_the_doubling_stops_at_the_cap(world: World) -> None:
+    queue = SlowClaims(world, every=OVER_THE_LEASE_S * 100)
+    config = replace(fence_config(), fence_lease_cap_s=DEFAULT_FENCE_LEASE_S * 4)
+    orchestrator = world.orchestrator(config=config, stores=over_queue(world, queue))
+    await seeded_with_three_tasks(orchestrator, world)
+
+    for _ in range(5):
+        assert await orchestrator._fence_earlier_holders(RUN) is False
+
+    assert orchestrator._fence_lease_s == DEFAULT_FENCE_LEASE_S * 4
 
 
 async def test_a_quiet_holder_is_still_shut_out_once_the_store_recovers(world: World) -> None:
