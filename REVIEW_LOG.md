@@ -120,3 +120,12 @@ Findings: critical 0, major 1, minor 1.
 | --- | --- | --- |
 | Major | `llm/router.py`: calls queued for rate limit tokens bypass an opened circuit and `Retry-After` | Fixed. Eligibility is rechecked with no await before the send. Reproduction went from 20 primary calls to 1 primary and 20 backup, with nothing left reserved. |
 | Minor | `test_llm_router_bounds.py`: never tests billing above the reservation | Fixed. Adversarial test added, and the guarantee is worded as conditional on the billing bound. |
+
+## Phase 1 round 4 (fix diff)
+
+Findings: critical 0, major 2, minor 0.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `llm/router.py`: a token can be acquired, then the event loop stalls, so two sends land closer together than the rate allows | Disagree. Justification: a client-side limiter only approximates spacing, and any stall between admission and the socket has this effect, with or without this code. The cost is an occasional extra 429, which backoff already handles, and it has no budget or safety impact. Coupling admission to the send would add locking to the hottest path for no real benefit. |
+| Major | `llm/router.py`: a `Retry-After` under the backoff cap delays only the caller that received it | Fix dispatched: any `Retry-After` pauses the provider for all callers. |
