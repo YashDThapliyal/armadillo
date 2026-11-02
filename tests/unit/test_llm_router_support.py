@@ -45,6 +45,8 @@ THRESHOLD = 5
 COOLDOWN_S = 30.0
 TTL_S = 300.0
 MAX_RETRIES = 3
+FRAMING_MARGIN = 7
+WARM_UP_S = 10.0
 # $1 per million tokens both ways, so a cost in microdollars reads as a token count.
 CHEAP = Route(provider=Provider.ANTHROPIC, model="a-model")
 BACKUP = Route(provider=Provider.OPENAI, model="o-model")
@@ -69,6 +71,19 @@ class FakeTime:
         await asyncio.sleep(0)
 
 
+def fake_body(
+    system: str, messages: tuple[Message, ...], schema: Mapping[str, Any], max_output_tokens: int
+) -> bytes:
+    """What a fake provider "sends": every input the router passes, in strict wire form."""
+    fields = {
+        "system": system,
+        "messages": [{"role": m.role, "content": m.content} for m in messages],
+        "schema": strict_schema(schema),
+        "max_tokens": max_output_tokens,
+    }
+    return json.dumps(fields, separators=(",", ":")).encode()
+
+
 Step = AdapterReply | Exception | Callable[[], AdapterReply]
 
 
@@ -90,6 +105,16 @@ class FakeProvider:
     @property
     def model(self) -> str:
         return self._route.model
+
+    def build_body(
+        self,
+        *,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> bytes:
+        return fake_body(system, messages, schema, max_output_tokens)
 
     async def send(
         self,
@@ -115,10 +140,11 @@ def routing_config(
     burst: int = 1000,
     threshold: int = THRESHOLD,
     ledger_timeout_s: float = 1.0,
-    message_overhead_tokens: int = 0,
+    framing_margin_tokens: int = FRAMING_MARGIN,
+    tool_choice: AnthropicToolChoice = AnthropicToolChoice.FORCED,
 ) -> RoutingConfig:
     price = ModelSpec(input_usd_per_mtok=1.0, output_usd_per_mtok=1.0)
-    anthropic_price = price.model_copy(update={"tool_choice": AnthropicToolChoice.FORCED})
+    anthropic_price = price.model_copy(update={"tool_choice": tool_choice})
     limit = RateLimit(requests_per_second=rate, burst=burst)
     return RoutingConfig(
         models={CHEAP.model: anthropic_price, BACKUP.model: price},
@@ -133,8 +159,7 @@ def routing_config(
             reservation_ttl_s=TTL_S,
             ledger_timeout_s=ledger_timeout_s,
             input_bytes_per_token=1,
-            request_overhead_tokens=0,
-            message_overhead_tokens=message_overhead_tokens,
+            framing_margin_tokens=framing_margin_tokens,
         ),
     )
 
@@ -153,7 +178,7 @@ class Rig:
         ledger: BudgetLedger | None = None,
         wrap_ledger: Callable[[BudgetLedger], BudgetLedger] | None = None,
         ledger_timeout_s: float = 1.0,
-        message_overhead_tokens: int = 0,
+        framing_margin_tokens: int = FRAMING_MARGIN,
     ) -> None:
         self.time = FakeTime()
         self.primary = primary or FakeProvider(CHEAP)
@@ -169,7 +194,7 @@ class Rig:
                 threshold=threshold,
                 burst=burst,
                 ledger_timeout_s=ledger_timeout_s,
-                message_overhead_tokens=message_overhead_tokens,
+                framing_margin_tokens=framing_margin_tokens,
             ),
             adapters={CHEAP: self.primary, BACKUP: self.backup},
             ledger=self.ledger,
@@ -185,6 +210,8 @@ class Rig:
             new_id=lambda: f"res-{next(self._ids)}",
             process_share=1,
         )
+        # Rate buckets start empty. Let them earn their burst, as a long-running process's did.
+        self.time.now += WARM_UP_S
 
     async def _sleep(self, seconds: float) -> None:
         if self.sleep_hook is not None:
@@ -209,10 +236,10 @@ def request(content: str = "scan", *, max_output_tokens: int = 1000) -> ModelReq
 
 
 def worst_case_usd(content: str = "scan", *, max_output_tokens: int = 1000) -> float:
-    """Tokens at $1 per million: one input token per byte, plus the output limit."""
-    schema = json.dumps(strict_schema(Host.model_json_schema()))
-    prompt = len(content.encode()) + len(schema.encode())
-    return (prompt + max_output_tokens) / 1_000_000
+    """Tokens at $1 per million: the fake body's bytes, the framing margin, the output limit."""
+    messages = (Message(role="user", content=content),)
+    body = fake_body("", messages, Host.model_json_schema(), max_output_tokens)
+    return (len(body) + FRAMING_MARGIN + max_output_tokens) / 1_000_000
 
 
 def refusal(*, tokens: int = 200) -> AdapterReply:

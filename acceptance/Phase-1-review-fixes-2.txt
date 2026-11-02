@@ -1,0 +1,10 @@
+Phase 1 review fixes, round 2
+1. TokenBucket starts empty (earns at the configured rate): no free burst after a restart.
+2. ProviderAdapter.build_body returns the exact bytes send() posts; the router reserves
+   len(body) at 1 byte/token + framing_margin_tokens (must be >= 1) + max_output_tokens.
+   request_overhead_tokens and message_overhead_tokens are replaced by framing_margin_tokens.
+3. Bound test bills a mock transport at 1 token per received byte + max_output_tokens, over real
+   adapters, sweeping budgets, shapes, AUTO/FORCED/OpenAI, and re-prompts. With the body
+   measurement replaced by content-only counting, 288 tests in test_llm_router_bounds.py fail.
+Residual: provider framing is unpublished, so the margin is conservative, not proven.
+Gate: ruff, ruff format, mypy --strict, lint-imports, pytest: 1748 passed.

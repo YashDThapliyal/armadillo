@@ -7,6 +7,7 @@ transient errors and failing over belong to the router, so transient errors pass
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
@@ -152,6 +153,21 @@ class ProviderAdapter(Protocol):
     @property
     def model(self) -> str:
         """The model this adapter requests, and the key into the price table."""
+        ...
+
+    def build_body(
+        self,
+        *,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> bytes:
+        """The exact request body ``send`` posts for these arguments, with nothing left out.
+
+        ``send`` posts these very bytes, so what the router measures cannot drift from what goes
+        on the wire: instructions, tool names, and descriptions an adapter adds are all in it.
+        """
         ...
 
     async def send(
@@ -324,18 +340,23 @@ def checked_deadline(deadline_s: float) -> float:
     return deadline_s
 
 
+def encode_body(body: Mapping[str, Any]) -> bytes:
+    """Serialize a request body once, compactly, so measuring it and sending it agree."""
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 async def post_json(
     client: httpx.AsyncClient,
     *,
     provider: Provider,
     url: str,
     headers: Mapping[str, str],
-    body: Mapping[str, Any],
+    body: bytes,
     http_timeout: httpx.Timeout,
     deadline_s: float,
     api_key: SecretStr,
 ) -> httpx.Response:
-    """Make one POST, returning a 2xx response or raising the matching typed error.
+    """Make one POST of ``body`` as JSON: a 2xx response, or the matching typed error.
 
     ``http_timeout`` limits silence, so a server sending slow fragments never trips it. Only
     ``deadline_s`` limits the whole attempt. When it expires ``asyncio.timeout`` raises
@@ -347,7 +368,10 @@ async def post_json(
     try:
         async with asyncio.timeout(deadline_s):
             response = await client.post(
-                url, headers=dict(headers), json=body, timeout=http_timeout
+                url,
+                headers={**headers, "content-type": "application/json"},
+                content=body,
+                timeout=http_timeout,
             )
     except TimeoutError:
         raise ModelTimeoutError(f"{provider} did not finish within {deadline_s}s") from None

@@ -59,7 +59,7 @@ accounting:
   # One byte per token is the upper bound for byte-based tokenizers, so a call whose outcome is
   # unknown is never charged less than it could have cost. Anything above 1 is refused.
   input_bytes_per_token: 1
-  request_overhead_tokens: 1000 # what the provider adds around the prompt, such as tool preambles
-  # What a provider adds around each turn, and the system prompt is one more turn. Neither provider
-  # publishes a guaranteed figure, so this is a deliberate margin, not a measured value.
-  message_overhead_tokens: 16
+  # Added to the measured request body, which is exactly what the adapter sends. Providers publish
+  # no guaranteed framing figure, so this is a deliberate, conservative margin, not a measured value.
+  # It must be positive.
+  framing_margin_tokens: 1000

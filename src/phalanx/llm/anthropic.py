@@ -14,6 +14,7 @@ from phalanx.llm.client import (
     AdapterReply,
     checked_api_key,
     checked_deadline,
+    encode_body,
     parse_envelope,
     post_json,
     strict_schema,
@@ -116,14 +117,30 @@ class AnthropicAdapter:
                 "x-api-key": self._api_key.get_secret_value(),
                 "anthropic-version": API_VERSION,
             },
-            body=self._body(system, messages, schema, max_output_tokens),
+            body=self.build_body(
+                system=system,
+                messages=messages,
+                schema=schema,
+                max_output_tokens=max_output_tokens,
+            ),
             http_timeout=self._timeout,
             deadline_s=self._deadline_s,
             api_key=self._api_key,
         )
         return _to_reply(parse_envelope(self.provider, response, _MessageBody))
 
-    def _body(
+    def build_body(
+        self,
+        *,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> bytes:
+        """The request body ``send`` posts, byte for byte. See ``ProviderAdapter.build_body``."""
+        return encode_body(self._body_fields(system, messages, schema, max_output_tokens))
+
+    def _body_fields(
         self,
         system: str,
         messages: tuple[Message, ...],

@@ -6,9 +6,17 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 
+# A refill of 0.1 s at 10 per second can land a hair under one token in floating point, and the
+# remaining wait is then too small for the clock to register. Rounding error this size is no token.
+_ROUNDING_TOLERANCE = 1e-9
+
 
 class TokenBucket:
     """Hands out one token per ``acquire``, refilling continuously up to ``burst``.
+
+    A new bucket is empty and earns tokens at the configured rate. A process that crashes and is
+    replaced therefore cannot start with a full burst: its replacement admits nothing until time
+    has passed, and reaches ``burst`` only after ``burst / rate_per_s`` seconds.
 
     Waiters queue in arrival order and only the head waits on the clock, so a burst of arrivals can
     neither jump the queue nor stampede. A token leaves the bucket in the same synchronous step that
@@ -34,7 +42,7 @@ class TokenBucket:
         self._burst = burst
         self._clock = clock
         self._sleep = sleep
-        self._tokens = float(burst)
+        self._tokens = 0.0
         self._refilled_at = clock()
         self._waiters: deque[asyncio.Future[None]] = deque()
 
@@ -62,7 +70,7 @@ class TokenBucket:
 
     def _take(self) -> bool:
         self._refill()
-        if self._tokens < 1.0:
+        if self._tokens < 1.0 - _ROUNDING_TOLERANCE:
             return False
         self._tokens -= 1.0
         return True

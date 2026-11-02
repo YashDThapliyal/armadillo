@@ -68,7 +68,7 @@ async def post(http: httpx.AsyncClient, *, deadline_s: float) -> httpx.Response:
         provider=Provider.OPENAI,
         url="https://example.test/x",
         headers={},
-        body={},
+        body=b"{}",
         http_timeout=INACTIVITY,
         deadline_s=deadline_s,
         api_key=KEY,
@@ -155,8 +155,10 @@ def _routed(
     adapter: ProviderAdapter, ledger: RecordingLedger, *, max_retries: int
 ) -> RoutedModelClient:
     ids = iter(range(1000))
+    now = [0.0]
 
-    async def no_wait(_: float) -> None:
+    async def no_wait(seconds: float) -> None:
+        now[0] += seconds  # a cold rate bucket earns its first token only as time passes
         await asyncio.sleep(0)
 
     return RoutedModelClient(
@@ -166,7 +168,7 @@ def _routed(
         retry=RetryPolicy(
             max_retries=max_retries, backoff_base_s=0.01, backoff_max_s=0.01, max_reprompts=0
         ),
-        clock=lambda: 0.0,
+        clock=lambda: now[0],
         sleep=no_wait,
         rng=random.Random(1),  # noqa: S311  # a seeded RNG is the point: tests are deterministic
         new_id=lambda: f"res-{next(ids)}",

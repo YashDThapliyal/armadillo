@@ -42,7 +42,7 @@ def test_shipped_accounting_reserves_an_upper_bound() -> None:
     accounting = load_routing_config(ROUTING_YAML).accounting
 
     assert accounting.input_bytes_per_token == 1
-    assert accounting.message_overhead_tokens > 0
+    assert accounting.framing_margin_tokens > 0
 
 
 def test_shipped_routes_send_cheap_and_strong_roles_to_matching_models_on_both_providers() -> None:
@@ -111,9 +111,19 @@ def test_shipped_prices_and_tool_choices_match_the_docs_they_came_from() -> None
             id="under-reserving-bytes-per-token",
         ),
         pytest.param(
-            lambda c: c["accounting"].pop("message_overhead_tokens"),
-            "message_overhead_tokens",
-            id="no-message-overhead",
+            lambda c: c["accounting"].pop("framing_margin_tokens"),
+            "framing_margin_tokens",
+            id="no-framing-margin",
+        ),
+        pytest.param(
+            lambda c: c["accounting"].update(framing_margin_tokens=0),
+            "framing_margin_tokens",
+            id="zero-framing-margin",
+        ),
+        pytest.param(
+            lambda c: c["accounting"].update(framing_margin_tokens=-5),
+            "framing_margin_tokens",
+            id="negative-framing-margin",
         ),
     ],
 )
