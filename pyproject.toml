@@ -52,6 +52,10 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"] # assert is how tests work
 "scripts/**" = ["E501"] # one-off converters, removed before release
+# The evals package is at the repo root, not under src/, so these tests put it on the path before
+# importing it; that one setup line has to run before the import. E501 is for an inline scenario
+# whose YAML lines read better whole than wrapped.
+"tests/**/test_evals*.py" = ["S101", "E402", "E501"]
 
 [tool.mypy]
 python_version = "3.12"
