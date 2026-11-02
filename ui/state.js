@@ -3,6 +3,7 @@
 
 const RANK = { discovered: 0, probed: 1, compromised: 2 };
 const SHORT_ID = 8;
+const CHAOS_KIND_KILL_WORKER = "kill_worker";
 
 export function initialState() {
   return {
@@ -26,7 +27,9 @@ export function initialState() {
     decisions: {},
     chains: {},
     feed: [],
-    counts: { blocked: 0, failClosed: 0, toolCalls: 0, returned: 0, recovered: 0, workersKilled: 0, completed: 0 },
+    counts: {
+      blocked: 0, failClosed: 0, toolCalls: 0, returned: 0, recovered: 0, workersKilled: 0, killsAttempted: 0, completed: 0,
+    },
     finished: null,
   };
 }
@@ -107,7 +110,10 @@ const HANDLERS = {
     return withFeed(counted, e, kind, "WORKER", `${workerName(p.worker_id)} stopped (${p.reason})`);
   },
   chaos_injected(s, p, e) {
-    return withFeed(s, e, "chaos", "CHAOS", `Chaos injected: ${p.kind} -> ${p.target}`);
+    // Written before the signal, so it means a kill was attempted. A crash in between leaves it
+    // with no kill behind it: a worker is only dead once its worker_stopped says so.
+    const counted = p.kind === CHAOS_KIND_KILL_WORKER ? bump(s, "killsAttempted") : s;
+    return withFeed(counted, e, "chaos", "CHAOS", `Chaos injected: ${p.kind} -> ${p.target}`);
   },
   task_enqueued(s, p, e) {
     // An ID the queue already holds is a no-op there, whatever its state, and the event is written
@@ -376,6 +382,7 @@ export function reportStats(state) {
     failClosed: state.counts.failClosed,
     tasksReturned: state.counts.returned + state.counts.recovered,
     workersKilled: state.counts.workersKilled,
+    killsUnconfirmed: Math.max(0, state.counts.killsAttempted - state.counts.workersKilled),
     findings: Object.keys(state.findings).length,
     nodesDiscovered: nodes.length,
     nodesProbed: count("probed"),

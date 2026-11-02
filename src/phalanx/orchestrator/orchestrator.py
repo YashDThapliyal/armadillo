@@ -80,7 +80,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from phalanx.agents.roles import recon_draft
 from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
@@ -98,6 +98,8 @@ from phalanx.core.types import (
     BudgetSnapshot,
     ChainSearchPayload,
     ChainStatus,
+    Event,
+    EventCursor,
     EventDraft,
     EventType,
     FindingId,
@@ -149,6 +151,7 @@ _FENCE_SWEEP_SHARE = 0.5
 _FENCE_LEASE_GROWTH_CAP = 64
 # The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
 _BUDGET_TOLERANCE_USD = 1e-6
+_METER_LOG_PAGE = 500
 
 
 @dataclass(frozen=True)
@@ -269,8 +272,27 @@ def _budget_meter(budget: BudgetSnapshot) -> BudgetUpdated:
     )
 
 
+@dataclass(frozen=True)
+class _MeterLog:
+    """How far an instance has read a run's log, and the budget events it found there."""
+
+    cursor: EventCursor = field(default_factory=EventCursor)
+    changes: int = 0
+    last: Mapping[str, object] | None = None
+
+    def advanced(self, page: tuple[Event, ...]) -> _MeterLog:
+        if not page:
+            return self
+        meters = tuple(event for event in page if event.type is EventType.BUDGET_UPDATED)
+        return _MeterLog(
+            cursor=page[-1].cursor,
+            changes=self.changes + len(meters),
+            last=meters[-1].payload if meters else self.last,
+        )
+
+
 class Orchestrator:
-    """Seeds runs and supervises them. An instance holds no state about any run."""
+    """Seeds runs and supervises them. An instance holds nothing it cannot read back."""
 
     def __init__(
         self,
@@ -289,6 +311,8 @@ class Orchestrator:
         # Doubled by each sweep that cannot finish. Lost on a restart, which only costs a few
         # extra failed sweeps, so it is never stored.
         self._fence_lease_s = config.fence_lease_s
+        # A cache of what the log says, so a poll need not read it all. Rebuilt from the log.
+        self._meter_logs: Mapping[RunId, _MeterLog] = {}
         self._chains_total = planted_chain_total(scenario)
         self._entry = tuple(capability.root for capability in scenario.entry_capabilities)
 
@@ -516,17 +540,32 @@ class Orchestrator:
         return all_released
 
     async def _report_budget(self, run_id: RunId, budget: BudgetSnapshot) -> None:
-        """Keyed by the values, so a change logs once with no memory of the last one, however many
-        instances poll. A value that comes back is not logged again, and that can only be
-        ``reserved_usd``, since spending never falls. The UI's meter reads the budget and spending.
+        """Logged when it differs from the last one in the log, so an unchanged poll stays quiet and
+        a value that comes back is logged again, which is what keeps the meter right.
+
+        The key is that change's place in the log, then the values, so instances that see the same
+        change in the same place write one event. Instances racing over different values may both
+        write, and the next poll corrects the log if the wrong one landed last.
         """
+        meter = _budget_meter(budget)
+        seen = await self._read_meter_log(run_id)
+        if seen.last == meter.model_dump(mode="json"):
+            return
         key = (
-            f"{EventType.BUDGET_UPDATED.value}:{budget.budget_usd:.6f}:"
+            f"{EventType.BUDGET_UPDATED.value}:{seen.changes + 1}:{budget.budget_usd:.6f}:"
             f"{budget.reserved_usd:.6f}:{budget.spent_usd:.6f}"
         )
-        await self._stores.events.append(
-            _event(run_id, EventType.BUDGET_UPDATED, key, _budget_meter(budget))
-        )
+        await self._stores.events.append(_event(run_id, EventType.BUDGET_UPDATED, key, meter))
+
+    async def _read_meter_log(self, run_id: RunId) -> _MeterLog:
+        """Reads only what is new since this instance last looked. A new instance reads it all."""
+        seen = self._meter_logs.get(run_id, _MeterLog())
+        while True:
+            page = await self._stores.events.read_after(run_id, seen.cursor, limit=_METER_LOG_PAGE)
+            seen = seen.advanced(page)
+            self._meter_logs = {**self._meter_logs, run_id: seen}
+            if len(page) < _METER_LOG_PAGE:
+                return seen
 
     async def _report_dead_letters(self, run_id: RunId) -> None:
         """A task buried inside ``claim`` has no agent to report it, so this is its only report."""

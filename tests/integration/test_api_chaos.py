@@ -27,16 +27,22 @@ from integration.test_api_support import (
     default_deps,
     free_port,
     live_server,
+    retrier,
     seed_run,
     until,
 )
 from phalanx.api.processes import ChildRegistry, ChildRole, read_start_time
+from phalanx.core.invariants import check_invariants
 from phalanx.core.types import EventType, RunId
+from phalanx.orchestrator.invariants_postgres import PostgresSnapshotLoader
+from phalanx.sim.loader import load_scenario
 
 pytestmark = pytest.mark.integration
 
 ENABLE = "--enable-chaos"
 RUN_S = 90.0
+SCENARIO = REPO / "tests" / "fixtures" / "scenario_minimal.yaml"
+SNAPSHOT_TIMEOUT_MS = 5_000
 STRANGER_COMMAND = (sys.executable, "-c", "import time; time.sleep(120)")
 
 
@@ -138,6 +144,7 @@ class Chaos:
     api: ApiProcess
     client: httpx.AsyncClient
     conn: asyncpg.Connection
+    dsn: str
 
 
 @pytest.fixture
@@ -146,7 +153,7 @@ async def chaos(migrated_dsn: str) -> AsyncIterator[Chaos]:
         conn = await connect(migrated_dsn)
         try:
             async with httpx.AsyncClient(base_url=api.http, timeout=WAIT_S) as client:
-                yield Chaos(api=api, client=client, conn=conn)
+                yield Chaos(api=api, client=client, conn=conn, dsn=migrated_dsn)
         finally:
             await conn.close(timeout=5.0)
 
@@ -186,9 +193,23 @@ async def _until_a_lease_is_held(conn: asyncpg.Connection, run_id: RunId) -> Non
     await until(held)
 
 
+async def _findings(conn: asyncpg.Connection, run_id: RunId) -> set[tuple[str, str, str]]:
+    """What was found, without the IDs and reporting tasks that differ between any two runs."""
+    rows = await conn.fetch("SELECT kind, subject, key FROM findings WHERE run_id = $1", run_id)
+    return {(row["kind"], row["subject"], row["key"]) for row in rows}
+
+
+async def _assert_invariants_hold(dsn: str, run_id: RunId) -> None:
+    entry = {capability.root for capability in load_scenario(SCENARIO).entry_capabilities}
+    async with database(dsn) as db:
+        loader = PostgresSnapshotLoader(db, retrier=retrier(), timeout_ms=SNAPSHOT_TIMEOUT_MS)
+        assert check_invariants(await loader.load(run_id), entry) == ()
+
+
 class TestChaos:
     async def test_a_kill_is_real_logged_and_recovered_from(self, chaos: Chaos) -> None:
         run_id = await _start(chaos)
+        clean_id = await _start(chaos)
         await _until_a_lease_is_held(chaos.conn, run_id)
         before = set(_children_of(chaos.api.process.pid))
         response = await chaos.client.post(f"/api/runs/{run_id}/chaos/kill-worker")
@@ -206,7 +227,43 @@ class TestChaos:
         assert await _until_finished(chaos.conn, run_id) == "completed"
         claims = await _events(chaos.conn, run_id, EventType.TASK_CLAIMED)
         assert any(claim["attempt"] > 1 for claim in claims), "nothing was claimed again"
+        assert await _events(chaos.conn, run_id, EventType.CHAIN_VALIDATED), "no chain validated"
+        await _assert_invariants_hold(chaos.dsn, run_id)
+        assert await _until_finished(chaos.conn, clean_id) == "completed"
+        await _assert_invariants_hold(chaos.dsn, clean_id)
+        found = await _findings(chaos.conn, run_id)
+        assert found, "the killed run found nothing"
+        assert found == await _findings(chaos.conn, clean_id)
         await _until(lambda: _children_of(chaos.api.process.pid) == ())
+
+    async def test_a_retried_kill_kills_and_logs_once(self, chaos: Chaos) -> None:
+        run_id = await _start(chaos)
+        await _until_a_lease_is_held(chaos.conn, run_id)
+        path = f"/api/runs/{run_id}/chaos/kill-worker"
+        headers = {"idempotency-key": "same-request-0001"}
+        first = (await chaos.client.post(path, headers=headers)).json()["data"]
+        second = (await chaos.client.post(path, headers=headers)).json()["data"]
+        assert second["pid"] == first["pid"]
+        assert first["request_id"] == second["request_id"] == "same-request-0001"
+        assert (first["replayed"], second["replayed"]) == (False, True)
+        assert second["workers_left"] == 2
+        assert len(await _events(chaos.conn, run_id, EventType.CHAOS_INJECTED)) == 1
+        assert len(await _events(chaos.conn, run_id, EventType.WORKER_STOPPED)) == 1
+
+    async def test_with_no_request_id_the_server_issues_one(self, chaos: Chaos) -> None:
+        run_id = await _start(chaos)
+        response = await chaos.client.post(f"/api/runs/{run_id}/chaos/kill-worker")
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["request_id"]
+
+    @pytest.mark.parametrize("bad", ["short", "has spaces in it", "x" * 65, "semi;colon-long"])
+    async def test_a_malformed_request_id_kills_nothing(self, chaos: Chaos, bad: str) -> None:
+        run_id = await _start(chaos)
+        response = await chaos.client.post(
+            f"/api/runs/{run_id}/chaos/kill-worker", headers={"idempotency-key": bad}
+        )
+        _assert_refused(response, 422, "invalid_request")
+        assert await _events(chaos.conn, run_id, EventType.CHAOS_INJECTED) == []
 
     async def test_the_last_worker_is_refused(self, chaos: Chaos) -> None:
         run_id = await _start(chaos, workers=1)

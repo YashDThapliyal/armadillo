@@ -1,9 +1,10 @@
 // The run picker and the buttons that act on a run. Only shown when an API is there to answer them.
-import { fetchRuns, killWorker, startRun } from "./api.js";
+import { fetchRun, fetchRuns, killWorker, startRun } from "./api.js";
 import { el, clear } from "./dom.js";
 
 const REFRESH_MS = 3000;
 const SHORT_RUN_ID = 12;
+const HTTP_SERVER_ERROR_MIN = 500;
 const $ = (id) => document.getElementById(id);
 
 function optionLabel(run) {
@@ -20,6 +21,7 @@ export class RunControls {
     this.clearError = clearError;
     this.runs = [];
     this.current = null;
+    this.pendingKill = null;
   }
 
   async start() {
@@ -30,10 +32,26 @@ export class RunControls {
     $("new-run").addEventListener("click", () => this.newRun());
     $("chaos").addEventListener("click", () => this.chaos());
     await this.refresh();
-    const first = this.runs.find((r) => r.id === this.wanted) ?? this.runs[0];
-    if (first) this.pick(first.id);
-    else this.renderEmpty();
+    await this.openFirst();
     setInterval(() => this.refresh(), REFRESH_MS);
+  }
+
+  // The list holds only the latest runs, so a run asked for by name is asked about by name. One that
+  // cannot be opened is reported, and another run is never shown in its place.
+  async openFirst() {
+    if (!this.wanted) {
+      if (this.runs[0]) this.pick(this.runs[0].id);
+      else this.renderEmpty();
+      return;
+    }
+    try {
+      const listed = this.runs.some((r) => r.id === this.wanted);
+      if (!listed) this.runs = [...this.runs, await fetchRun(this.wanted)];
+      this.pick(this.wanted);
+    } catch (err) {
+      this.showError(`Could not open run ${this.wanted}: ${err.message}`);
+      this.render();
+    }
   }
 
   renderEmpty() {
@@ -42,7 +60,9 @@ export class RunControls {
 
   async refresh() {
     try {
-      this.runs = await fetchRuns();
+      const listed = await fetchRuns();
+      const outside = this.current && !listed.some((r) => r.id === this.current);
+      this.runs = outside ? [...listed, await fetchRun(this.current)] : listed;
       this.render();
     } catch (err) {
       this.showError(`Could not list runs: ${err.message}`);
@@ -51,6 +71,13 @@ export class RunControls {
 
   render() {
     const picker = clear($("run-picker"));
+    if (this.current === null) {
+      // Otherwise the first run would look chosen, and choosing it would change nothing.
+      const none = el("option", { text: "choose a run", attrs: { value: "" } });
+      none.disabled = true;
+      none.selected = true;
+      picker.append(none);
+    }
     for (const run of this.runs) {
       const option = el("option", { text: optionLabel(run), attrs: { value: run.id } });
       option.selected = run.id === this.current;
@@ -87,10 +114,15 @@ export class RunControls {
   async chaos() {
     const button = $("chaos");
     button.disabled = true;
+    // Kept until the server has answered for good, so a click after a lost answer is a retry.
+    const pending = this.pendingKill?.runId === this.current ? this.pendingKill : null;
+    this.pendingKill = pending ?? { runId: this.current, requestId: crypto.randomUUID() };
     try {
-      await killWorker(this.current);
+      await killWorker(this.current, this.pendingKill.requestId);
+      this.pendingKill = null;
       this.clearError();
     } catch (err) {
+      if (err.status < HTTP_SERVER_ERROR_MIN) this.pendingKill = null;
       this.showError(`Chaos failed: ${err.message}`);
     }
     await this.refresh();

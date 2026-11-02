@@ -6,7 +6,9 @@ const START_RUN_TIMEOUT_MS = 30000;
 async function call(path, options = {}, timeoutMs = TIMEOUT_MS) {
   const res = await fetch(path, { ...options, signal: AbortSignal.timeout(timeoutMs) });
   const body = await res.json();
-  if (!body.success) throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+  if (!body.success) {
+    throw Object.assign(new Error(body.error?.message ?? `HTTP ${res.status}`), { status: res.status });
+  }
   return body.data;
 }
 
@@ -18,6 +20,11 @@ const post = (path, payload) => ({
 
 export const fetchConfig = () => call("/api/config");
 export const fetchRuns = () => call("/api/runs");
+export const fetchRun = (runId) => call(`/api/runs/${encodeURIComponent(runId)}`);
 export const startRun = () => call("/api/runs", post(), START_RUN_TIMEOUT_MS);
-export const killWorker = (runId) =>
-  call(`/api/runs/${encodeURIComponent(runId)}/chaos/kill-worker`, { method: "POST" });
+// The same request ID on a retry means the same kill: the server neither logs nor kills twice.
+export const killWorker = (runId, requestId) =>
+  call(`/api/runs/${encodeURIComponent(runId)}/chaos/kill-worker`, {
+    method: "POST",
+    headers: { "idempotency-key": requestId },
+  });

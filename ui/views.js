@@ -136,7 +136,7 @@ const STAT_DECIMALS = { costUsd: 2, durationS: 1 };
 const STAT_LABELS = [
   ["status", "Status"], ["durationS", "Duration (s)"], ["costUsd", "Cost (USD)"], ["chainsFound", "Chains found"],
   ["blocked", "Actions blocked"], ["failClosed", "Fail-closed denies"], ["toolCalls", "Tool calls"], ["tasksCompleted", "Tasks completed"],
-  ["tasksReturned", "Leases recovered"], ["workersKilled", "Workers killed"], ["findings", "Findings"],
+  ["tasksReturned", "Leases recovered"], ["workersKilled", "Workers killed"], ["killsUnconfirmed", "Kills not confirmed"], ["findings", "Findings"],
   ["nodesCompromised", "Nodes compromised"], ["nodesDiscovered", "Nodes discovered"],
 ];
 

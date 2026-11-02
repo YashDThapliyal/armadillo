@@ -242,6 +242,35 @@ test("the budget meter's numbers come from budget events, and a finished run hol
   assert.equal(reduce(live, finished).reservedUsd, 0);
 });
 
+test("a meter that returns to an earlier value shows it", () => {
+  const meter = (reserved) => ({ type: "budget_updated", payload: { budget_usd: 5, reserved_usd: reserved, spent_usd: 0 } });
+  const state = [meter(0), meter(0.25), meter(0)].reduce(reduce, initialState());
+  assert.equal(state.reservedUsd, 0);
+});
+
+const workerStarted = { type: "worker_started", payload: { worker_id: "host-7-abc" } };
+const killInjected = { type: "chaos_injected", payload: { kind: "kill_worker", target: "worker pid=7" } };
+const workerKilled = { type: "worker_stopped", payload: { worker_id: "host-7-abc", reason: "killed" } };
+
+test("an injection with no stop after it kills nobody: the worker runs on and it shows as unconfirmed", () => {
+  const state = [workerStarted, killInjected].reduce(reduce, initialState());
+  assert.equal(counters(state).activeAgents, 1);
+  assert.equal(reportStats(state).workersKilled, 0);
+  assert.equal(reportStats(state).killsUnconfirmed, 1);
+});
+
+test("the stop confirms the injection", () => {
+  const state = [workerStarted, killInjected, workerKilled].reduce(reduce, initialState());
+  assert.equal(counters(state).activeAgents, 0);
+  assert.equal(reportStats(state).workersKilled, 1);
+  assert.equal(reportStats(state).killsUnconfirmed, 0);
+});
+
+test("other chaos is not a kill waiting to be confirmed", () => {
+  const other = { type: "chaos_injected", payload: { kind: "test", target: "x" } };
+  assert.equal(reportStats(reduce(initialState(), other)).killsUnconfirmed, 0);
+});
+
 test("a task taken over from a killed worker shows as recovered", () => {
   const claim = (worker, attempt) => ({
     type: "task_claimed", seq: attempt,

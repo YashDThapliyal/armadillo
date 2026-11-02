@@ -7,19 +7,22 @@ holding no API keys, so a run started here cannot reach a model provider even by
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import re
 import signal
 import sys
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from phalanx.api.catalog import RunCatalog, worker_pid
 from phalanx.api.envelope import HTTP_CONFLICT, HTTP_INTERNAL, HTTP_NOT_FOUND, ApiError
 from phalanx.api.processes import Child, ChildRegistry, ChildRole
-from phalanx.core.errors import NotFoundError
+from phalanx.core.errors import NotFoundError, PhalanxError
 from phalanx.core.types import EventDraft, EventType, RunId, WorkerId
 from phalanx.events.interface import EventLog
 from phalanx.events.schema import ChaosInjected, WorkerStopped
@@ -28,6 +31,8 @@ logger = logging.getLogger("phalanx.api.launcher")
 
 CHAOS_KIND_KILL_WORKER = "kill_worker"
 STOP_REASON_KILLED = "killed"
+_KILL_TARGET = "worker pid={}"
+_KILL_TARGET_PATTERN = re.compile(r"worker pid=(\d+)")
 _ORCHESTRATOR_COMMAND = "start"
 _INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH")
 # Short leases, so a kill is visibly recovered from within seconds rather than half a minute.
@@ -68,10 +73,14 @@ class LaunchSpec:
 
 @dataclass(frozen=True)
 class KillReport:
+    """``held_a_task`` is ``None`` on a replay, since only the first attempt could see that."""
+
     run_id: RunId
     pid: int
-    held_a_task: bool
+    held_a_task: bool | None
     workers_left: int
+    request_id: str
+    replayed: bool
 
 
 def _child_env(spec: LaunchSpec) -> dict[str, str]:
@@ -125,7 +134,14 @@ class RunLauncher:
                 stdout=sink,
                 stderr=sink,
             )
-        return await self._registry.record(run_id, role, process, process.pid)
+        child: Child | None = None
+        try:
+            child = await self._registry.record(run_id, role, process, process.pid)
+        finally:
+            if child is None:  # Unrecorded means unreachable by any later stop, so it ends here.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+        return child
 
     async def _until_seeded(self, run_id: RunId, orchestrator: Child) -> None:
         """A worker refuses to start for a run that does not exist yet."""
@@ -151,24 +167,42 @@ class RunLauncher:
             )
 
     async def start_run(self, workers: int) -> RunId:
-        """Returns once every child is started. A failure takes back the ones already running."""
+        """Returns once every child is started. Any failure takes back the ones already running."""
         async with self._lock:
             active = {child.run_id for child in self._registry.running()}
             if len(active) >= self._spec.max_active_runs:
                 raise ApiError(HTTP_CONFLICT, "too_many_runs", "Too many runs are in progress.")
             run_id = RunId(f"run-{uuid.uuid4().hex}")
-            try:
-                await self._start_children(run_id, workers)
-            except (ApiError, TimeoutError, OSError) as error:
-                logger.warning("run %s failed to start: %s", run_id, error)
-                await self._stop(self._registry.running_of_any_role(run_id))
-                raise ApiError(
-                    HTTP_INTERNAL, "run_start_failed", "The run failed to start."
-                ) from error
-        watcher = asyncio.create_task(self._watch(run_id))
-        self._watchers.add(watcher)
-        watcher.add_done_callback(self._watchers.discard)
+            await self._start_or_take_back(run_id, workers)
+        self._in_background(self._watch(run_id))
         return run_id
+
+    async def _start_or_take_back(self, run_id: RunId, workers: int) -> None:
+        """In a ``finally``, because a child left here has no watcher and holds a run's place.
+
+        That covers cancellation and failures nobody predicted, which pass through unchanged.
+        """
+        started = False
+        try:
+            await self._start_children(run_id, workers)
+            started = True
+        except (ApiError, PhalanxError, TimeoutError, OSError) as error:
+            logger.warning("run %s failed to start: %s", run_id, error)
+            raise ApiError(HTTP_INTERNAL, "run_start_failed", "The run failed to start.") from error
+        finally:
+            if not started:
+                await self._take_back(run_id)
+
+    async def _take_back(self, run_id: RunId) -> None:
+        """Its own task, so that a second cancellation cannot stop it halfway."""
+        children = self._registry.running_of_any_role(run_id)
+        await asyncio.shield(self._in_background(self._stop(children)))
+
+    def _in_background(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(work)
+        self._watchers.add(task)
+        task.add_done_callback(self._watchers.discard)
+        return task
 
     async def _watch(self, run_id: RunId) -> None:
         """Nothing outlives its run: past the deadline, or after the orchestrator, children stop."""
@@ -220,34 +254,99 @@ class RunLauncher:
         victim = next((child for child in live if child.pid in holders), live[0])
         return victim, victim.pid in holders
 
-    async def _announce_kill(self, victim: Child) -> None:
+    async def kill_worker(self, run_id: RunId, request_id: str) -> KillReport:
+        """Log ``CHAOS_INJECTED``, signal, then log ``WORKER_STOPPED``. Safe to retry by request ID.
+
+        The order has a cost, stated plainly: a crash, or a worker exiting by itself, between the
+        event and the signal leaves a record of a kill that did not land. So ``CHAOS_INJECTED``
+        means a kill was attempted, and only ``WORKER_STOPPED`` means a worker died, which is how
+        the UI reads them. That direction is the safer one. The other order can lose a real kill
+        with no record, so that a run's recovery has no visible cause, and it gives a retry nothing
+        to find, so the retry kills a second worker. A false record costs a line in a log, and a
+        retry with the same ID finishes it on the worker it names.
+        """
+        async with self._lock:
+            key = _injected_key(request_id)
+            async with asyncio.timeout(self._spec.event_timeout_s):
+                recorded = await self._catalog.recorded_chaos_target(run_id, key)
+            if recorded is None:
+                return await self._first_kill(run_id, request_id)
+            return await self._resume_kill(run_id, request_id, recorded)
+
+    async def _first_kill(self, run_id: RunId, request_id: str) -> KillReport:
+        victim, held_a_task = await self._choose_victim(run_id)
+        injected = ChaosInjected(
+            kind=CHAOS_KIND_KILL_WORKER, target=_KILL_TARGET.format(victim.pid)
+        )
+        payload = injected.model_dump(mode="json")
+        draft = _draft(run_id, EventType.CHAOS_INJECTED, payload, _request_key(request_id))
+        # If this raises, nothing was signaled. A timeout may still have committed: then the retry
+        # finds the record and finishes the kill on the same worker.
+        async with asyncio.timeout(self._spec.event_timeout_s):
+            await self._events.append(draft)
+        await self._land_kill(victim, request_id)
+        return self._report(run_id, request_id, victim.pid, held_a_task, replayed=False)
+
+    async def _resume_kill(self, run_id: RunId, request_id: str, target: str) -> KillReport:
+        """Only ever the worker the record names. An API restarted since then does not know it,
+        and says nothing about it: it died with that API, since children watch their parent.
+        """
+        matched = _KILL_TARGET_PATTERN.fullmatch(target)
+        if matched is None:
+            raise ApiError(HTTP_INTERNAL, "kill_record_unreadable", "That kill cannot be resumed.")
+        pid = int(matched.group(1))
+        workers = self._registry.of_run(run_id, ChildRole.WORKER)
+        victim = next((child for child in workers if child.pid == pid), None)
+        if victim is not None:
+            await self._land_kill(victim, request_id)
+        return self._report(run_id, request_id, pid, None, replayed=True)
+
+    async def _land_kill(self, victim: Child, request_id: str) -> None:
+        """Idempotent: a worker already dead by SIGKILL is not signaled, and the event has a key."""
+        running = victim.process.returncode is None
+        if running and not await self._registry.send(victim, signal.SIGKILL):
+            raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
+        async with asyncio.timeout(self._spec.event_timeout_s):
+            code = await victim.process.wait()
+        if code != -signal.SIGKILL:
+            raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
+        await self._announce_stopped(victim, request_id)
+
+    async def _announce_stopped(self, victim: Child, request_id: str) -> None:
         """SIGKILL gives a worker no chance to log its own stop, so the killer logs it."""
-        run_id, key = victim.run_id, f"{victim.pid}:{victim.started}"
-        injected = ChaosInjected(kind=CHAOS_KIND_KILL_WORKER, target=f"worker pid={victim.pid}")
-        drafts = [_draft(run_id, EventType.CHAOS_INJECTED, injected.model_dump(mode="json"), key)]
+        run_id = victim.run_id
         async with asyncio.timeout(self._spec.event_timeout_s):
             known = await self._catalog.worker_ids(run_id)
             for worker_id in _with_pid(known, victim.pid):
                 stopped = WorkerStopped(worker_id=worker_id, reason=STOP_REASON_KILLED)
-                payload = stopped.model_dump(mode="json")
-                drafts.append(_draft(run_id, EventType.WORKER_STOPPED, payload, key))
-            for draft in drafts:
-                await self._events.append(draft)
+                await self._events.append(
+                    _draft(
+                        run_id,
+                        EventType.WORKER_STOPPED,
+                        stopped.model_dump(mode="json"),
+                        _request_key(request_id),
+                    )
+                )
 
-    async def kill_worker(self, run_id: RunId) -> KillReport:
-        """The kill comes first, so the log never claims one that did not happen."""
-        async with self._lock:
-            victim, held_a_task = await self._choose_victim(run_id)
-            if not await self._registry.send(victim, signal.SIGKILL):
-                raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
-            await victim.process.wait()
-            await self._announce_kill(victim)
-            return KillReport(
-                run_id=run_id,
-                pid=victim.pid,
-                held_a_task=held_a_task,
-                workers_left=self.live_workers(run_id),
-            )
+    def _report(
+        self, run_id: RunId, request_id: str, pid: int, held: bool | None, *, replayed: bool
+    ) -> KillReport:
+        return KillReport(
+            run_id=run_id,
+            pid=pid,
+            held_a_task=held,
+            workers_left=self.live_workers(run_id),
+            request_id=request_id,
+            replayed=replayed,
+        )
+
+
+def _request_key(request_id: str) -> str:
+    return f"kill:{request_id}"
+
+
+def _injected_key(request_id: str) -> str:
+    return f"{EventType.CHAOS_INJECTED.value}:{_request_key(request_id)}"
 
 
 def _with_pid(worker_ids: Sequence[WorkerId], pid: int) -> tuple[WorkerId, ...]:
