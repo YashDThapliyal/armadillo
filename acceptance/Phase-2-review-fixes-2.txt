@@ -1,0 +1,22 @@
+Phase 2 review round 2 fixes
+
+Static: ruff check, ruff format --check, mypy --strict src, lint-imports: all pass.
+Whole suite: 2656 passed in 192.71s.
+tests/chaos, six runs in a row: 208 passed each time (57.95s, 51.67s, 55.16s, 53.65s, 53.66s, 53.68s).
+Survivors after the runs: none (pgrep for phalanx worker, orchestrator, chaos processes).
+
+Seed sweeps, using a temporary diagnostic that is not committed:
+- Trigger counting any write, seeds 1-15 and 16-55: compare, faults and exactly-once all clean. That
+  trigger was too loose: 18 of 21 writes sampled were claims, so it was narrowed.
+- Narrowed trigger, seeds 1-40: 37 clean. Seeds 1, 29, 30 failed the retried-call proof, and did not
+  repeat in six further runs of each. Seeds 31-75: 44 clean, seed 63 failed the same way, with logs.
+- After the fix below, seeds 1-45, proof of faults only: 45 clean.
+
+What the chaos runs exposed, from seed 63's logs:
+A drop hit queue.fail as it landed. Its answer was lost, a reclaim fenced the retry, and the outcome
+said only LeaseLostError, losing why the attempt ended. Task state and results were correct, and no
+work was lost or doubled. The outcome now states the original failure first. Only seed 63's cause was
+observed directly. Seeds 1, 29 and 30 showed the same symptom without logs.
+
+Drops land inside real commits. Statements hit on the narrowed trigger, seeds 1-40, include inserts
+into findings, finding_evidence, verdicts, tool_executions, graph_nodes and tasks, and one COMMIT.

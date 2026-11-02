@@ -25,12 +25,14 @@ would ever finish it, so the worker stops only once the signal has landed. Until
 claiming: a refused task costs nothing, and the next refusal tries the signal again.
 
 Every worker also reads that signal, beside the run's status, before each claim and again after it.
-The orchestrator writes the signal and then waits for leases to end before it reports, so a claim is
-either one it sees and waits for, or one that reads the signal here and goes back without running.
+The orchestrator writes the signal, waits for live leases to end, and fences expired ones before it
+reports, so a claim is either one it sees and waits for, or one that reads the signal here and goes
+back without running.
 
 A refusal that is only ``BUDGET_HELD`` signals nothing and stops nothing. The money is held by calls
 in flight, which settle, or expire and stay charged. So each such refusal is followed by more room
-or by a final refusal, and a run cannot go round this forever.
+or by a final refusal, and a run cannot go round this forever. This is about the task's own calls.
+A judge's refusal reaches the agent as an undecided action, charged an attempt like any other.
 """
 
 from __future__ import annotations
@@ -162,16 +164,20 @@ def _crash_reason(error: BaseException) -> str:
 
 
 async def _protected(work: Coroutine[Any, Any, None]) -> None:
-    """Finish ``work`` even if cancelled meanwhile, then let the cancellation through.
+    """Finish ``work`` however many times this is cancelled, then let the cancellation through.
 
     Only for work that bounds its own time and contains its own errors, or this could hang.
     """
     finishing = asyncio.ensure_future(work)
-    try:
-        await asyncio.shield(finishing)
-    except asyncio.CancelledError:
-        await asyncio.gather(finishing, return_exceptions=True)
-        raise
+    cancelled: asyncio.CancelledError | None = None
+    while not finishing.done():
+        try:
+            await asyncio.shield(finishing)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled
+    finishing.result()
 
 
 def _handback_event(claimed: ClaimedTask, status: TaskStatus, reason: str) -> EventDraft | None:
@@ -358,11 +364,12 @@ class Worker:
 
     async def _confirmed(self, claimed: ClaimedTask) -> ClaimedTask | _Stop:
         """The second half of the stop handshake: see the module docstring. A claim that cannot be
-        confirmed goes back too, so it costs no attempt and does not wait out its lease.
+        confirmed goes back too, so it costs no attempt and does not wait out its lease. The same
+        goes for cancellation: nothing ran, and a last attempt must not die for waiting it out.
         """
         try:
             told = await self._told_to_stop()
-        except PhalanxError:
+        except (PhalanxError, asyncio.CancelledError):
             await _protected(self._hand_back(claimed))
             raise
         if told is None:

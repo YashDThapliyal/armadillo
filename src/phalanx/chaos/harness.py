@@ -5,8 +5,11 @@ end-to-end tests already use fits it, so a chaos run starts the same CLI, the sa
 run. What runs differently is one flag: workers start through ``phalanx.chaos.worker``.
 
 Faults come due by progress and not by the clock, so a slow machine does not move them past the end
-of the run. A kill or a drop waits for a task to be in flight, because one that lands on an idle
-swarm proves nothing. A fault still waiting when the run ends is reported as unfired, and
+of the run. A kill waits for a task to be in flight, because one that lands on an idle swarm proves
+nothing. A drop waits for more: a backend writing an agent's results, since workers spend most of
+their time waiting on the model with every connection idle. It then ends every backend in a
+statement or an open transaction, and says which and doing what. If no such moment comes by its
+deadline it raises. A fault still waiting when the run ends is reported as unfired, and
 ``chaos.evidence`` fails the run for it.
 
 Connection drops are aimed at one database, checked by name before anything else happens: the server
@@ -19,8 +22,10 @@ import asyncio
 import random
 import signal
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
@@ -38,19 +43,39 @@ from phalanx.events.schema import ChaosInjected
 _LEASED = "SELECT id, lease_owner, lease_version FROM tasks WHERE run_id = $1 AND status = 'leased'"
 _COMPLETED = "SELECT count(*) FROM tasks WHERE run_id = $1 AND status = 'completed'"
 _FINAL = "SELECT id, status, lease_version, attempts FROM tasks WHERE run_id = $1 ORDER BY id"
-_TERMINATE = """
-SELECT pid FROM (
-    SELECT pid, pg_terminate_backend(pid) AS terminated
+# One statement, so what is recorded is what was terminated. CASE fixes the order: nothing dies
+# unless a write is among the busy ones. A transaction ID means it has written. What runs all the
+# time would prove nothing, so it does not count: the orchestrator's ledger and log writes on every
+# poll, and claim polls, leases, and heartbeats. A log write at the end of a commit reads as one
+# too, which understates, and the drop waits for a better moment.
+_TERMINATE_BUSY = """
+WITH busy AS MATERIALIZED (
+    SELECT pid, state, left(regexp_replace(query, '\\s+', ' ', 'g'), $3) AS statement,
+           CASE
+             WHEN query ~* '\\mbudget_ledger\\M' THEN 'log_write'
+             WHEN query ~* '\\minsert into events\\M' THEN 'log_write'
+             WHEN query ~* 'skip locked|set\\s+status\\s*=\\s*''leased''|set\\s+lease_expires_at'
+               THEN 'lease_write'
+             WHEN backend_xid IS NOT NULL THEN 'write'
+             WHEN query !~* '\\m(insert|update|delete)\\M' OR query ~* '^\\s*select' THEN 'read'
+             ELSE 'write'
+           END AS query_class
     FROM pg_stat_activity
     WHERE datname = $1
       AND backend_type = 'client backend'
       AND pid <> pg_backend_pid()
       AND pid <> $2
-) AS attempted
-WHERE terminated
+      AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)')
+)
+SELECT pid, state, query_class, statement FROM busy
+WHERE CASE WHEN EXISTS (SELECT 1 FROM busy WHERE query_class = 'write')
+           THEN pg_terminate_backend(pid)
+           ELSE false
+      END
 ORDER BY pid
 """
 _STILL_ALIVE = "SELECT pid FROM pg_stat_activity WHERE datname = $1 AND pid = ANY($2::int[])"
+_STATEMENT_CHARS = 60
 _OWNER_PID_FROM_END = 2  # a lease owner is host-pid-uuid, and only the host can hold more dashes
 
 type Monitor = asyncpg.Connection[asyncpg.Record]
@@ -58,6 +83,10 @@ type Monitor = asyncpg.Connection[asyncpg.Record]
 
 class ChaosConfigError(PermanentError):
     """The harness was pointed somewhere it refuses to inject faults."""
+
+
+class ChaosDeadlineError(PermanentError):
+    """A fault could not find what it needs to prove anything, within its deadline."""
 
 
 class SwarmHandle(Protocol):
@@ -75,6 +104,7 @@ class SwarmHandle(Protocol):
 @dataclass(frozen=True)
 class HarnessConfig:
     poll_s: float = 0.01
+    drop_wait_s: float = 30.0
     model_delay_s: float = 0.15
     worker_hard_deadline_s: float = 120.0
     connect_timeout_s: float = 5.0
@@ -97,8 +127,30 @@ class KillRecord(Frozen):
     stranded: tuple[StrandedTask, ...]
 
 
+class QueryClass(StrEnum):
+    """What a terminated backend was doing. ``WRITE`` means an agent's results, mid-change."""
+
+    WRITE = "write"
+    LEASE_WRITE = "lease_write"
+    LOG_WRITE = "log_write"
+    READ = "read"
+
+
+class TerminatedBackend(Frozen):
+    """``statement`` is the start of its text, which holds no parameter values."""
+
+    pid: int
+    state: str
+    query_class: QueryClass
+    statement: str = ""
+
+
 class DropRecord(Frozen):
-    terminated_pids: tuple[int, ...]
+    backends: tuple[TerminatedBackend, ...]
+
+    @property
+    def terminated_pids(self) -> tuple[int, ...]:
+        return tuple(backend.pid for backend in self.backends)
 
 
 class FinalTask(Frozen):
@@ -158,6 +210,8 @@ class _Injector:
         event_backend: int,
         worker_prefix: Sequence[str],
         rng: random.Random,
+        seed: int,
+        drop_wait_s: float,
     ) -> None:
         self._swarm = swarm
         self._monitor = monitor
@@ -167,6 +221,9 @@ class _Injector:
         self._event_backend = event_backend
         self._worker_prefix = worker_prefix
         self._rng = rng
+        self._seed = seed
+        self._drop_wait_s = drop_wait_s
+        self._drop_due_since: float | None = None
 
     async def announce(self, kind: FaultKind, index: int, target: str) -> None:
         payload = ChaosInjected(kind=kind.value, target=target)
@@ -205,15 +262,46 @@ class _Injector:
         return KillRecord(pid=victim.pid, exit_code=exit_code, stranded=stranded)
 
     async def fire_drop(self, index: int) -> DropRecord | None:
-        """Every backend of this database but the harness's own, while a task is in flight."""
-        if not await self._leased():
-            return None
-        rows = await self._monitor.fetch(_TERMINATE, self._database, self._event_backend)
+        """Every busy backend of this database but the harness's own, at a moment one is writing.
+
+        An idle connection has nothing to lose, so it is left alone. If no moment like that comes,
+        the run would prove nothing about recovery, so this raises rather than waiting forever.
+        """
+        rows = (
+            await self._monitor.fetch(
+                _TERMINATE_BUSY, self._database, self._event_backend, _STATEMENT_CHARS
+            )
+            if await self._leased()
+            else ()
+        )
         if not rows:
+            self._require_drop_in_time()
             return None
-        pids = tuple(int(row["pid"]) for row in rows)
-        await self.announce(FaultKind.DROP_CONNECTIONS, index, f"{self._database} pids={pids}")
-        return DropRecord(terminated_pids=pids)
+        self._drop_due_since = None
+        backends = tuple(
+            TerminatedBackend(
+                pid=int(row["pid"]),
+                state=row["state"],
+                query_class=QueryClass(row["query_class"]),
+                statement=row["statement"],
+            )
+            for row in rows
+        )
+        record = DropRecord(backends=backends)
+        await self.announce(
+            FaultKind.DROP_CONNECTIONS, index, f"{self._database} pids={record.terminated_pids}"
+        )
+        return record
+
+    def _require_drop_in_time(self) -> None:
+        now = time.monotonic()
+        if self._drop_due_since is None:
+            self._drop_due_since = now
+        if now - self._drop_due_since >= self._drop_wait_s:
+            raise ChaosDeadlineError(
+                f"chaos seed {self._seed}: a connection drop saw no write in flight "
+                f"for {self._drop_wait_s}s"
+            )
 
     async def still_alive(self, pids: Sequence[int]) -> tuple[int, ...]:
         rows = await self._monitor.fetch(_STILL_ALIVE, self._database, list(pids))
@@ -322,6 +410,8 @@ class ChaosHarness:
                 event_backend=event_backend,
                 worker_prefix=self.worker_prefix(),
                 rng=random.Random(self._plan.seed),  # noqa: S311 - reproducibility, not security
+                seed=self._plan.seed,
+                drop_wait_s=config.drop_wait_s,
             )
             fired = await self._inject_until_over(swarm, monitor, injector)
             await swarm.wait_finished()

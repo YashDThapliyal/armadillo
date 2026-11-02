@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,9 +30,15 @@ from phalanx.chaos.evidence import (
     check_exactly_once,
     compare_runs,
     prove_faults_fired,
+    prove_writes_were_interrupted,
     verdict_message,
 )
-from phalanx.chaos.harness import ChaosConfigError, ChaosHarness, ChaosReport
+from phalanx.chaos.harness import (
+    ChaosConfigError,
+    ChaosDeadlineError,
+    ChaosHarness,
+    ChaosReport,
+)
 from phalanx.chaos.plan import ChaosPlan, read_script
 from phalanx.core.chains import ground_truth
 from phalanx.core.types import ChainStatus, RunStatus
@@ -91,22 +98,43 @@ async def _run_case(seed: int, directory: Path) -> Case:
     return Case(seed, clean, chaos, harness.report, survived)
 
 
+type CaseFor = Callable[[int], Case]
+
+
+@pytest.fixture(scope="module")
+def case_for(tmp_path_factory: pytest.TempPathFactory) -> CaseFor:
+    """Each seed runs once, whoever asks first, and a failure is remembered as one."""
+    outcomes: dict[int, Case | AssertionError] = {}
+
+    def run_seed(seed: int) -> Case | AssertionError:
+        plan = ChaosPlan.generate(seed, read_script(SCRIPT))
+        directory = tmp_path_factory.mktemp(f"chaos-{seed}")
+
+        async def bounded() -> Case:
+            async with asyncio.timeout(CASE_DEADLINE_S):
+                return await _run_case(seed, directory)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(SETTINGS, ATTEMPTS_SETTING, str(plan.task_attempts()))
+            try:
+                return asyncio.run(bounded())
+            except (AssertionError, ChaosConfigError, ChaosDeadlineError) as error:
+                return AssertionError(verdict_message(seed, [str(error)]))
+
+    def outcome(seed: int) -> Case:
+        if seed not in outcomes:
+            outcomes[seed] = run_seed(seed)
+        found = outcomes[seed]
+        if isinstance(found, AssertionError):
+            raise found
+        return found
+
+    return outcome
+
+
 @pytest.fixture(scope="module", params=_seeds(), ids=lambda seed: f"seed={seed}")
-def case(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Case:
-    seed: int = request.param
-    plan = ChaosPlan.generate(seed, read_script(SCRIPT))
-    directory = tmp_path_factory.mktemp(f"chaos-{seed}")
-
-    async def bounded() -> Case:
-        async with asyncio.timeout(CASE_DEADLINE_S):
-            return await _run_case(seed, directory)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setitem(SETTINGS, ATTEMPTS_SETTING, str(plan.task_attempts()))
-        try:
-            return asyncio.run(bounded())
-        except AssertionError as error:
-            raise AssertionError(verdict_message(seed, [str(error)])) from error
+def case(request: pytest.FixtureRequest, case_for: CaseFor) -> Case:
+    return case_for(request.param)
 
 
 def _require_none(case: Case, problems: tuple[str, ...]) -> None:
@@ -170,6 +198,12 @@ class TestEveryFaultReallyFired:
 
     def test_drops_stayed_inside_the_test_database(self, case: Case) -> None:
         assert case.bystander_survived
+
+
+def test_the_seed_set_interrupted_real_writes(case_for: CaseFor) -> None:
+    """Asked of the whole set, so it holds however many seeds this run was given."""
+    reports = tuple(case_for(seed).report for seed in _seeds())
+    assert prove_writes_were_interrupted(reports) == ()
 
 
 class TestNoWorkLostOrDuplicated:

@@ -19,6 +19,7 @@ from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.chains import find_chains
 from phalanx.core.errors import (
     DatabaseUnavailableError,
+    LeaseLostError,
     NotFoundError,
     PermanentError,
     PhalanxError,
@@ -44,6 +45,7 @@ from phalanx.core.types import (
     Finding,
     FindingId,
     FindingKind,
+    Lease,
     NodeKind,
     Reservation,
     RiskClass,
@@ -75,6 +77,7 @@ from phalanx.llm.budget import MemoryBudgetLedger
 from phalanx.llm.interface import Usage
 from phalanx.orchestrator.memory import MemoryRunStore
 from phalanx.orchestrator.orchestrator import (
+    DEFAULT_FENCE_LEASE_S,
     Orchestrator,
     OrchestratorConfig,
     OrchestratorStores,
@@ -760,10 +763,68 @@ def _violating_snapshot() -> RunSnapshot:
             EnqueuedEvent(
                 task_id="ghost-task",
                 task_type=TaskType.PROBE,
-                occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
             ),
         ),
     )
+
+
+class TestBudgetFence:
+    """On one clock and a fake queue. Postgres's locks are in the integration tests."""
+
+    class FlakyRelease(MemoryTaskQueue):
+        """Fails this many releases, each as an outage would, and works after that."""
+
+        failures = 0
+
+        async def release(self, lease: Lease) -> None:
+            if self.failures > 0:
+                self.failures -= 1
+                raise DatabaseUnavailableError("down")
+            await super().release(lease)
+
+    async def test_a_claim_that_went_quiet_is_fenced_and_its_holder_is_shut_out(
+        self, world: World
+    ) -> None:
+        orchestrator = await world.seeded()
+        held = await world.queue.claim(RUN, WORKER, lease_duration_s=LEASE_S)
+        assert held is not None
+        world.clock.advance(LEASE_S)
+        await world.spend(BUDGET_USD)()
+
+        assert await orchestrator.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+
+        task = await world.queue.get(held.task.id)
+        assert task.status is TaskStatus.PENDING
+        assert task.lease_version == held.lease.lease_version + 1
+        assert task.attempts == held.task.attempts
+        with pytest.raises(LeaseLostError):
+            await world.uow.commit(TaskCommit(lease=held.lease), max_attempts=MAX_ATTEMPTS)
+
+    async def test_a_fence_that_could_not_hand_back_expires_and_fences_again_first(
+        self, world: World
+    ) -> None:
+        flaky = self.FlakyRelease(world.state)
+        flaky.failures = 1
+        stores = replace(world.stores, queue=flaky)
+
+        async def fence_lease_expires() -> None:
+            world.clock.advance(DEFAULT_FENCE_LEASE_S)
+
+        polls = Polls([fence_lease_expires])
+        orchestrator = world.orchestrator(polls, stores=stores)
+        await orchestrator.seed_run(RUN, seed=SEED, budget_usd=BUDGET_USD)
+        await world.spend(BUDGET_USD)()
+
+        assert await orchestrator.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+
+        (task,) = world.state.tasks.values()
+        assert task.status is TaskStatus.PENDING
+        assert task.lease_version == 2, "fenced twice"
+        assert task.attempts == 1, "the release that failed charged its attempt, and only that"
+
+    def test_a_fence_lease_must_be_a_real_duration(self) -> None:
+        with pytest.raises(ValueError, match="fence_lease_s"):
+            OrchestratorConfig(poll_interval_s=1.0, max_task_attempts=1, fence_lease_s=0.0)
 
 
 class TestInvariantsAtTheEnd:
@@ -803,7 +864,6 @@ class TestInvariantsAtTheEnd:
             id="open",
             type=TaskType.PROBE,
             status=TaskStatus.PENDING,
-            updated_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
         world.facts.snapshots = [
             RunSnapshot(run_id=RUN, run_status=RunStatus.RUNNING, tasks=(open_task,))

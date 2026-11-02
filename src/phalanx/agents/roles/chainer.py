@@ -140,10 +140,6 @@ class ChainerRole:
     def system_prompt(self) -> str:
         return CHAINER_PROMPT
 
-    @property
-    def needs_every_decision(self) -> bool:
-        return False
-
     def script_key(self, task: Task) -> str:
         return SCRIPT_KEY
 

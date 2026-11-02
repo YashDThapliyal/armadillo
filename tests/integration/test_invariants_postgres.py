@@ -8,14 +8,13 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import timedelta
 
 import asyncpg
 import pytest
 
 from phalanx.core.errors import NotFoundError, PermanentError
 from phalanx.core.ids import evidence_id, finding_id
-from phalanx.core.invariants import InvariantName, check_invariants
+from phalanx.core.invariants import InvariantName, check_invariants, final_search_id
 from phalanx.core.types import FindingKind, RunId
 from phalanx.db import Database, Retrier, open_database
 from phalanx.orchestrator.invariants_postgres import PostgresSnapshotLoader
@@ -249,30 +248,28 @@ CASES: list[
 COALESCED_EVENT = '{"task_id": "coalesced", "task_type": "chain_search"}'
 
 
-async def _coalesced_announcement(conn: asyncpg.Connection, *, offset: timedelta) -> None:
-    """A completed search, and a search announced ``offset`` from its last update, with no row."""
-    await _task(conn, "cs", "chain_search")
+async def _coalesced_announcement(conn: asyncpg.Connection, *, read: tuple[str, ...]) -> None:
+    """A completed final search over ``read``, and a search announced with no row of its own."""
+    await _task(conn, final_search_id(RUN, read, 0), "chain_search")
     await conn.execute(
-        "INSERT INTO events (run_id, type, payload, occurred_at) "
-        "SELECT 'r1', 'task_enqueued', $1, updated_at + $2::interval FROM tasks WHERE id = 'cs'",
+        "INSERT INTO events (run_id, type, payload) VALUES ('r1', 'task_enqueued', $1)",
         COALESCED_EVENT,
-        offset,
     )
 
 
-async def test_a_search_finished_before_a_coalesced_announcement_does_not_cover_it(
+async def test_a_final_search_over_an_older_set_does_not_cover_a_coalesced_announcement(
     conn: asyncpg.Connection, loader: PostgresSnapshotLoader
 ) -> None:
     await seed_clean(conn)
-    await _coalesced_announcement(conn, offset=timedelta(minutes=1))
+    await _coalesced_announcement(conn, read=())
     assert await _check(loader) == {(InvariantName.FOLLOW_UPS_EXIST, ("coalesced",))}
 
 
-async def test_a_search_finished_after_a_coalesced_announcement_covers_it(
+async def test_a_final_search_over_every_finding_covers_a_coalesced_announcement(
     conn: asyncpg.Connection, loader: PostgresSnapshotLoader
 ) -> None:
     await seed_clean(conn)
-    await _coalesced_announcement(conn, offset=timedelta(minutes=-1))
+    await _coalesced_announcement(conn, read=(FINDING,))
     assert await _check(loader) == set()
 
 

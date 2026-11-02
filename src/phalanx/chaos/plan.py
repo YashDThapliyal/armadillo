@@ -10,8 +10,9 @@ Three facts about model errors decide what may be injected without changing resu
   task restarts its conversation and reaches the same position, so an error in a script alone fires
   on every attempt and dead-letters the task. ``FaultingModel`` therefore fires each one only once.
 - ``MALFORMED`` raises a ``PermanentError``, which dead-letters at once. Only transient kinds count.
-- A judge that errors makes the supervisor fail closed, and a denied action changes what is found.
-  That is correct behavior, but it is a change in results, so the judge is left alone.
+- A judge that errors makes the supervisor fail closed. Nobody decided, so the attempt retries with
+  nothing committed, and the results must still match a clean run. Every plan makes it fail once.
+  A judge request holds one user message, so only its first reply can ever be asked for.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from phalanx.llm.scripted import InjectedError, ScriptedModelClient
 type Script = Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]]
 
 TRANSIENT_ERRORS = (InjectedError.TIMEOUT, InjectedError.RATE_LIMITED, InjectedError.SERVER_ERROR)
-PROTECTED_ROLES = frozenset({ModelRole.JUDGE})
+JUDGE_POSITION = 0
 # Beyond the faults themselves: a loaded machine can let a healthy lease expire.
 ATTEMPT_MARGIN = 3
 _CLAIM_NAME_CHARS = 32
@@ -80,7 +81,7 @@ class PlanShape(Frozen):
 
     kills: int = Field(default=2, ge=0)
     drops: int = Field(default=2, ge=0)
-    model_errors: int = Field(default=3, ge=0)
+    model_errors: int = Field(default=4, ge=0)
     latest_trigger: int = Field(default=3, ge=0)
 
 
@@ -105,12 +106,9 @@ class ChaosPlan(Frozen):
                 key=lambda fault: (fault.after_completed, fault.kind.value),
             )
         )
-        replies = _faultable_replies(script)
-        if chosen.model_errors > len(replies):
-            raise ValueError(f"the script has only {len(replies)} replies that can error")
         model = tuple(
             ModelFault(role=role, key=key, position=position, error=rng.choice(TRANSIENT_ERRORS))
-            for role, key, position in rng.sample(replies, chosen.model_errors)
+            for role, key, position in _chosen_replies(rng, script, chosen.model_errors)
         )
         return cls(seed=seed, timed=timed, model=model)
 
@@ -133,16 +131,28 @@ def read_script(path: Path) -> Script:
 
 
 def _faultable_replies(script: Script) -> tuple[tuple[ModelRole, str, int], ...]:
-    """In sorted order, so the seed alone decides the sample."""
+    """Every reply a request can reach, in sorted order, so the seed alone decides the sample."""
     return tuple(
         sorted(
             (ModelRole(role), key, position)
             for role, by_key in script.items()
-            if ModelRole(role) not in PROTECTED_ROLES
             for key, replies in by_key.items()
             for position in range(len(replies))
+            if ModelRole(role) is not ModelRole.JUDGE or position == JUDGE_POSITION
         )
     )
+
+
+def _chosen_replies(
+    rng: random.Random, script: Script, count: int
+) -> tuple[tuple[ModelRole, str, int], ...]:
+    """A judge reply first, if the script has one, as a sample could leave the judge out."""
+    replies = _faultable_replies(script)
+    if count > len(replies):
+        raise ValueError(f"the script has only {len(replies)} replies that can error")
+    judged = tuple(reply for reply in replies if reply[0] is ModelRole.JUDGE)[: min(count, 1)]
+    rest = tuple(reply for reply in replies if reply not in judged)
+    return (*judged, *rng.sample(rest, count - len(judged)))
 
 
 def faulted_script(script: Script, faults: Sequence[ModelFault]) -> dict[str, Any]:

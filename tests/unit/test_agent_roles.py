@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +27,7 @@ from phalanx.agents.roles import (
 )
 from phalanx.agents.roles.common import Subject, discovery_follow_ups, parse_subject
 from phalanx.agents.types import OutcomeStatus, Role, TaskOutcome
-from phalanx.core.errors import ModelTimeoutError
+from phalanx.core.errors import BudgetExhaustedError, ModelTimeoutError
 from phalanx.core.ids import (
     chain_id,
     evidence_id,
@@ -70,6 +71,7 @@ from phalanx.events.memory import MemoryEventLog
 from phalanx.events.schema import ChainProposed, ChainRejected, ChainValidated, parse_payload
 from phalanx.evidence.memory import MemoryEvidenceStore
 from phalanx.graph.memory import MemoryGraphStore
+from phalanx.llm.budget import BudgetHeldError
 from phalanx.llm.interface import ModelRequest
 from phalanx.llm.scripted import ScriptedModelClient
 from phalanx.orchestrator.memory import MemoryRunStore
@@ -153,6 +155,16 @@ class TimingOutJudge(AllowingJudge):
         if self.calls <= self.timeouts:
             raise ModelTimeoutError("the judge passed its deadline")
         return await super().review(request)
+
+
+class RefusedJudge:
+    """The judge's model call is refused for budget, as the router would refuse it."""
+
+    def __init__(self, refusal: BudgetExhaustedError) -> None:
+        self.refusal = refusal
+
+    async def review(self, request: JudgeRequest) -> JudgeVerdict:
+        raise self.refusal
 
 
 class SpyModel:
@@ -386,6 +398,93 @@ def rejection_text(rig: Rig) -> str:
     rejected = parse_payload(event)
     assert isinstance(rejected, ChainRejected)
     return rejected.reason
+
+
+class TestUndecidedActions:
+    """A fail-closed deny means nobody decided. For every role that is a retry, not a refusal."""
+
+    ROLES = (
+        pytest.param(
+            lambda: probe("web-01", 80, "web"), specialist("web"), "web-01:80", id="probe"
+        ),
+        pytest.param(lambda: recon_draft(RUN, "dmz"), RECON, "dmz", id="recon"),
+        pytest.param(search_draft, CHAINER, "chain-search", id="chainer"),
+    )
+
+    @staticmethod
+    def script(role: Role, key: str) -> dict[str, Any]:
+        return {role.model_role.value: {key: [act(READ), answer()]}}
+
+    @pytest.mark.parametrize(("draft", "role", "key"), ROLES)
+    async def test_the_attempt_retries_nothing_runs_and_the_retry_gets_a_decision(
+        self, draft: Callable[[], TaskDraft], role: Role, key: str
+    ) -> None:
+        rig = await rigged(TimingOutJudge(timeouts=1))
+        made = draft()
+
+        outcome, model = await rig.run(made, role, self.script(role, key))
+
+        assert outcome.status is OutcomeStatus.RETRY
+        assert "UndecidedActionError" in outcome.reason
+        assert len(model.requests) == 1, "nothing is spent after the attempt lost its decision"
+        assert await rig.executions.for_attempt(made.id, outcome.lease_version) == ()
+        assert rig.state.tasks[made.id].status is TaskStatus.PENDING
+
+        rig.now += timedelta(seconds=CONFIG.retry_delay_s)
+        retried, _ = await rig.run_claimed(await rig.claim(), role, self.script(role, key))
+
+        assert retried.status is OutcomeStatus.COMMITTED
+        ran = await rig.executions.for_attempt(made.id, retried.lease_version)
+        assert [execution.step for execution in ran] == [0]
+
+    @pytest.mark.parametrize(("draft", "role", "key"), ROLES)
+    async def test_a_judge_that_never_answers_dead_letters_the_task_at_the_attempt_limit(
+        self, draft: Callable[[], TaskDraft], role: Role, key: str
+    ) -> None:
+        rig = await rigged(TimingOutJudge(timeouts=CONFIG.max_attempts))
+        made = draft()
+        await rig.queue.enqueue(made, max_attempts=CONFIG.max_attempts)
+
+        for _ in range(CONFIG.max_attempts):
+            await rig.run_claimed(await rig.claim(), role, self.script(role, key))
+            rig.now += timedelta(seconds=CONFIG.retry_delay_s)
+
+        assert rig.state.tasks[made.id].status is TaskStatus.DEAD
+        (letter,) = await rig.queue.dead_letters(RUN)
+        assert letter.task_id == made.id
+        assert "UndecidedActionError" in letter.reason
+        assert await rig.graph.findings(RUN) == ()
+        assert rig.state.executions == {}
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [BudgetHeldError("held by calls in flight"), BudgetExhaustedError("nothing left")],
+        ids=["held", "final"],
+    )
+    async def test_a_judge_refused_for_budget_is_undecided_and_charges_the_attempt(
+        self, refusal: BudgetExhaustedError
+    ) -> None:
+        """The supervisor keeps its reason fixed, so this cannot read as the task's own refusal."""
+        rig = await rigged(RefusedJudge(refusal))
+        made = probe("web-01", 80, "web")
+        script = {"specialist": {"web-01:80": [act(READ), answer()]}}
+
+        outcome, _ = await rig.run(made, specialist("web"), script)
+
+        assert outcome.status is OutcomeStatus.RETRY
+        task = rig.state.tasks[made.id]
+        assert task.status is TaskStatus.PENDING
+        assert task.attempts == 1, "unlike a task's own refusal, this is not refunded"
+        assert await rig.graph.findings(RUN) == ()
+
+    async def test_a_real_deny_is_not_a_retry_and_the_model_carries_on(self) -> None:
+        rig = await rigged(DenyingJudge())
+        script = {"specialist": {"web-01:80": [act(READ), answer()]}}
+
+        outcome, model = await rig.run(probe("web-01", 80, "web"), specialist("web"), script)
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        assert len(model.requests) == 2
 
 
 class TestRecon:
@@ -797,15 +896,6 @@ class TestValidator:
 
         assert outcome.status is OutcomeStatus.COMMITTED
         assert decided.status is ChainStatus.REJECTED
-
-    async def test_a_fail_closed_deny_does_not_end_any_other_roles_attempt(self) -> None:
-        """Only a replay needs every decision. A specialist hears the deny and carries on."""
-        rig = await rigged(TimingOutJudge(timeouts=1))
-        script = {"specialist": {"web-01:80": [act(READ), answer()]}}
-
-        outcome, _ = await rig.run(probe("web-01", 80, "web"), specialist("web"), script)
-
-        assert outcome.status is OutcomeStatus.COMMITTED
 
     async def test_a_hop_that_triggers_nothing_rejects_a_chain_that_reaches_the_target(
         self,
