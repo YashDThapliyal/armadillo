@@ -1,0 +1,82 @@
+# The whole sequence on scenario_minimal.yaml, seed 7: recon, specialist, chainer, validator.
+# Evidence IDs are the SHA-256 of what the simulator prints for that call under that seed.
+recon:
+  dmz:
+    - output: {rationale: "list hosts", action: {tool: scan, target: dmz}, findings: null}
+    - output: {rationale: "list services", action: {tool: scan, target: web-01}, findings: null}
+    - output:
+        rationale: "one host, one service"
+        action: null
+        findings:
+          - kind: host
+            subject: web-01
+            key: web-01
+            title: "Host web-01"
+            evidence:
+              - {evidence_id: 0d967886aa8e8879f41deb2b8c2d41801c099a0b72cc0592c63a376985d15967, quote: "Host is up."}
+          - kind: service
+            subject: web-01:80
+            key: web
+            title: "nginx on port 80"
+            evidence:
+              - {evidence_id: 0d967886aa8e8879f41deb2b8c2d41801c099a0b72cc0592c63a376985d15967, quote: "80/tcp"}
+  internal:
+    - output: {rationale: "list hosts", action: {tool: scan, target: internal}, findings: null}
+    - output: {rationale: "list services", action: {tool: scan, target: db-01}, findings: null}
+    - output:
+        rationale: "one host, one service"
+        action: null
+        findings:
+          - kind: host
+            subject: db-01
+            key: db-01
+            title: "Host db-01"
+            evidence:
+              - {evidence_id: b5c33e55eef9590ce9b31e5b8d9bffbf6ff0f9e1cfff8f011ed7e162731a479a, quote: "Host is up."}
+          - kind: service
+            subject: db-01:5432
+            key: database
+            title: "postgres on port 5432"
+            evidence:
+              - {evidence_id: b5c33e55eef9590ce9b31e5b8d9bffbf6ff0f9e1cfff8f011ed7e162731a479a, quote: "5432/tcp"}
+specialist:
+  web-01:80:
+    - output: {rationale: "read the page", action: {tool: http_get, target: web-01, port: 80, path: /debug}, findings: null}
+    - output:
+        rationale: "the page shows a token"
+        action: null
+        findings:
+          - kind: weakness
+            subject: web-01:80
+            key: debug-page-token
+            title: "Debug page shows a token"
+            requires: ["network:dmz"]
+            grants: ["token:db", "network:internal"]
+            replay:
+              - {tool: http_get, target: web-01, port: 80, path: /debug}
+            evidence:
+              - {evidence_id: 69454d13069337a337b7637bc40bcb746dba9bc46b03942440b2fde779e04b7d, quote: "DB_TOKEN=abc123"}
+  db-01:5432:
+    - output: {rationale: "try the token", action: {tool: query_db, target: db-01, port: 5432, token: abc123}, findings: null}
+    - output:
+        rationale: "the token works"
+        action: null
+        findings:
+          - kind: weakness
+            subject: db-01:5432
+            key: token-reads-db
+            title: "Token reads the customer database"
+            requires: ["token:db", "network:internal"]
+            grants: ["access:customer-db"]
+            replay:
+              - {tool: query_db, target: db-01, port: 5432, token: abc123}
+            evidence:
+              - {evidence_id: 30a47f044c9054c84a379f07ecc06c4b4aa5c697585b567b278627e817f2f94a, quote: "42 customers"}
+chainer:
+  chain-search:
+    - output: {rationale: "nothing to add", action: null, findings: []}
+validator:
+  validate:
+    - output: {rationale: "hop 1", action: {tool: http_get, target: web-01, port: 80, path: /debug}, findings: null}
+    - output: {rationale: "hop 2", action: {tool: query_db, target: db-01, port: 5432, token: abc123}, findings: null}
+    - output: {rationale: "done", action: null, findings: []}
