@@ -14,9 +14,9 @@ from test_llm_router_support import (
     server_error,
 )
 
+from phalanx.llm.breaker import CircuitBreaker, CircuitBreakerConfig
 from phalanx.llm.interface import BudgetLedger, Provider, Usage
 from phalanx.llm.ratelimit import TokenBucket
-from phalanx.llm.router import CircuitBreakerConfig, _CircuitBreaker
 
 STORM = 20
 # Real seconds a test may take before a call stuck in the queue counts as a failure.
@@ -46,7 +46,7 @@ def primary_bucket(rig: Rig) -> TokenBucket:
     return rig.client._shared.buckets[Provider.ANTHROPIC]
 
 
-def primary_breaker(rig: Rig) -> _CircuitBreaker:
+def primary_breaker(rig: Rig) -> CircuitBreaker:
     return rig.client._shared.breakers[Provider.ANTHROPIC]
 
 
@@ -169,7 +169,7 @@ async def test_a_slow_settle_does_not_delay_the_block(failure: Exception, thresh
 
 def test_only_the_current_probe_may_send_after_a_circuit_opens() -> None:
     time = FakeTime()
-    breaker = _CircuitBreaker(
+    breaker = CircuitBreaker(
         CircuitBreakerConfig(failure_threshold=1, cooldown_s=COOLDOWN_S), time.clock
     )
     stale = breaker.enter()
@@ -193,7 +193,7 @@ def test_only_the_current_probe_may_send_after_a_circuit_opens() -> None:
 
 def test_a_probes_late_abandon_cannot_reopen_a_circuit_it_already_closed() -> None:
     time = FakeTime()
-    breaker = _CircuitBreaker(
+    breaker = CircuitBreaker(
         CircuitBreakerConfig(failure_threshold=1, cooldown_s=COOLDOWN_S), time.clock
     )
     failing = breaker.enter()
