@@ -170,7 +170,7 @@ Findings: critical 0, major 4, minor 0.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `orchestrator.py`: a slow fence sweep can reclaim its own tasks and bury them | Fix dispatched: abandon and release a sweep nearing its lease, and dedupe held tasks. |
-| Major | `loop.py`: a judge budget hold charges attempts, so scheduling can lose work | Fix dispatched: the action stays blocked, and the task waits without penalty as with its own budget hold. |
-| Major | `invariants.py`: a stopped run excuses searches with no row at all | Fix dispatched: a stopped run still needs a chain search row. |
-| Major | `chaos/harness.py`: a sampled backend may have committed before termination, so evidence does not prove an interruption | Disagree that this is major. Justification: exact proof of write recovery comes from the deterministic integration tests that park a writer inside its transaction and kill it. Chaos adds randomized timing, and the only overclaim is the name and wording. Fix dispatched: rename the evidence to say the drop targeted in-flight writes. |
+| Major | `orchestrator.py`: a slow fence sweep can reclaim its own tasks and bury them | Fixed. A sweep starts no claim after half its lease and releases what it holds, and held tasks are keyed by ID. The reproduction loses no attempts. |
+| Major | `loop.py`: a judge budget hold charges attempts, so scheduling can lose work | Fixed. New rule `supervisor.budget_held`: the action stays blocked and the task waits with no attempt charged. Termination shown on real Postgres, since a held reservation settles or expires. A final refusal uses `supervisor.budget_spent` and stops the run. |
+| Major | `invariants.py`: a stopped run excuses searches with no row at all | Fixed. A stopped run with an announced search and no chain search row is a violation. |
+| Major | `chaos/harness.py`: a sampled backend may have committed before termination, so evidence does not prove an interruption | Disagree that this is major. Justification: exact proof of write recovery comes from the deterministic integration tests that park a writer inside its transaction and kill it. Chaos adds randomized timing, and the only overclaim is the name and wording. Renamed to `prove_drops_targeted_in_flight_writes`, and the docstring names the deterministic kill tests. |
