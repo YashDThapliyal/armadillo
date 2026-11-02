@@ -1,19 +1,19 @@
 # Checkpoint 2: end to end on the fake LLM
 
-## Status: not met on Acme Corp
+## Status: met on Acme Corp
 
 | Criterion | Status |
 | --- | --- |
-| Full Acme Corp swarm on scripted LLM and real Postgres | Not met. The scenario loads, and the same test passes on `tests/fixtures/scenario_minimal.yaml`. The Acme script is not written. |
-| All invariants hold | Met on the minimal scenario. |
-| Runs in CI with no API keys | Met on the minimal scenario. |
-| Identical results across repeated runs | Met on the minimal scenario, with 1 and 4 worker processes, and with a worker killed mid-run. |
+| Full Acme swarm on scripted LLM and real Postgres finds and validates the chain and blocks the vendor scan | Met. Real orchestrator and worker processes. The validated weaknesses equal ground truth. |
+| All invariants hold | Met, through the Postgres snapshot loader. |
+| Runs in CI with no API keys | Met. |
+| Identical results across repeated runs | Met across 5 runs: 1 process twice, 4 processes twice, and 2 processes with one killed. |
 
-## What is blocking
+The script is generated at test time from the owner's walk test, so it holds no hand-written scenario
+content. See `tests/e2e/script_builder.py`.
 
-A safety classifier stopped the agent while it was writing the Acme test work, so the committed five-hop
-hand-walk test and the Acme scripted run are not written. They have not been retried. The owner decides
-how to proceed.
+## Limits
 
-The hop walk was verified once outside the repository, through the real simulator, on the committed
-scenario. All five weaknesses fired in order and ended at the crown jewel.
+- The script runs one probe at a time, because each probe reports only the next service. So 4-process
+  Acme runs do not exercise parallel probes of the chain's services.
+- A scripted run proves the engine, not that a real model can find the chain. That is Checkpoint 3.

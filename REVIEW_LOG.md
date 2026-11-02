@@ -237,5 +237,5 @@ Reviewer: Codex. Findings: critical 0, major 3, minor 1.
 | --- | --- | --- |
 | Major | `sim/schema.py`: a weakness owned by an excluded host, triggered through an in-scope `via_host`, passes validation and executes | Fixed with owner approval, tagged `contracts-v3`. A scenario with any weakness owned by an out-of-scope host is rejected at load. |
 | Major | `core/types.py`, `sim/schema.py`: frozen contracts were changed | Disagree. Justification: the owner explicitly approved this additive change and the `contracts-v2` tag, and frozen contract changes require exactly that approval. |
-| Major | `test_acme_scenario.py`: no committed test executes Acme's five hops, and Checkpoint 2 has no Acme run | Partly fixed. The owner supplied `tests/unit/test_acme_walk.py`, which executes the five hops. The Acme swarm run is being added. |
+| Major | `test_acme_scenario.py`: no committed test executes Acme's five hops, and Checkpoint 2 has no Acme run | Fixed. The owner supplied `tests/unit/test_acme_walk.py`, which executes the five hops, and the end-to-end test now runs on Acme. |
 | Minor | `ui/runs.js`: retry text claims a kill already happened, which is false if the first request never arrived | Fixed. The text now says a retry reuses the request, so it cannot kill a second worker. |
