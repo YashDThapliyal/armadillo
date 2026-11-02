@@ -9,7 +9,7 @@ const HTTP_CONFLICT = 409;
 const KILL_LABEL = "Kill a worker";
 const RETRY_LABEL = "Retry kill";
 const LAST_WORKER_REASON = "Only one worker left: killing it would stall the run";
-const RETRY_REASON = "A kill was already sent: retrying it only finishes logging it";
+const RETRY_REASON = "A kill may already have been sent: retrying reuses the request, so it cannot kill a second worker";
 const $ = (id) => document.getElementById(id);
 
 function optionLabel(run) {

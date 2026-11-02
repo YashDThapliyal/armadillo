@@ -228,3 +228,14 @@ Reviewer: Codex. Findings: critical 0, major 1, minor 0.
 | Major | `api/launcher.py`: the final last-worker guard reads cached process state, so a worker that just died can still count as alive | Disagree that this needs more code. Justification: this narrows the residual accepted in round 3. It affects only the local demo kill button, needs a worker to die on its own in the instant before a human-triggered kill, and the worst case is a stalled run ended by its deadline, with no results lost and invariants intact. Closing it fully means supervising and replacing workers, which is out of scope for a demo control. |
 
 No critical or major finding is open without a fix or a written justification.
+
+## Checkpoint 2 round 1: contracts-v2, Acme load, kill button
+
+Reviewer: Codex. Findings: critical 0, major 3, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `sim/schema.py`: a weakness owned by an excluded host, triggered through an in-scope `via_host`, passes validation and executes | Open, awaiting the owner. The fix is a validator rejecting `via_host` on a weakness whose `host_id` is out of scope, which changes a frozen contract. Acme is not affected, because its database is in scope. |
+| Major | `core/types.py`, `sim/schema.py`: frozen contracts were changed | Disagree. Justification: the owner explicitly approved this additive change and the `contracts-v2` tag, and frozen contract changes require exactly that approval. |
+| Major | `test_acme_scenario.py`: no committed test executes Acme's five hops, and Checkpoint 2 has no Acme run | Open. A safety classifier stopped the agent writing this work, and it has not been retried. The owner decides how to proceed. The walk was verified once outside the repository. |
+| Minor | `ui/runs.js`: retry text claims a kill already happened, which is false if the first request never arrived | Fixed. The text now says a retry reuses the request, so it cannot kill a second worker. |
