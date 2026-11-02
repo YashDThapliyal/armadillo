@@ -101,3 +101,13 @@ Findings: critical 0, major 4, minor 1.
 | Major | `llm/client.py`: HTTP calls have inactivity timeouts but no total deadline | Fixed. Each attempt runs under a total `asyncio.timeout`, and expiry is charged in full as an unknown outcome. |
 | Major | `core/chains.py`: returns only irredundant chains in one canonical order, not every valid sequence | Disagree. Justification: this is a deliberate definition, documented in the module. Padding a chain with unrelated steps or reordering independent steps does not describe a different attack path. Counting them would make enumeration explode and would make the recall metric meaningless. `is_valid_chain` answers the broader question for any given sequence. |
 | Minor | `uow/memory.py`: the fake accepts one ID for two identities, which Postgres rejects | Fixed, with a contract test for nodes, edges, and findings. |
+
+## Phase 1 round 2 (fix diff)
+
+Findings: critical 0, major 2, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `llm/router.py`, `ratelimit.py`: a restarted worker gets a full bucket, so crashes bypass the limit | Fix dispatched: buckets start empty and earn tokens at the configured rate. |
+| Major | `llm/router.py`: reservation omits text the adapter adds, and overhead settings accept zero | Fix dispatched: reserve from the serialized request body, with a positive framing margin. Residual, stated plainly: providers do not publish exact framing, so this is a conservative margin and not a proof. |
+| Minor | `test_llm_router_bounds.py`: billing in the test copies the reservation formula | Fix dispatched: billing computed from the request body the mock transport receives. |
