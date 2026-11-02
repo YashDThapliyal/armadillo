@@ -174,3 +174,12 @@ Findings: critical 0, major 4, minor 0.
 | Major | `loop.py`: a judge budget hold charges attempts, so scheduling can lose work | Fixed. New rule `supervisor.budget_held`: the action stays blocked and the task waits with no attempt charged. Termination shown on real Postgres, since a held reservation settles or expires. A final refusal uses `supervisor.budget_spent` and stops the run. |
 | Major | `invariants.py`: a stopped run excuses searches with no row at all | Fixed. A stopped run with an announced search and no chain search row is a violation. |
 | Major | `chaos/harness.py`: a sampled backend may have committed before termination, so evidence does not prove an interruption | Disagree that this is major. Justification: exact proof of write recovery comes from the deterministic integration tests that park a writer inside its transaction and kill it. Chaos adds randomized timing, and the only overclaim is the name and wording. Renamed to `prove_drops_targeted_in_flight_writes`, and the docstring names the deterministic kill tests. |
+
+## Phase 2 round 4 (fix diff)
+
+Findings: critical 0, major 2, minor 0.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `orchestrator.py`: a fence sweep restarts from the start, so a slow store can livelock budget shutdown | Fix dispatched: each failed sweep doubles its lease and time limit, which guarantees it finishes. |
+| Major | `invariants.py`: in a stopped run, any chain search excuses every missing search follow-up | Disagree. Justification: the frozen schema does not record which search absorbed which trigger, so this cannot be fully proven in a stopped run. Stopped runs also make no coverage claim, and completed runs are held to the exact final search. A lost non-search follow-up is flagged in every status. The docstring will state this limit. Recording the relationship is a contract change for the owner to consider. |
