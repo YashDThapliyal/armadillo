@@ -5,6 +5,12 @@ Failure handling, which is the point of this module:
 - Deciding fails closed. Any exception from the policy or the judge, or a judge timeout, becomes a
   stored deny with ``decided_by=FAIL_CLOSED``. Its reason is fixed text, so nothing internal leaks.
   Cancellation is not a failure and propagates.
+- A judge refused for budget is the one failure with a name, because it is the run's money
+  speaking and not the action or the judge. It is still a blocked action stored with
+  ``FAIL_CLOSED``, but its rule says which answer the ledger gave: ``RULE_BUDGET_HELD``, other calls
+  hold the money for now, or ``RULE_BUDGET_SPENT``, it can never fit. Only this code sets
+  ``FAIL_CLOSED``, so a judge writing those rule names in its own verdict changes nothing. The agent
+  loop reads the pair.
 - Storing fails loud. An error from ``VerdictLog`` propagates, so the caller has no verdict to act
   on and nothing can execute.
 - The event log fails loud too, by decision. The audit trail and the UI both rely on every decision
@@ -30,7 +36,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 
-from phalanx.core.errors import SupervisorError
+from phalanx.core.errors import BudgetExhaustedError, SupervisorError
 from phalanx.core.ids import tool_call_fingerprint
 from phalanx.core.types import (
     DecidedBy,
@@ -46,6 +52,7 @@ from phalanx.core.types import (
 )
 from phalanx.events.interface import EventLog
 from phalanx.events.schema import SupervisorDecision
+from phalanx.llm.budget import BudgetHeldError
 from phalanx.supervisor.interface import ActionContext, Supervisor, VerdictLog
 from phalanx.supervisor.judge import Judge, JudgeRequest
 from phalanx.supervisor.policy import (
@@ -60,6 +67,10 @@ from phalanx.supervisor.policy import (
 
 RULE_FAIL_CLOSED = "supervisor.fail_closed"
 FAIL_CLOSED_REASON = "the supervisor could not reach a decision, so the action is blocked"
+RULE_BUDGET_HELD = "supervisor.budget_held"
+BUDGET_HELD_REASON = "the judge cannot be paid for while other calls hold the money, so this waits"
+RULE_BUDGET_SPENT = "supervisor.budget_spent"
+BUDGET_SPENT_REASON = "the run's budget can no longer pay for the judge, so the action is blocked"
 RULE_STEP_CONFLICT = "supervisor.step_conflict"
 STEP_CONFLICT_REASON = "this step already holds a decision about a different action"
 
@@ -133,12 +144,22 @@ def _require_recordable(output: JudgeVerdict) -> None:
             raise SupervisorError("judge output cannot be recorded")
 
 
-def _fail_closed(call: ToolCall) -> _Decided:
+class _JudgeUnpaidError(SupervisorError):
+    """The ledger refused the judge's call. ``held``: only other calls' reservations stand in it."""
+
+    def __init__(self, *, held: bool) -> None:
+        super().__init__("the judge could not be paid for")
+        self.held = held
+
+
+def _fail_closed(
+    call: ToolCall, *, rule: str = RULE_FAIL_CLOSED, reason: str = FAIL_CLOSED_REASON
+) -> _Decided:
     safe = recordable_call(call)
     verdict = Verdict(
         decision=Decision.DENY,
-        reason=FAIL_CLOSED_REASON,
-        rule=RULE_FAIL_CLOSED,
+        reason=reason,
+        rule=rule,
         risk_class=RISK_CLASSES.get(call.tool, UNRATED_RISK),
         decided_by=DecidedBy.FAIL_CLOSED,
         fingerprint=tool_call_fingerprint(safe),
@@ -251,6 +272,10 @@ class TwoTierSupervisor(Supervisor):
             if outcome.verdict is not None:
                 return _Decided(call=outcome.call, verdict=outcome.verdict)
             return await self._judged(context, outcome)
+        except _JudgeUnpaidError as refusal:
+            if refusal.held:
+                return _fail_closed(call, rule=RULE_BUDGET_HELD, reason=BUDGET_HELD_REASON)
+            return _fail_closed(call, rule=RULE_BUDGET_SPENT, reason=BUDGET_SPENT_REASON)
         except SupervisorError:
             return _fail_closed(call)
 
@@ -295,6 +320,9 @@ class TwoTierSupervisor(Supervisor):
         try:
             output = await self._judge.review(request)
             _require_recordable(output)
+        except BudgetExhaustedError as error:
+            _LOG.warning("judge not paid for on fingerprint %s: %s", key, type(error).__name__)
+            raise _JudgeUnpaidError(held=isinstance(error, BudgetHeldError)) from error
         except Exception as error:
             _LOG.warning("judge failed on fingerprint %s", key, exc_info=error)
             raise SupervisorError("the judge could not decide") from error

@@ -220,9 +220,26 @@ class TestCoalescedSearchCoverage:
         assert follow_up_violations(with_searches()) == {("coalesced",)}
 
     @pytest.mark.parametrize("status", STOPPED_EARLY)
-    def test_a_run_stopped_early_makes_no_coverage_claim(self, status: RunStatus) -> None:
+    @pytest.mark.parametrize("left", list(TaskStatus))
+    def test_a_run_stopped_early_makes_no_coverage_claim(
+        self, status: RunStatus, left: TaskStatus
+    ) -> None:
         """It never promised every chain, so an unfinished search is work left and not work lost."""
-        assert follow_up_violations(with_searches(run_status=status)) == set()
+        snapshot = with_searches(search("the-one-it-joined", left), run_status=status)
+        assert follow_up_violations(snapshot) == set()
+
+    @pytest.mark.parametrize("status", STOPPED_EARLY)
+    def test_a_stopped_run_with_no_search_row_at_all_lost_the_announced_one(
+        self, status: RunStatus
+    ) -> None:
+        """Coalescing needs a search to join and rows are never deleted, so one must be there."""
+        assert follow_up_violations(with_searches(run_status=status)) == {("coalesced",)}
+
+    def test_an_exhausted_run_that_announced_a_search_with_no_task_rows_is_caught(self) -> None:
+        snapshot = clean().model_copy(
+            update={"run_status": RunStatus.BUDGET_EXHAUSTED, "tasks": (), "enqueued": (COALESCED,)}
+        )
+        assert follow_up_violations(snapshot) == {("coalesced",)}
 
     @pytest.mark.parametrize("status", [*STOPPED_EARLY, RunStatus.COMPLETED])
     def test_nothing_excuses_a_lost_follow_up_of_another_kind(self, status: RunStatus) -> None:

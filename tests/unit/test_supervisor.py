@@ -43,6 +43,7 @@ from phalanx.core.types import (
 )
 from phalanx.events.memory import MemoryEventLog
 from phalanx.events.schema import SupervisorDecision, parse_payload
+from phalanx.llm.budget import BudgetHeldError
 from phalanx.llm.client import ModelRefusedError
 from phalanx.llm.interface import Provider, Usage
 from phalanx.orchestrator.memory import MemoryRunStore
@@ -53,7 +54,11 @@ from phalanx.supervisor.judge import JudgeRequest
 from phalanx.supervisor.memory import MemoryVerdictLog
 from phalanx.supervisor.policy import RISK_CLASSES, RULE_EXCLUDED_HOST, ScopePolicy
 from phalanx.supervisor.supervisor import (
+    BUDGET_HELD_REASON,
+    BUDGET_SPENT_REASON,
     FAIL_CLOSED_REASON,
+    RULE_BUDGET_HELD,
+    RULE_BUDGET_SPENT,
     RULE_FAIL_CLOSED,
     RULE_STEP_CONFLICT,
     SupervisorMetrics,
@@ -318,7 +323,6 @@ class TestFailClosed:
             TimeoutError(INTERNAL_DETAIL),
             TransientError(INTERNAL_DETAIL),
             ModelServerError(INTERNAL_DETAIL),
-            BudgetExhaustedError(INTERNAL_DETAIL),
             MalformedModelOutputError(INTERNAL_DETAIL),
             ModelRequestError(INTERNAL_DETAIL),
             ModelRefusedError(
@@ -367,6 +371,44 @@ class TestFailClosed:
         assert verdict.risk_class is RISK_CLASSES[ROUTINE.tool]
         assert await rig.verdicts.stored(verdict_id) == verdict
         assert rig.judge.requests == []
+
+    @pytest.mark.parametrize(
+        ("refusal", "rule", "reason"),
+        [
+            (BudgetHeldError(INTERNAL_DETAIL), RULE_BUDGET_HELD, BUDGET_HELD_REASON),
+            (BudgetExhaustedError(INTERNAL_DETAIL), RULE_BUDGET_SPENT, BUDGET_SPENT_REASON),
+        ],
+        ids=["held", "final"],
+    )
+    async def test_a_judge_refused_for_budget_is_a_deny_named_for_what_it_was(
+        self, make_rig: MakeRig, refusal: Exception, rule: str, reason: str
+    ) -> None:
+        """Still blocked and recorded as fail closed. Only the budget's two answers are named."""
+        rig = await make_rig(refusal)
+        verdict_id, verdict = await rig.supervisor.evaluate(rig.context(), FLAGGED)
+        assert verdict.decision is Decision.DENY
+        assert verdict.decided_by is DecidedBy.FAIL_CLOSED
+        assert (verdict.rule, verdict.reason) == (rule, reason)
+        assert INTERNAL_DETAIL not in verdict.model_dump_json()
+        assert await rig.verdicts.stored(verdict_id) == verdict
+        assert rig.supervisor.metrics.fail_closed == 1
+
+    async def test_a_refusal_is_shared_by_every_waiter_and_a_later_call_can_succeed(
+        self, make_rig: MakeRig
+    ) -> None:
+        rig = await make_rig(BudgetHeldError(INTERNAL_DETAIL), ALLOW)
+        rig.judge.gate = asyncio.Event()
+        waiting = [
+            asyncio.create_task(rig.supervisor.evaluate(rig.context(step=step), FLAGGED))
+            for step in range(CONCURRENT)
+        ]
+        await rig.judge.entered.wait()
+        rig.judge.gate.set()
+        results = await asyncio.gather(*waiting)
+        assert {verdict.rule for _, verdict in results} == {RULE_BUDGET_HELD}
+        assert len(rig.judge.requests) == 1
+        _, later = await rig.supervisor.evaluate(rig.context(step=CONCURRENT), FLAGGED)
+        assert later.decision is Decision.ALLOW
 
     async def test_a_fail_closed_deny_is_not_cached_and_a_later_retry_can_succeed(
         self, make_rig: MakeRig

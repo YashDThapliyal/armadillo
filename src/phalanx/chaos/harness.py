@@ -12,6 +12,10 @@ statement or an open transaction, and says which and doing what. If no such mome
 deadline it raises. A fault still waiting when the run ends is reported as unfired, and
 ``chaos.evidence`` fails the run for it.
 
+A drop targets backends observed in a write, which does not prove it cut one off: a sampled backend
+may commit before its termination lands. ``chaos.evidence.prove_drops_targeted_in_flight_writes``
+says only what is known, and names the deterministic tests that hold the proof of write recovery.
+
 Connection drops are aimed at one database, checked by name before anything else happens: the server
 is shared, and other people's backends are not this harness's to terminate.
 """
@@ -47,7 +51,8 @@ _FINAL = "SELECT id, status, lease_version, attempts FROM tasks WHERE run_id = $
 # unless a write is among the busy ones. A transaction ID means it has written. What runs all the
 # time would prove nothing, so it does not count: the orchestrator's ledger and log writes on every
 # poll, and claim polls, leases, and heartbeats. A log write at the end of a commit reads as one
-# too, which understates, and the drop waits for a better moment.
+# too, which understates, and the drop waits for a better moment. What this reads is a sample, so a
+# backend classed as a write may finish it before its termination lands.
 _TERMINATE_BUSY = """
 WITH busy AS MATERIALIZED (
     SELECT pid, state, left(regexp_replace(query, '\\s+', ' ', 'g'), $3) AS statement,

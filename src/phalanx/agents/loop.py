@@ -20,6 +20,14 @@ charges an attempt, and ``release`` refunds but cannot delay, so the wait comes 
 lease held and the heartbeat running, and the release after it. Waiting holds a slot, which is the
 backpressure wanted while money is short, and no reservation, so it cannot keep the money held.
 
+A judge's refusal is the same refusal, so it gets the same outcome: the supervisor marks its deny
+with the ledger's answer, and that deny is raised here as that answer. Waiting cannot go on forever.
+A reservation is one model call that waits on nothing else, under a deadline, so no two calls can
+hold money while waiting for each other. Each settles, which frees the money, or its worker died
+and it expires, which charges it. What did not fit beside it then can never fit, so the next
+refusal is final, the plain ``BudgetExhaustedError``, and that ends the run. Each retry's model
+calls spend too, which only brings that sooner.
+
 Each model step is logged as it happens, outside the commit, since the commit may never come. The
 log is only a view of the run, so its failure is reported and the task carries on. The summary is a
 model's words: it is reduced to one printable line here, and the UI renders it as text.
@@ -83,6 +91,7 @@ from phalanx.core.types import (
     TaskId,
     TaskType,
     ValidatePayload,
+    Verdict,
 )
 from phalanx.events.interface import EventLog
 from phalanx.events.schema import AgentStep as AgentStepped
@@ -100,6 +109,7 @@ from phalanx.llm.client import ModelRefusedError
 from phalanx.llm.interface import Message, ModelClient, ModelRequest
 from phalanx.queue.interface import TaskQueue
 from phalanx.supervisor.interface import ActionContext, ExecutionLog, ToolGate
+from phalanx.supervisor.supervisor import RULE_BUDGET_HELD, RULE_BUDGET_SPENT
 from phalanx.uow.interface import CommitResult, TaskCommit, UnitOfWork
 
 __all__ = ["AgentDeps", "LoopConfig", "run_task"]
@@ -136,9 +146,7 @@ class UndecidedActionError(TransientError):
     with nothing committed, and is transient: the queue tries again under its attempt limit, a new
     lease asks for a new decision, and past the limit the task is a dead letter the report shows.
 
-    That includes a judge whose call was refused for budget, even if only held. The judge's own
-    refusal reaches here as an undecided action and charges an attempt, unlike the task's own
-    ``BudgetHeldError``, which refunds one: the supervisor must not say why it could not decide.
+    A judge refused for budget is not this. See ``_require_decision``.
     """
 
 
@@ -389,8 +397,7 @@ async def _reason_and_act(
                 raise StepBudgetExceededError(f"used all {config.max_steps} tool steps")
             action = _action_context(claimed, role, steps, reply.rationale)
             gated = await deps.gate.run(action, reply.action)
-            if gated.verdict.decided_by is DecidedBy.FAIL_CLOSED:
-                raise UndecidedActionError(f"no decision at step {steps}: {gated.verdict.reason}")
+            _require_decision(gated.verdict, steps)
             steps += 1
             answer = _render_outcome(gated, config.max_steps - steps)
         else:
@@ -404,6 +411,22 @@ async def _reason_and_act(
             answer = _render_rejection(problems)
         transcript = (*transcript, said, Message(role="user", content=answer))
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _require_decision(verdict: Verdict, step: int) -> None:
+    """Raises unless someone decided. Only ``FAIL_CLOSED`` makes the rule the supervisor's own.
+
+    A judge refused for budget raises what the ledger said, so the attempt is handed back unpaid
+    like any other refusal: nothing about the task was wrong, so charging an attempt would be too.
+    """
+    if verdict.decided_by is not DecidedBy.FAIL_CLOSED:
+        return
+    note = f"no decision at step {step}: {verdict.reason}"
+    if verdict.rule == RULE_BUDGET_HELD:
+        raise BudgetHeldError(note)
+    if verdict.rule == RULE_BUDGET_SPENT:
+        raise BudgetExhaustedError(note)
+    raise UndecidedActionError(note)
 
 
 def _step_summary(rationale: str) -> str:

@@ -195,13 +195,21 @@ def _final_search_covers_the_run(snapshot: RunSnapshot) -> bool:
     )
 
 
+def _missing_searches_are_excused(snapshot: RunSnapshot) -> bool:
+    if snapshot.run_status is RunStatus.COMPLETED:
+        return _final_search_covers_the_run(snapshot)
+    return any(t.type is TaskType.CHAIN_SEARCH for t in snapshot.tasks)
+
+
 def check_follow_ups_exist(snapshot: RunSnapshot) -> tuple[Violation, ...]:
     """Every announced task has a row. Only a chain search may go without one, having coalesced.
 
     A completed run claims every finding was searched, so its missing search needs the proof above.
     A run that stopped early makes no such claim: what a missing search would have found is work
-    left undone, like its pending tasks, and is excused without proof. No other kind of task is ever
-    excused, in any run, since a follow-up that is not a search cannot coalesce and is simply lost.
+    left undone, like its pending tasks. But coalescing needs a search to join, and task rows are
+    never deleted, so a stopped run with no search row in any status lost what it announced. No
+    other kind of task is ever excused, in any run, since a follow-up that is not a search cannot
+    coalesce and is simply lost.
     """
     have = {t.id for t in snapshot.tasks}
     lost = {e.task_id for e in snapshot.enqueued if e.task_id not in have}
@@ -210,8 +218,7 @@ def check_follow_ups_exist(snapshot: RunSnapshot) -> tuple[Violation, ...]:
         for e in snapshot.enqueued
         if e.task_id in lost and e.task_type is TaskType.CHAIN_SEARCH
     }
-    claims_coverage = snapshot.run_status is RunStatus.COMPLETED
-    excused = searches if not claims_coverage or _final_search_covers_the_run(snapshot) else set()
+    excused = searches if _missing_searches_are_excused(snapshot) else set()
     return _violation(
         InvariantName.FOLLOW_UPS_EXIST,
         lost - excused,

@@ -13,8 +13,8 @@ import pytest
 from phalanx.chaos.evidence import (
     check_exactly_once,
     compare_runs,
+    prove_drops_targeted_in_flight_writes,
     prove_faults_fired,
-    prove_writes_were_interrupted,
     verdict_message,
 )
 from phalanx.chaos.harness import (
@@ -201,7 +201,7 @@ class TestProveFaultsFired:
                 },
                 "idle backend",
             ),
-            ({"drops": (DropRecord(backends=(IN_A_READ,)),)}, "interrupted no write"),
+            ({"drops": (DropRecord(backends=(IN_A_READ,)),)}, "observed in a write"),
             ({"backends_surviving_termination": (7,)}, "outlived"),
             (
                 {"kills": (KillRecord(pid=1, exit_code=0, stranded=()),)},
@@ -260,17 +260,17 @@ class TestJudgeFaults:
 
 
 class TestAcrossTheSeedSet:
-    def test_one_interrupted_write_anywhere_in_the_set_is_enough_for_the_set(self) -> None:
+    def test_one_targeted_write_anywhere_in_the_set_is_enough_for_the_set(self) -> None:
         no_write = REPORT.model_copy(update={"drops": (DropRecord(backends=(IN_A_READ,)),)})
-        assert prove_writes_were_interrupted((no_write, REPORT)) == ()
+        assert prove_drops_targeted_in_flight_writes((no_write, REPORT)) == ()
 
-    def test_a_set_that_interrupted_no_write_fails(self) -> None:
+    def test_a_set_that_targeted_no_write_fails(self) -> None:
         no_write = REPORT.model_copy(update={"drops": (DropRecord(backends=(IN_A_READ,)),)})
-        (problem,) = prove_writes_were_interrupted((no_write, no_write))
+        (problem,) = prove_drops_targeted_in_flight_writes((no_write, no_write))
         assert "write" in problem
 
     def test_an_empty_set_proves_nothing(self) -> None:
-        assert prove_writes_were_interrupted(()) != ()
+        assert prove_drops_targeted_in_flight_writes(()) != ()
 
 
 class TestExactlyOnce:

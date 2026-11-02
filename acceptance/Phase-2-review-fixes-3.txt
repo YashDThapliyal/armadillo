@@ -1,0 +1,28 @@
+Phase 2 review round 3 fixes
+
+Gates, on the final code:
+  ruff check: all checks passed. ruff format --check: 172 files formatted.
+  mypy --strict src: no issues in 85 files. lint-imports: 1 kept, 0 broken.
+  pytest -q, whole suite: 2688 passed in 192.33s.
+  pytest tests/chaos, three separate runs: 208 passed each (53.59s, 53.27s, 55.37s).
+
+Each failing test was watched failing on behavior before its fix:
+1. Fence sweep. tests/unit/test_orchestrator_fence.py. The 31s-per-claim reproduction left a dead
+   letter. Now no task loses an attempt or dies, and the fence completes once the store recovers.
+2. Judge budget. tests/unit/test_judge_budget_wait.py, test_agent_roles.py, test_supervisor.py,
+   and on real Postgres with a real worker and orchestrator, test_budget_held_postgres.py. A held
+   judge retries uncharged past the attempt limit and completes. A dead worker's reservation
+   expires, the refusal turns final, and the run ends BUDGET_EXHAUSTED with no dead letters.
+3. Stopped run coverage. tests/unit/test_invariants.py. An announced search with no search row in
+   any status is a violation in a stopped run.
+4. Chaos wording. prove_writes_were_interrupted is now prove_drops_targeted_in_flight_writes. Its
+   docstring names the existing deterministic kill tests for the unit of work and the queue.
+   No new kill test was needed.
+
+Known limits:
+- A sweep that cannot finish inside half of fence_lease_s never finishes, and logs a warning on
+  each poll. fence_lease_s must then be raised.
+- A process stalled between the time check and the claim can still reclaim its own lease. That
+  charges one attempt, and at the attempt limit it can bury that task. The sweep then stops.
+- A claim cut off by the timeout whose commit had already landed holds its task until the lease
+  expires, and the reclaim then charges one attempt.
