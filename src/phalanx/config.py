@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     agent_step_limit: PositiveInt = 20
     max_concurrent_agents: PositiveInt = 100
     run_budget_usd: Dollars = 5.0
+    # Total spend across a whole eval or stress matrix. Zero means no such run may spend anything.
+    eval_total_budget_usd: Dollars = 0.0
 
     # Worker processes. ``worker_chain_max_hops`` counts findings, and a finding is one hop per
     # replay call, so ``worker_max_replay_calls_per_finding`` sizes the step budget.

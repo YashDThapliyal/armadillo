@@ -51,6 +51,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"] # assert is how tests work
+"scripts/**" = ["E501"] # one-off converters, removed before release
 
 [tool.mypy]
 python_version = "3.12"

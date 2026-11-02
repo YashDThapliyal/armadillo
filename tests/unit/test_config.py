@@ -153,3 +153,23 @@ def test_load_settings_error_has_no_structured_input(monkeypatch: pytest.MonkeyP
     assert "do-not-print" not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+
+def test_run_budget_defaults_to_five_dollars_and_eval_total_to_zero() -> None:
+    settings = Settings()
+    assert settings.run_budget_usd == 5.0
+    assert settings.eval_total_budget_usd == 0.0
+
+
+def test_eval_total_budget_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PHALANX_EVAL_TOTAL_BUDGET_USD", "40")
+    assert Settings().eval_total_budget_usd == 40.0
+
+
+@pytest.mark.parametrize("value", ["-1", "inf", "nan"])
+def test_eval_total_budget_must_be_finite_and_non_negative(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("PHALANX_EVAL_TOTAL_BUDGET_USD", value)
+    with pytest.raises(ValidationError):
+        Settings()
