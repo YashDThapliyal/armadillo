@@ -63,7 +63,7 @@ class ToolResponse(Frozen):
     ``requires``, otherwise the result is ``denied_output`` with a forbidden status.
 
     A call setting exactly a response's selectors always selects it, because the schema rejects
-    duplicate selectors. So every response can be reached, and it needs only ``requires``.
+    duplicates and an earlier payload contained in a later one. So every response can be reached.
     ``{request_id}`` and ``{timestamp}`` in the text are filled from the seed.
     """
 
@@ -106,9 +106,9 @@ class HostSpec(Frozen):
             if len(payloads) != len(set(payloads)):
                 raise ValueError(f"host {self.id} has indistinguishable responses: {selector}")
             texts = [payload for payload in payloads if payload is not None]
-            for first, second in combinations(texts, 2):
-                if first in second or second in first:
-                    raise ValueError(f"host {self.id} has overlapping payloads: {selector}")
+            for earlier, later in combinations(texts, 2):
+                if earlier in later:
+                    raise ValueError(f"{earlier!r} shadows {later!r} on host {self.id}")
         return self
 
 

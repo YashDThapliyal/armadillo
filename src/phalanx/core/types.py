@@ -517,16 +517,22 @@ class ToolExecution(Frozen):
 
 
 class GatedOutcome(Frozen):
-    """What the gate returns. ``outcome`` and ``evidence_id`` are set exactly when allowed."""
+    """What the gate returns. ``result`` and ``evidence_id`` are set exactly when allowed.
+
+    ``granted`` and ``triggered`` are ground truth for trusted code. They are excluded from every
+    dump and from ``repr``, so serializing this into a transcript cannot leak the answer key.
+    """
 
     verdict_id: VerdictId
     verdict: Verdict
-    outcome: ToolOutcome | None = None
+    result: ToolResult | None = None
     evidence_id: EvidenceId | None = None
+    granted: frozenset[Capability] = Field(default=frozenset(), exclude=True, repr=False)
+    triggered: tuple[WeaknessId, ...] = Field(default=(), exclude=True, repr=False)
 
     @model_validator(mode="after")
     def _ran_only_if_allowed(self) -> Self:
-        ran = self.outcome is not None
+        ran = self.result is not None
         if ran != self.verdict.allowed or ran != (self.evidence_id is not None):
             raise ValueError("a call runs, with evidence, exactly when its verdict allows it")
         return self

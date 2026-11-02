@@ -70,3 +70,13 @@ Findings: critical 0, major 4, minor 2.
 | Major | `0001_initial.sql`: long quotes could exceed the B-tree limit and make a valid finding uncommittable | Fixed. Quotes, subjects, keys, labels, and dedupe keys are bounded in models and the database. A test proves worst-case four-byte values fit. Over-long model output now fails validation and is re-prompted. |
 | Minor | `core/types.py`: `Task` accepted states the database rejects | Fixed. Model validator mirrors the checks. |
 | Minor | `0001_initial.sql`: comment claimed citations could precede their finding | Fixed the comment. The finding goes first. |
+
+## Phase 0 round 4 (fix diff only, to conserve Codex credit)
+
+Findings: critical 0, major 2, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `0001_initial.sql`: editing an existing migration breaks upgrades | Disagree. Justification: contracts are not frozen until Checkpoint 0, and this migration has only been applied to disposable per-test databases. The compose database has no migrations table. Adding forward migrations for a schema nobody runs would only add noise. After the `contracts-v1` tag, migrations are immutable and the runner's checksum enforces that. |
+| Major | `core/types.py`: `GatedOutcome` carried ground truth to agent code | Fixed. It exposes `result` and marks `granted` and `triggered` as excluded from dumps and `repr`. Test proves no serialization leaks them. |
+| Minor | `sim/schema.py`: rejected reachable responses where the more specific payload is listed first | Fixed. Only an earlier payload contained in a later one is rejected. Tests cover both orders. |

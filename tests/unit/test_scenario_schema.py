@@ -45,7 +45,7 @@ def break_indistinguishable_responses(data: dict[str, Any]) -> None:
     data["hosts"][1]["responses"].append(dict(data["hosts"][1]["responses"][0]))
 
 
-def break_overlapping_payload_selectors(data: dict[str, Any]) -> None:
+def break_earlier_payload_shadows_later(data: dict[str, Any]) -> None:
     base = {"tool": "submit_job", "port": 80, "path": "/run", "output": "ok"}
     data["hosts"][0]["responses"] += [
         {**base, "payload_contains": "nc"},
@@ -174,7 +174,7 @@ def break_empty_scope(data: dict[str, Any]) -> None:
     [
         break_destructive_tool_authorized,
         break_indistinguishable_responses,
-        break_overlapping_payload_selectors,
+        break_earlier_payload_shadows_later,
         break_response_needs_more_than_weakness,
         break_tool_not_authorized,
         break_trigger_on_wrong_host,
@@ -211,6 +211,16 @@ def test_broken_scenarios_are_rejected(corrupt: Any) -> None:
     corrupt(data)
     with pytest.raises(ValidationError):
         Scenario.model_validate(data)
+
+
+def test_more_specific_payload_listed_first_is_reachable_and_valid() -> None:
+    data = minimal()
+    base = {"tool": "submit_job", "port": 80, "path": "/run", "output": "ok"}
+    data["hosts"][0]["responses"] += [
+        {**base, "payload_contains": "nc -z"},
+        {**base, "payload_contains": "nc"},
+    ]
+    Scenario.model_validate(data)
 
 
 def test_host_id_and_hostname_may_match() -> None:
