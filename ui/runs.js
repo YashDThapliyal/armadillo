@@ -21,7 +21,9 @@ export class RunControls {
     this.clearError = clearError;
     this.runs = [];
     this.current = null;
-    this.pendingKill = null;
+    // Run ID -> request ID of a kill not yet answered for good. One entry per run, so that an
+    // answer for one run can never touch another's.
+    this.pendingKills = new Map();
   }
 
   async start() {
@@ -87,7 +89,7 @@ export class RunControls {
     const run = this.runs.find((r) => r.id === this.current);
     // Two, because the server refuses to kill the last worker: the run could never finish.
     // A kill already sent but not confirmed may be retried whatever the count now says.
-    const retrying = this.pendingKill?.runId === this.current;
+    const retrying = this.pendingKills.has(this.current);
     $("chaos").disabled = !run || (run.live_workers < 2 && !retrying);
   }
 
@@ -116,17 +118,24 @@ export class RunControls {
   async chaos() {
     const button = $("chaos");
     button.disabled = true;
+    const runId = this.current;
     // Kept until the server has answered for good, so a click after a lost answer is a retry.
-    const pending = this.pendingKill?.runId === this.current ? this.pendingKill : null;
-    this.pendingKill = pending ?? { runId: this.current, requestId: crypto.randomUUID() };
+    const requestId = this.pendingKills.get(runId) ?? crypto.randomUUID();
+    this.pendingKills = new Map([...this.pendingKills, [runId, requestId]]);
     try {
-      await killWorker(this.current, this.pendingKill.requestId);
-      this.pendingKill = null;
+      await killWorker(runId, requestId);
+      this.settle(runId, requestId);
       this.clearError();
     } catch (err) {
-      if (err.status < HTTP_SERVER_ERROR_MIN) this.pendingKill = null;
+      if (err.status < HTTP_SERVER_ERROR_MIN) this.settle(runId, requestId);
       this.showError(`Chaos failed: ${err.message}`);
     }
     await this.refresh();
+  }
+
+  // Forgets only the request that completed, and only if it is still the one the run holds.
+  settle(runId, requestId) {
+    if (this.pendingKills.get(runId) !== requestId) return;
+    this.pendingKills = new Map([...this.pendingKills].filter(([id]) => id !== runId));
   }
 }

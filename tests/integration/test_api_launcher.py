@@ -365,3 +365,70 @@ class TestRetriesAcrossRequests:
         retried = await kill_rig.launcher.kill_worker(RUN, REQUEST)
         assert retried.pid == FIRST_PID
         assert await kill_rig.kinds() == ["chaos_injected", "chaos_injected", "worker_stopped"]
+
+
+class TestTheLastWorkerIsRecheckedAtSignalTime:
+    """The count taken at the start is stale by the time two awaits to the database have passed."""
+
+    async def _two_alive(self, kill_rig: KillRig) -> None:
+        kill_rig.third.returncode = -signal.SIGKILL
+
+    async def test_a_worker_dying_during_the_lease_lookup_spares_the_survivor(
+        self, kill_rig: KillRig
+    ) -> None:
+        await self._two_alive(kill_rig)
+        catalog: Any = kill_rig.launcher._catalog
+        real = catalog.lease_holders
+
+        async def second_dies_meanwhile(run_id: RunId) -> frozenset[int]:
+            kill_rig.second.returncode = -signal.SIGKILL
+            return await real(run_id)  # type: ignore[no-any-return]
+
+        catalog.lease_holders = second_dies_meanwhile
+        with pytest.raises(ApiError) as refused:
+            await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert (refused.value.status, refused.value.code) == (409, "last_worker")
+        assert kill_rig.first.signals == []
+
+    async def test_a_worker_dying_during_the_event_append_spares_the_survivor(
+        self, kill_rig: KillRig
+    ) -> None:
+        await self._two_alive(kill_rig)
+        real = kill_rig.events.append
+
+        async def second_dies_meanwhile(draft: EventDraft) -> None:
+            kill_rig.second.returncode = -signal.SIGKILL
+            await real(draft)
+
+        kill_rig.events.append = second_dies_meanwhile  # type: ignore[method-assign]
+        with pytest.raises(ApiError) as refused:
+            await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert refused.value.code == "last_worker"
+        assert kill_rig.first.signals == []
+        # Only the attempt is on record. No worker_stopped follows it, so no death is claimed.
+        assert await kill_rig.kinds() == ["chaos_injected"]
+
+    async def test_a_retry_stays_refused_while_alone_and_lands_once_a_worker_is_back(
+        self, kill_rig: KillRig, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        await self._two_alive(kill_rig)
+        real = kill_rig.events.append
+
+        async def second_dies_meanwhile(draft: EventDraft) -> None:
+            kill_rig.second.returncode = -signal.SIGKILL
+            await real(draft)
+
+        kill_rig.events.append = second_dies_meanwhile  # type: ignore[method-assign]
+        with caplog.at_level("WARNING", logger="phalanx.api.launcher"), pytest.raises(ApiError):
+            await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert f"pid {FIRST_PID} of run {RUN}" in caplog.text
+        with pytest.raises(ApiError) as again:
+            await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert again.value.code == "last_worker"
+        assert kill_rig.first.signals == []
+        replacement = _FakeProcess()
+        await kill_rig.launcher._registry.record(RUN, ChildRole.WORKER, replacement, THIRD_PID + 1)
+        report = await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert (report.pid, report.replayed) == (FIRST_PID, True)
+        assert kill_rig.first.signals == [signal.SIGKILL]
+        assert await kill_rig.kinds() == ["chaos_injected", "worker_stopped"]

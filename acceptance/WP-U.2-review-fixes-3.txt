@@ -1,0 +1,13 @@
+WP-U.2 review fixes, round 3: recheck last worker at signal time; pending kills per run
+
+1. launcher.py: the live worker count is rechecked synchronously immediately before the SIGKILL
+   (no await between check and signal), refusing with 409 "last_worker". The CHAOS_INJECTED already
+   written stays as the record of an attempt, with a warning logged; no WORKER_STOPPED follows, so
+   the UI counts no death (workersKilled unchanged). A retry with the same ID is refused again while
+   alone and lands on the recorded worker once another is running.
+   tests/integration/test_api_launcher.py, TestTheLastWorkerIsRecheckedAtSignalTime (3 tests).
+2. ui/runs.js: pending kills are kept per run; a completed request clears only its own entry.
+   ui/runs.test.js drives the real chaos() with deferred responses and run switching (3 tests).
+
+Each new test failed before its fix. Gates: ruff check, ruff format --check, mypy --strict src,
+lint-imports, pytest (2815 passed, 1 skipped), node --test ui/*.test.js (80 pass).

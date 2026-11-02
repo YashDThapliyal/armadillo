@@ -305,22 +305,43 @@ class RunLauncher:
         workers = self._registry.of_run(run_id, ChildRole.WORKER)
         victim = next((child for child in workers if child.pid == pid), None)
         if victim is not None:
-            if await self._registry.is_same_process(victim):
-                # Another request may have killed a worker since the record was made.
-                self._refuse_the_last(await self._live_workers_of(run_id))
             await self._land_kill(victim)
         return self._report(run_id, request_id, pid, None, replayed=True)
 
     async def _land_kill(self, victim: Child) -> None:
         """Idempotent: a worker already dead by SIGKILL is not signaled, and the event has a key."""
-        running = victim.process.returncode is None
-        if running and not await self._registry.send(victim, signal.SIGKILL):
-            raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
+        if victim.process.returncode is None:
+            self._signal_unless_last(victim, await self._registry.is_same_process(victim))
         async with asyncio.timeout(self._spec.event_timeout_s):
             code = await victim.process.wait()
         if code != -signal.SIGKILL:
             raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
         await self._announce_stopped(victim)
+
+    def _signal_unless_last(self, victim: Child, same_process: bool) -> None:
+        """Synchronous on purpose: no await separates the final count from the signal.
+
+        The count taken when the kill began is stale after the database round trips, and another
+        request or the worker itself may have ended the other worker since. A worker dying on its
+        own after this check cannot be prevented, and the run's deadline bounds the stall.
+        A refusal leaves ``CHAOS_INJECTED`` without ``WORKER_STOPPED``: an attempt, not a death.
+        """
+        if not same_process or victim.process.returncode is not None:
+            raise ApiError(HTTP_CONFLICT, "worker_gone", "That worker has already exited.")
+        if len(self._registry.running_of_run(victim.run_id, ChildRole.WORKER)) <= 1:
+            logger.warning(
+                "refused to kill pid %d of run %s: it is the last worker; the recorded attempt "
+                "was not carried out",
+                victim.pid,
+                victim.run_id,
+            )
+            self._refuse_the_last([victim])
+        try:
+            victim.process.send_signal(signal.SIGKILL)
+        except ProcessLookupError as error:  # it exited between the check and the signal
+            raise ApiError(
+                HTTP_CONFLICT, "worker_gone", "That worker has already exited."
+            ) from error
 
     async def _announce_stopped(self, victim: Child) -> None:
         """SIGKILL gives a worker no chance to log its own stop, so the killer logs it."""
