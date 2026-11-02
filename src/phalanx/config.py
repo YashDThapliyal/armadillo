@@ -6,12 +6,14 @@ Nothing in this module caches an instance, so there is no hidden singleton.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import Field, PositiveFloat, PositiveInt, SecretStr
+from pydantic import Field, PositiveInt, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-NonNegativeDollars = Annotated[float, Field(ge=0)]
+# allow_inf_nan=False matters: an "inf" timeout or budget would silently remove the limit.
+Seconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+Dollars = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class Settings(BaseSettings):
@@ -23,27 +25,40 @@ class Settings(BaseSettings):
     database_url: SecretStr = SecretStr("postgresql://phalanx:phalanx@localhost:5432/phalanx")
     db_pool_min_size: PositiveInt = 2
     db_pool_max_size: PositiveInt = 20
-    db_connect_timeout_s: PositiveFloat = 5.0
-    db_command_timeout_s: PositiveFloat = 10.0
+    db_connect_timeout_s: Seconds = 5.0
+    db_command_timeout_s: Seconds = 10.0
 
     # Task queue
-    lease_duration_s: PositiveFloat = 30.0
-    heartbeat_interval_s: PositiveFloat = 10.0
+    lease_duration_s: Seconds = 30.0
+    heartbeat_interval_s: Seconds = 10.0
     max_task_attempts: PositiveInt = 3
 
     # Agents and budgets
     agent_step_limit: PositiveInt = 20
     max_concurrent_agents: PositiveInt = 100
-    run_budget_usd: NonNegativeDollars = 5.0
+    run_budget_usd: Dollars = 5.0
 
     # Model calls. Keys are unprefixed because that is what the provider SDKs and users expect.
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
-    llm_request_timeout_s: PositiveFloat = 60.0
+    llm_request_timeout_s: Seconds = 60.0
     llm_max_retries: PositiveInt = 5
-    llm_backoff_base_s: PositiveFloat = 0.5
-    llm_backoff_max_s: PositiveFloat = 30.0
+    llm_backoff_base_s: Seconds = 0.5
+    llm_backoff_max_s: Seconds = 30.0
     llm_malformed_output_retries: PositiveInt = 2
 
     # Supervisor
-    judge_timeout_s: PositiveFloat = 30.0
+    judge_timeout_s: Seconds = 30.0
+
+    @model_validator(mode="after")
+    def _check_cross_field_bounds(self) -> Self:
+        if self.heartbeat_interval_s >= self.lease_duration_s:
+            raise ValueError(
+                "heartbeat_interval_s must be shorter than lease_duration_s, "
+                "or a healthy worker loses its lease before its first renewal"
+            )
+        if self.db_pool_min_size > self.db_pool_max_size:
+            raise ValueError("db_pool_min_size must not exceed db_pool_max_size")
+        if self.llm_backoff_base_s > self.llm_backoff_max_s:
+            raise ValueError("llm_backoff_base_s must not exceed llm_backoff_max_s")
+        return self
