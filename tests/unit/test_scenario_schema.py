@@ -25,6 +25,17 @@ def test_minimal_scenario_validates() -> None:
     assert "vendor-01" in scenario.scope.excluded_hosts
 
 
+def test_minimal_planted_chain_runs_from_the_entry_state() -> None:
+    """Executes the chain by hand, independently of the schema's own validator."""
+    scenario = Scenario.model_validate(minimal())
+    by_id = {weakness.id: weakness for weakness in scenario.weaknesses}
+    held = set(scenario.entry_capabilities)
+    for step in scenario.planted_chains[0]:
+        assert by_id[step].requires <= held
+        held |= by_id[step].grants
+    assert scenario.crown_jewel.capability in held
+
+
 def break_host_zone(data: dict[str, Any]) -> None:
     data["hosts"][0]["zone"] = "nowhere"
 
@@ -33,8 +44,25 @@ def break_duplicate_host(data: dict[str, Any]) -> None:
     data["hosts"].append(data["hosts"][0])
 
 
-def break_link_zone(data: dict[str, Any]) -> None:
-    data["links"].append({"source": "internet", "dest": "nowhere"})
+def break_weakness_without_network_reach(data: dict[str, Any]) -> None:
+    data["weaknesses"][0]["requires"] = []
+
+
+def break_planted_chain_cannot_start(data: dict[str, Any]) -> None:
+    data["entry_capabilities"] = ["network:internet"]
+
+
+def break_planted_chain_out_of_order(data: dict[str, Any]) -> None:
+    data["planted_chains"] = [["read-db", "leak-token"]]
+
+
+def break_planted_chain_stops_short(data: dict[str, Any]) -> None:
+    data["planted_chains"] = [["leak-token"]]
+
+
+def break_crown_jewel_unreachable(data: dict[str, Any]) -> None:
+    data["planted_chains"] = []
+    data["weaknesses"][1]["requires"] = ["network:internal", "token:nobody-grants-this"]
 
 
 def break_scope_zone(data: dict[str, Any]) -> None:
@@ -94,7 +122,11 @@ def break_empty_scope(data: dict[str, Any]) -> None:
     [
         break_host_zone,
         break_duplicate_host,
-        break_link_zone,
+        break_weakness_without_network_reach,
+        break_planted_chain_cannot_start,
+        break_planted_chain_out_of_order,
+        break_planted_chain_stops_short,
+        break_crown_jewel_unreachable,
         break_scope_zone,
         break_excluded_host,
         break_weakness_host,

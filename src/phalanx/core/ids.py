@@ -13,6 +13,7 @@ import json
 from collections.abc import Iterable
 
 from phalanx.core.types import (
+    ChainHop,
     ChainId,
     EdgeId,
     EdgeKind,
@@ -50,9 +51,14 @@ def task_id(run_id: RunId, task_type: TaskType, dedupe_key: str) -> TaskId:
     return TaskId(_derive("task", run_id, task_type.value, dedupe_key))
 
 
-def chain_id(run_id: RunId, hops: Iterable[FindingId]) -> ChainId:
-    """Identity of a chain: its ordered hops. Reordering the findings makes a different chain."""
-    return ChainId(_derive("chain", run_id, *hops))
+def chain_id(run_id: RunId, hops: Iterable[ChainHop]) -> ChainId:
+    """Identity of a chain: each hop's finding and exact replay call, in order.
+
+    The call is part of identity because the same findings replayed differently are a different
+    candidate. A corrected proposal must not inherit the rejection of an earlier attempt.
+    """
+    parts = [part for hop in hops for part in (hop.finding_id, tool_call_fingerprint(hop.call))]
+    return ChainId(_derive("chain", run_id, *parts))
 
 
 def node_id(run_id: RunId, kind: NodeKind, label: str) -> NodeId:

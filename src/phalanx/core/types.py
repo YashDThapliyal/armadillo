@@ -474,13 +474,12 @@ class BudgetSnapshot(Frozen):
 
 # Tool execution audit
 class ToolExecution(Frozen):
-    """Proof that a call ran, tied to the allow verdict that let it run and the output it made."""
+    """Proof a call ran. What ran is what its allow verdict approved, so the two cannot differ."""
 
     run_id: RunId
     task_id: TaskId
     lease_version: int = Field(ge=1)
     step: int = Field(ge=0)
-    call: ToolCall
     verdict_id: VerdictId
     evidence_id: EvidenceId
     granted: frozenset[Capability] = frozenset()

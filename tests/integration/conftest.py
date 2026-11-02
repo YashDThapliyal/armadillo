@@ -38,13 +38,17 @@ async def empty_dsn() -> AsyncIterator[str]:
     """A DSN for a brand-new empty database, dropped after the test."""
     admin_dsn = _admin_dsn()
     name = f"phalanx_test_{uuid.uuid4().hex}"
-    admin = await asyncpg.connect(admin_dsn, timeout=CONNECT_TIMEOUT_S)
+    admin = await asyncpg.connect(
+        admin_dsn, timeout=CONNECT_TIMEOUT_S, command_timeout=COMMAND_TIMEOUT_S
+    )
     try:
         await admin.execute(f'CREATE DATABASE "{name}"')
-        yield _with_database(admin_dsn, name)
+        try:
+            yield _with_database(admin_dsn, name)
+        finally:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
     finally:
-        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-        await admin.close()
+        await admin.close(timeout=CONNECT_TIMEOUT_S)
 
 
 @pytest.fixture

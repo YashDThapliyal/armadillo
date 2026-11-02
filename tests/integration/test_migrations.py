@@ -8,7 +8,7 @@ import asyncpg
 import pytest
 
 from phalanx.core.errors import DatabaseUnavailableError, MigrationError
-from phalanx.migrations import load_migrations, migrate
+from phalanx.migrations import _ADVISORY_LOCK_KEY, load_migrations, migrate
 
 from .conftest import COMMAND_TIMEOUT_S, CONNECT_TIMEOUT_S, MIGRATIONS
 
@@ -99,6 +99,18 @@ async def test_unreachable_database_is_a_typed_transient_error() -> None:
             connect_timeout_s=1.0,
             command_timeout_s=1.0,
         )
+
+
+async def test_timing_out_behind_another_runner_is_transient(empty_dsn: str) -> None:
+    holder = await asyncpg.connect(empty_dsn, timeout=CONNECT_TIMEOUT_S)
+    try:
+        await holder.execute("SELECT pg_advisory_lock($1)", _ADVISORY_LOCK_KEY)
+        with pytest.raises(DatabaseUnavailableError):
+            await migrate(
+                empty_dsn, MIGRATIONS, connect_timeout_s=CONNECT_TIMEOUT_S, command_timeout_s=0.2
+            )
+    finally:
+        await holder.close()
 
 
 @pytest.mark.parametrize(

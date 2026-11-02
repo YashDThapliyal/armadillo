@@ -31,3 +31,17 @@ Findings: critical 0, major 0, minor 2.
 | Minor | `pyproject.toml`: `ignore_missing_imports` made asyncpg `Any` | Fixed. Added `asyncpg-stubs` and removed the override. |
 
 From here on, the owner asked for Codex reviews per phase rather than per work package, to conserve Codex credit.
+
+## Phase 0 round 1 (WP-0.2 to WP-0.5)
+
+Findings: critical 0, major 4, minor 3.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `0001_initial.sql`: an execution could cite an allow verdict for a different action, task, or run | Fixed. Executions store no call of their own, and a composite foreign key ties each to an allow for its exact run, task, lease version, and step. Tests cover borrowing across step, task, and attempt. |
+| Major | `ids.py`: chain ID ignored replay calls, so a corrected proposal would inherit an earlier rejection | Fixed. Chain identity now includes each hop's tool call fingerprint. Test added. |
+| Major | `scenario_minimal.yaml`: planted chain could not start, because zone links and capabilities gave reachability two meanings | Fixed at the root. Removed zone links, so `network:<zone>` is the only meaning of reach. The schema now rejects chains that cannot run, an unreachable crown jewel, and weaknesses not requiring their zone. |
+| Major | `0001_initial.sql`: a finding could commit with no citation | Fixed. Deferred constraint trigger requires a citation at commit. Findings and citations are also append-only. |
+| Minor | `0001_initial.sql`: a missing payload `kind` passed the check as SQL NULL | Fixed with `IS NOT DISTINCT FROM`. Tests cover `{}` and null. |
+| Minor | `migrations.py`: dropped connections and command timeouts were not typed transient errors | Fixed. Both raise `DatabaseUnavailableError`. Test holds the lock to force a timeout. |
+| Minor | `conftest.py`: admin connection had no command timeout, and a failed drop skipped close | Fixed with a command timeout and nested cleanup. |

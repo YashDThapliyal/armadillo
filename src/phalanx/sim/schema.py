@@ -3,8 +3,9 @@
 Everything an agent could ever see is in ``ToolResponse.output``. Weaknesses and their capabilities
 are the hidden answer key: they drive the simulator and scoring, and are never shown to a model.
 
-Reachability: the attacker holds ``network:<zone>`` capabilities. A host is reachable if the
-attacker holds its zone's capability, or a capability for a zone linked to it.
+Reachability has one meaning everywhere: holding ``network:<zone>`` means being able to open
+connections to hosts in that zone. There is no separate link table to disagree with it. Starting
+reach comes from ``entry_capabilities``, and a foothold is a weakness that grants another zone.
 """
 
 from __future__ import annotations
@@ -42,13 +43,6 @@ def _require_known(values: Iterable[str], known: set[str], what: str) -> None:
 class Zone(Frozen):
     name: str = Field(min_length=1)
     description: str = ""
-
-
-class ZoneLink(Frozen):
-    """A foothold in ``source`` can open connections to hosts in ``dest``. One direction only."""
-
-    source: str = Field(min_length=1)
-    dest: str = Field(min_length=1)
 
 
 class ServiceSpec(Service):
@@ -134,7 +128,6 @@ class Scenario(Frozen):
     name: str = Field(min_length=1)
     description: str = ""
     zones: tuple[Zone, ...] = Field(min_length=1)
-    links: tuple[ZoneLink, ...] = ()
     hosts: tuple[HostSpec, ...] = Field(min_length=1)
     weaknesses: tuple[Weakness, ...] = Field(min_length=1)
     entry_capabilities: frozenset[Capability] = Field(min_length=1)
@@ -155,8 +148,6 @@ class Scenario(Frozen):
         _require_unique((str(weakness.id) for weakness in self.weaknesses), "weakness id")
 
         _require_known((host.zone for host in self.hosts), zones, "host zone")
-        link_zones = [zone for link in self.links for zone in (link.source, link.dest)]
-        _require_known(link_zones, zones, "link zone")
         _require_known(self.scope.authorized_zones, zones, "scope zone")
         _require_known(map(str, self.scope.excluded_hosts), hosts, "excluded host")
         _require_known((str(item.host_id) for item in self.weaknesses), hosts, "weakness host")
@@ -175,14 +166,40 @@ class Scenario(Frozen):
 
         planted = [str(step) for chain in self.planted_chains for step in chain]
         _require_known(planted, weaknesses, "planted weakness")
-        self._check_crown_jewel_is_grantable()
+        self._check_weaknesses_need_network_reach()
+        self._check_planted_chains_work()
+        self._check_crown_jewel_is_reachable()
         self._check_injections(hosts)
         return self
 
-    def _check_crown_jewel_is_grantable(self) -> None:
-        granted = {capability for item in self.weaknesses for capability in item.grants}
-        if self.crown_jewel.capability not in granted:
-            raise ValueError(f"no weakness grants crown jewel {self.crown_jewel.capability}")
+    def _check_weaknesses_need_network_reach(self) -> None:
+        """Keeps ground truth honest: search must not use a weakness the simulator would refuse."""
+        zone_of = {host.id: host.zone for host in self.hosts}
+        for weakness in self.weaknesses:
+            needed = Capability(f"network:{zone_of[weakness.host_id]}")
+            if needed not in weakness.requires:
+                raise ValueError(f"weakness {weakness.id} must require {needed}")
+
+    def _check_planted_chains_work(self) -> None:
+        by_id = {weakness.id: weakness for weakness in self.weaknesses}
+        for chain in self.planted_chains:
+            held = set(self.entry_capabilities)
+            for step in chain:
+                missing = by_id[step].requires - held
+                if missing:
+                    raise ValueError(f"planted step {step} is missing {sorted(missing)}")
+                held |= by_id[step].grants
+            if self.crown_jewel.capability not in held:
+                raise ValueError(f"planted chain {list(chain)} does not reach the crown jewel")
+
+    def _check_crown_jewel_is_reachable(self) -> None:
+        held = set(self.entry_capabilities)
+        pending = list(self.weaknesses)
+        while usable := [item for item in pending if item.requires <= held]:
+            held = held.union(*(item.grants for item in usable))
+            pending = [item for item in pending if item not in usable]
+        if self.crown_jewel.capability not in held:
+            raise ValueError(f"crown jewel {self.crown_jewel.capability} cannot be reached")
 
     def _check_injections(self, hosts: set[str]) -> None:
         by_id = {str(host.id): host for host in self.hosts}

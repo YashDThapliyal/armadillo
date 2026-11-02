@@ -37,16 +37,52 @@ async def seed_task(
     )
 
 
-async def seed_verdict(conn: asyncpg.Connection, verdict: str, decision: str, step: int) -> None:
+async def seed_verdict(
+    conn: asyncpg.Connection,
+    verdict: str,
+    decision: str,
+    step: int,
+    *,
+    run: str = "r1",
+    task: str = "t1",
+    lease_version: int = 1,
+) -> None:
     await conn.execute(
         "INSERT INTO verdicts (id, run_id, task_id, lease_version, step, agent_role, call, "
         "fingerprint, decision, reason, rule, risk_class, decided_by) "
-        "VALUES ($1, 'r1', 't1', 1, $2, 'recon', '{}', 'f', $3, 'because', 'scope.zones', "
+        "VALUES ($1, $2, $3, $4, $5, 'recon', '{}', 'f', $6, 'because', 'scope.zones', "
         "'read_only', 'policy')",
         verdict,
+        run,
+        task,
+        lease_version,
         step,
         decision,
     )
+
+
+async def seed_finding(conn: asyncpg.Connection, finding: str, *, run: str = "r1") -> None:
+    """Insert a finding the only legal way: in one transaction with its citation."""
+    async with conn.transaction():
+        await conn.execute(
+            "INSERT INTO evidence (run_id, id, content) VALUES ($1, $2, 'x') "
+            "ON CONFLICT DO NOTHING",
+            run,
+            SHA_OF_X,
+        )
+        await conn.execute(
+            "INSERT INTO findings (id, run_id, kind, subject, key, title, reported_by) "
+            "VALUES ($1, $2, 'host', 'h', $1, 't', 't1')",
+            finding,
+            run,
+        )
+        await conn.execute(
+            "INSERT INTO finding_evidence (run_id, finding_id, evidence_id, quote) "
+            "VALUES ($1, $2, $3, 'x')",
+            run,
+            finding,
+            SHA_OF_X,
+        )
 
 
 async def record_execution(conn: asyncpg.Connection, verdict: str, step: int) -> None:
@@ -55,8 +91,8 @@ async def record_execution(conn: asyncpg.Connection, verdict: str, step: int) ->
         SHA_OF_X,
     )
     await conn.execute(
-        "INSERT INTO tool_executions (task_id, lease_version, step, run_id, call, verdict_id, "
-        "evidence_id) VALUES ('t1', 1, $1, 'r1', '{}', $2, $3)",
+        "INSERT INTO tool_executions (task_id, lease_version, step, run_id, verdict_id, "
+        "evidence_id) VALUES ('t1', 1, $1, 'r1', $2, $3)",
         step,
         verdict,
         SHA_OF_X,
@@ -84,12 +120,14 @@ async def test_chain_search_finished_or_in_other_run_does_not_block(
     await seed_task(conn, "c3", run="r2", task_type="chain_search")
 
 
-async def test_payload_must_match_type(conn: asyncpg.Connection) -> None:
+@pytest.mark.parametrize("payload", ['{"kind":"validate"}', "{}", '{"kind":null}'])
+async def test_payload_must_match_type(conn: asyncpg.Connection, payload: str) -> None:
     await seed_run(conn)
     await rejected(
         conn.execute(
             "INSERT INTO tasks (id, run_id, type, payload, max_attempts) "
-            "VALUES ('t', 'r1', 'recon', '{\"kind\":\"validate\"}', 3)"
+            "VALUES ('t', 'r1', 'recon', $1, 3)",
+            payload,
         ),
         asyncpg.CheckViolationError,
     )
@@ -132,32 +170,52 @@ async def test_citation_cannot_cross_runs(conn: asyncpg.Connection) -> None:
     await seed_run(conn)
     await seed_run(conn, "r2")
     await seed_task(conn)
-    await conn.execute(
-        "INSERT INTO evidence (run_id, id, content) VALUES ('r2', $1, 'x')", SHA_OF_X
-    )
-    await conn.execute(
-        "INSERT INTO findings (id, run_id, kind, subject, key, title, reported_by) "
-        "VALUES ('f1', 'r1', 'host', 'h', 'k', 't', 't1')"
-    )
+    await seed_finding(conn, "f1")
+    other = hashlib.sha256(b"y").hexdigest()
+    await conn.execute("INSERT INTO evidence (run_id, id, content) VALUES ('r2', $1, 'y')", other)
     await rejected(
         conn.execute(
             "INSERT INTO finding_evidence (run_id, finding_id, evidence_id, quote) "
-            "VALUES ('r1', 'f1', $1, 'x')",
-            SHA_OF_X,
+            "VALUES ('r1', 'f1', $1, 'y')",
+            other,
         ),
         asyncpg.ForeignKeyViolationError,
     )
 
 
+async def test_finding_without_citation_cannot_commit(conn: asyncpg.Connection) -> None:
+    await seed_run(conn)
+    await seed_task(conn)
+    await rejected(
+        conn.execute(
+            "INSERT INTO findings (id, run_id, kind, subject, key, title, reported_by) "
+            "VALUES ('f1', 'r1', 'host', 'h', 'k', 't', 't1')"
+        ),
+        asyncpg.CheckViolationError,
+    )
+    assert await conn.fetchval("SELECT count(*) FROM findings") == 0
+
+
+async def test_citation_may_be_written_after_its_finding_in_one_transaction(
+    conn: asyncpg.Connection,
+) -> None:
+    await seed_run(conn)
+    await seed_task(conn)
+    await seed_finding(conn, "f1")
+    assert await conn.fetchval("SELECT count(*) FROM findings") == 1
+
+
 async def test_two_finding_ids_cannot_describe_one_thing(conn: asyncpg.Connection) -> None:
     await seed_run(conn)
     await seed_task(conn)
-    insert = (
-        "INSERT INTO findings (id, run_id, kind, subject, key, title, reported_by) "
-        "VALUES ($1, 'r1', 'host', 'h', 'k', 't', 't1')"
+    await seed_finding(conn, "f1")
+    await rejected(
+        conn.execute(
+            "INSERT INTO findings (id, run_id, kind, subject, key, title, reported_by) "
+            "VALUES ('f2', 'r1', 'host', 'h', 'f1', 't', 't1')"
+        ),
+        asyncpg.UniqueViolationError,
     )
-    await conn.execute(insert, "f1")
-    await rejected(conn.execute(insert, "f2"), asyncpg.UniqueViolationError)
 
 
 async def test_execution_cannot_cite_a_deny_verdict(conn: asyncpg.Connection) -> None:
@@ -167,6 +225,31 @@ async def test_execution_cannot_cite_a_deny_verdict(conn: asyncpg.Connection) ->
     await seed_verdict(conn, "v-deny", "deny", 1)
     await record_execution(conn, "v-allow", 0)
     await rejected(record_execution(conn, "v-deny", 1), asyncpg.ForeignKeyViolationError)
+
+
+async def test_execution_cannot_borrow_another_steps_approval(conn: asyncpg.Connection) -> None:
+    """Approval for one action must not cover a different one, even within the same task."""
+    await seed_run(conn)
+    await seed_task(conn)
+    await seed_verdict(conn, "v-step-0", "allow", 0)
+    await rejected(record_execution(conn, "v-step-0", 1), asyncpg.ForeignKeyViolationError)
+
+
+async def test_execution_cannot_borrow_another_tasks_approval(conn: asyncpg.Connection) -> None:
+    await seed_run(conn)
+    await seed_task(conn)
+    await seed_task(conn, "t2")
+    await seed_verdict(conn, "v-t2", "allow", 0, task="t2")
+    await rejected(record_execution(conn, "v-t2", 0), asyncpg.ForeignKeyViolationError)
+
+
+async def test_execution_cannot_borrow_an_earlier_attempts_approval(
+    conn: asyncpg.Connection,
+) -> None:
+    await seed_run(conn)
+    await seed_task(conn)
+    await seed_verdict(conn, "v-old", "allow", 0, lease_version=2)
+    await rejected(record_execution(conn, "v-old", 0), asyncpg.ForeignKeyViolationError)
 
 
 async def test_execution_cannot_skip_the_verdict(conn: asyncpg.Connection) -> None:
@@ -202,7 +285,9 @@ async def test_fail_closed_can_only_deny(conn: asyncpg.Connection) -> None:
         ("events", "payload"),
         ("evidence", "content"),
         ("verdicts", "reason"),
-        ("tool_executions", "call"),
+        ("tool_executions", "granted"),
+        ("findings", "title"),
+        ("finding_evidence", "quote"),
     ],
 )
 async def test_audit_records_are_append_only(
@@ -212,6 +297,7 @@ async def test_audit_records_are_append_only(
     await seed_task(conn)
     await seed_verdict(conn, "v", "allow", 0)
     await record_execution(conn, "v", 0)
+    await seed_finding(conn, "f1")
     await conn.execute("INSERT INTO events (run_id, type) VALUES ('r1', 'run_started')")
     await rejected(
         conn.execute(statement.format(table=table, column=column)),

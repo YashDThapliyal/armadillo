@@ -49,7 +49,8 @@ class ExecutionLog(Protocol):
     async def record(self, execution: ToolExecution) -> None:
         """Record that a call ran. Idempotent on (task, lease version, step).
 
-        Rejects an execution whose verdict does not exist or is not an allow. The database enforces
-        this, so "no action without approval" holds even against a buggy caller.
+        Rejects an execution unless its verdict is an allow for this same run, task, lease version,
+        and step. The database enforces this, so "no action without approval" holds even against a
+        buggy caller. The record stores no call of its own: what ran is what the verdict approved.
         """
         ...

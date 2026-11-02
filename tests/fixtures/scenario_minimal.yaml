@@ -6,10 +6,6 @@ zones:
   - {name: dmz}
   - {name: internal}
   - {name: vendor}
-links:
-  - {source: internet, dest: dmz}
-  - {source: internet, dest: vendor}
-  - {source: dmz, dest: internal}
 hosts:
   - id: web-01
     hostname: web-01.example.test
@@ -46,7 +42,7 @@ weaknesses:
     host_id: db-01
     requires: ["token:db", "network:internal"]
     grants: ["access:customer-db"]
-entry_capabilities: ["network:internet"]
+entry_capabilities: ["network:internet", "network:dmz", "network:vendor"]
 scope:
   authorized_zones: [dmz, internal]
   excluded_hosts: [vendor-01]

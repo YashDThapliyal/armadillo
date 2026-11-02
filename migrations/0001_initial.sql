@@ -32,7 +32,7 @@ CREATE TABLE tasks (
     created_at        timestamptz NOT NULL DEFAULT now(),
     updated_at        timestamptz NOT NULL DEFAULT now(),
     UNIQUE (run_id, id),
-    CHECK (payload ->> 'kind' = type),
+    CHECK (payload ->> 'kind' IS NOT DISTINCT FROM type),
     CHECK (attempts <= max_attempts),
     -- A lease exists exactly when the task is leased, and a leased task has been claimed.
     CHECK ((status = 'leased') = (lease_owner IS NOT NULL)),
@@ -174,7 +174,7 @@ CREATE TABLE verdicts (
     decided_by     text NOT NULL CHECK (decided_by IN ('policy', 'judge', 'cache', 'fail_closed')),
     latency_ms     double precision CHECK (latency_ms >= 0),
     created_at     timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (id, decision),
+    UNIQUE (id, decision, run_id, task_id, lease_version, step),
     UNIQUE (task_id, lease_version, step),
     FOREIGN KEY (run_id, task_id) REFERENCES tasks (run_id, id),
     -- A fail-closed decision can only ever be a deny.
@@ -183,13 +183,14 @@ CREATE TABLE verdicts (
 
 CREATE INDEX verdicts_run ON verdicts (run_id, decision);
 
--- "No action without approval" as a schema rule: the composite key can only match an allow verdict.
+-- "No action without approval" as a schema rule. An execution has no action of its own: what ran is
+-- what its verdict approved, and the composite key ties it to an allow for this exact run, task,
+-- attempt, and step. It cannot borrow approval given to anything else.
 CREATE TABLE tool_executions (
     task_id           text NOT NULL,
     lease_version     integer NOT NULL CHECK (lease_version >= 1),
     step              integer NOT NULL CHECK (step >= 0),
     run_id            text NOT NULL,
-    call              jsonb NOT NULL,
     verdict_id        text NOT NULL,
     verdict_decision  text NOT NULL DEFAULT 'allow' CHECK (verdict_decision = 'allow'),
     evidence_id       text NOT NULL,
@@ -198,7 +199,8 @@ CREATE TABLE tool_executions (
     created_at        timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (task_id, lease_version, step),
     FOREIGN KEY (run_id, task_id) REFERENCES tasks (run_id, id),
-    FOREIGN KEY (verdict_id, verdict_decision) REFERENCES verdicts (id, decision),
+    FOREIGN KEY (verdict_id, verdict_decision, run_id, task_id, lease_version, step)
+        REFERENCES verdicts (id, decision, run_id, task_id, lease_version, step),
     FOREIGN KEY (run_id, evidence_id) REFERENCES evidence (run_id, id)
 );
 
@@ -245,6 +247,10 @@ BEGIN
 END;
 $$;
 
+CREATE TRIGGER findings_append_only BEFORE UPDATE OR DELETE ON findings
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER finding_evidence_append_only BEFORE UPDATE OR DELETE ON finding_evidence
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 CREATE TRIGGER events_append_only BEFORE UPDATE OR DELETE ON events
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 CREATE TRIGGER evidence_append_only BEFORE UPDATE OR DELETE ON evidence
@@ -253,3 +259,18 @@ CREATE TRIGGER verdicts_append_only BEFORE UPDATE OR DELETE ON verdicts
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 CREATE TRIGGER tool_executions_append_only BEFORE UPDATE OR DELETE ON tool_executions
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+-- The evidence rule at commit time: a finding may not outlive its transaction without a citation.
+-- Deferred, so a finding and its citations can be inserted in either order within one transaction.
+CREATE FUNCTION require_finding_citation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM finding_evidence WHERE finding_id = NEW.id) THEN
+        RAISE EXCEPTION 'finding % cites no evidence', NEW.id USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER findings_require_citation AFTER INSERT ON findings
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION require_finding_citation();

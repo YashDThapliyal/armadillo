@@ -20,6 +20,12 @@ from phalanx.core.errors import DatabaseUnavailableError, MigrationError
 
 # An arbitrary fixed key, so every runner against a database contends for the same lock.
 _ADVISORY_LOCK_KEY = 7_203_114_865
+_CONNECTION_FAILURES = (
+    OSError,
+    TimeoutError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.InterfaceError,
+)
 _FILENAME = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 _CREATE_HISTORY = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -85,22 +91,26 @@ async def _apply_pending(conn: asyncpg.Connection, migrations: tuple[Migration, 
 async def migrate(
     dsn: str, directory: Path, *, connect_timeout_s: float, command_timeout_s: float
 ) -> list[str]:
-    """Apply every pending migration, returning the versions applied. Safe to re-run or race."""
+    """Apply every pending migration, returning the versions applied. Safe to re-run or race.
+
+    Raises ``DatabaseUnavailableError`` if the connection fails or an operation times out, including
+    a wait behind another runner. Raises ``MigrationError`` if a migration itself is rejected.
+    """
     migrations = load_migrations(directory)
     try:
         conn = await asyncpg.connect(
             dsn, timeout=connect_timeout_s, command_timeout=command_timeout_s
         )
-    except (OSError, TimeoutError, asyncpg.PostgresConnectionError) as error:
-        raise DatabaseUnavailableError(f"cannot reach database: {type(error).__name__}") from error
-    try:
-        await conn.execute("SELECT pg_advisory_lock($1)", _ADVISORY_LOCK_KEY)
-        return await _apply_pending(conn, migrations)
+        try:
+            await conn.execute("SELECT pg_advisory_lock($1)", _ADVISORY_LOCK_KEY)
+            return await _apply_pending(conn, migrations)
+        finally:
+            # Ending the session releases the advisory lock, so a failure cannot leave it held.
+            conn.terminate()
+    except _CONNECTION_FAILURES as error:
+        raise DatabaseUnavailableError(f"database failure: {type(error).__name__}") from error
     except asyncpg.PostgresError as error:
         raise MigrationError(f"migration failed: {error}") from error
-    finally:
-        # Closing the session releases the advisory lock too, so a failure cannot leave it held.
-        await conn.close(timeout=connect_timeout_s)
 
 
 def main() -> None:

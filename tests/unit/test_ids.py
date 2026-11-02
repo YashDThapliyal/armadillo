@@ -14,6 +14,8 @@ from phalanx.core.ids import (
     tool_call_fingerprint,
 )
 from phalanx.core.types import (
+    Capability,
+    ChainHop,
     FindingId,
     FindingKind,
     NodeKind,
@@ -72,10 +74,23 @@ def test_ids_of_different_types_do_not_collide() -> None:
     assert str(node_id(RUN, NodeKind.HOST, "x")) != str(task_id(RUN, TaskType.RECON, "x"))
 
 
+def _hop(finding: str, path: str = "/x") -> ChainHop:
+    return ChainHop(
+        finding_id=FindingId(finding),
+        call=ToolCall(tool=ToolName.HTTP_GET, target="web-01", path=path),
+        grants=frozenset({Capability("read:x")}),
+    )
+
+
 def test_chain_id_depends_on_hop_order() -> None:
-    a, b = FindingId("a"), FindingId("b")
+    a, b = _hop("a"), _hop("b")
     assert chain_id(RUN, [a, b]) == chain_id(RUN, [a, b])
     assert chain_id(RUN, [a, b]) != chain_id(RUN, [b, a])
+
+
+def test_corrected_replay_is_a_different_chain() -> None:
+    """A rejected proposal must not block a corrected one that reuses the same findings."""
+    assert chain_id(RUN, [_hop("a", "/wrong")]) != chain_id(RUN, [_hop("a", "/right")])
 
 
 def test_task_id_is_stable_for_the_same_follow_up() -> None:
