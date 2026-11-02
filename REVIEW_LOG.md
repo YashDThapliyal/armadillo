@@ -129,3 +129,11 @@ Findings: critical 0, major 2, minor 0.
 | --- | --- | --- |
 | Major | `llm/router.py`: a token can be acquired, then the event loop stalls, so two sends land closer together than the rate allows | Disagree. Justification: a client-side limiter only approximates spacing, and any stall between admission and the socket has this effect, with or without this code. The cost is an occasional extra 429, which backoff already handles, and it has no budget or safety impact. Coupling admission to the send would add locking to the hottest path for no real benefit. |
 | Major | `llm/router.py`: a `Retry-After` under the backoff cap delays only the caller that received it | Fixed. Any `Retry-After` pauses the provider for all callers, with a concurrent-caller test. |
+
+## Phase 1 round 5 (fix diff)
+
+Findings: critical 0, major 0, minor 1. Phase 1 has no open critical or major findings.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Minor | `llm/breaker.py`: `Retry-After: 0` announces a hold and evicts queued calls | Deferred to the Phase 2 fix batch. Announce a hold only when its deadline is in the future. |
