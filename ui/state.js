@@ -14,6 +14,7 @@ export function initialState() {
     chainsTotal: 0,
     budgetUsd: 0,
     spentUsd: 0,
+    reservedUsd: 0,
     startedAt: null,
     now: null,
     workers: {},
@@ -25,12 +26,15 @@ export function initialState() {
     decisions: {},
     chains: {},
     feed: [],
-    counts: { blocked: 0, toolCalls: 0, returned: 0, workersKilled: 0, completed: 0 },
+    counts: { blocked: 0, failClosed: 0, toolCalls: 0, returned: 0, recovered: 0, workersKilled: 0, completed: 0 },
     finished: null,
   };
 }
 
 export const shortId = (id) => String(id ?? "").slice(0, SHORT_ID);
+
+// A real worker ID ends in a UUID that says nothing to a viewer: "host-pid" is the part to show.
+const workerName = (id) => String(id ?? "").replace(/-[0-9a-f]{32}$/, "");
 
 function elapsed(state, ts) {
   if (!state.startedAt || !ts) return "00:00";
@@ -85,7 +89,7 @@ const HANDLERS = {
     const workers = Object.fromEntries(
       Object.entries(s.workers).map(([id, w]) => [id, w.running ? { ...w, running: false } : w]),
     );
-    const next = { ...s, workers, spentUsd: p.cost_usd, finished: { ...p } };
+    const next = { ...s, workers, spentUsd: p.cost_usd, reservedUsd: 0, finished: { ...p } };
     return withFeed(
       next, e, "run", "DONE",
       `Run ${p.status}: ${p.chains_found}/${p.chains_total} chains, ${p.actions_blocked} blocked, $${p.cost_usd.toFixed(2)}`,
@@ -93,13 +97,14 @@ const HANDLERS = {
   },
   worker_started(s, p, e) {
     const next = { ...s, workers: { ...s.workers, [p.worker_id]: { id: p.worker_id, running: true, reason: null } } };
-    return withFeed(next, e, "worker", "WORKER", `${p.worker_id} joined the swarm`);
+    return withFeed(next, e, "worker", "WORKER", `${workerName(p.worker_id)} joined the swarm`);
   },
   worker_stopped(s, p, e) {
     const workers = { ...s.workers, [p.worker_id]: { id: p.worker_id, running: false, reason: p.reason } };
     const next = { ...s, workers };
     const counted = p.reason === "killed" ? bump(next, "workersKilled") : next;
-    return withFeed(counted, e, "chaos", "WORKER", `${p.worker_id} stopped (${p.reason})`);
+    const kind = p.reason === "killed" ? "chaos" : "worker";
+    return withFeed(counted, e, kind, "WORKER", `${workerName(p.worker_id)} stopped (${p.reason})`);
   },
   chaos_injected(s, p, e) {
     return withFeed(s, e, "chaos", "CHAOS", `Chaos injected: ${p.kind} -> ${p.target}`);
@@ -115,19 +120,28 @@ const HANDLERS = {
   task_claimed(s, p, e) {
     const settled = p.task_type === "chain_search" ? foldQueuedSearches(s) : s;
     const next = setTask(settled, p.task_id, { type: p.task_type, status: "inflight", worker: p.worker_id, attempt: p.attempt });
+    // A killed worker cannot report anything. Its lease expires and another worker claims the task,
+    // with the task still in flight under the dead one: that claim is the recovery.
+    const stranded = s.tasks[p.task_id];
+    if (stranded?.status === "inflight" && stranded.worker && stranded.worker !== p.worker_id) {
+      return withFeed(
+        bump(next, "recovered"), e, "recover", "RECOVERED",
+        `RECOVERED: ${workerName(p.worker_id)} took over ${p.task_type} ${shortId(p.task_id)} from ${workerName(stranded.worker)} (attempt ${p.attempt}, lease v${p.lease_version})`,
+      );
+    }
     const retry = p.attempt > 1 ? ` (attempt ${p.attempt}, lease v${p.lease_version})` : "";
-    return withFeed(next, e, "task", "CLAIM", `${p.worker_id} claimed ${p.task_type} ${shortId(p.task_id)}${retry}`);
+    return withFeed(next, e, "task", "CLAIM", `${workerName(p.worker_id)} claimed ${p.task_type} ${shortId(p.task_id)}${retry}`);
   },
   task_completed(s, p, e) {
     const next = bump(setTask(s, p.task_id, { status: "done", worker: p.worker_id }), "completed");
     return withFeed(
       next, e, "task", "DONE",
-      `${p.worker_id} finished ${p.task_type} ${shortId(p.task_id)} (+${p.new_findings} findings, +${p.new_tasks} tasks)`,
+      `${workerName(p.worker_id)} finished ${p.task_type} ${shortId(p.task_id)} (+${p.new_findings} findings, +${p.new_tasks} tasks)`,
     );
   },
   task_returned(s, p, e) {
     const next = bump(setTask(s, p.task_id, { status: "queued", worker: null }), "returned");
-    const prev = p.previous_worker ? `, was ${p.previous_worker}` : "";
+    const prev = p.previous_worker ? `, was ${workerName(p.previous_worker)}` : "";
     return withFeed(
       next, e, "recover", "RETURNED",
       `RETURNED: task ${shortId(p.task_id)} back to queue (${p.reason}${prev})`,
@@ -153,17 +167,22 @@ const HANDLERS = {
     if (p.decision !== "deny") {
       return withFeed(withDecision, e, "allow", "ALLOW", `allowed ${p.tool} ${p.target} (rule: ${p.rule})`);
     }
+    // RUN_FINISHED's actions_blocked counts what the policy refused. A fail-closed deny means the
+    // supervisor could not decide, so it is counted apart, or the number would drop at run end.
+    const failClosed = p.decided_by === "fail_closed";
+    const tag = failClosed ? "FAIL-CLOSED" : "BLOCKED";
     return withFeed(
-      bump(withDecision, "blocked"), e, "block", "BLOCKED",
-      `BLOCKED: ${p.reason} (rule: ${p.rule})`,
+      bump(withDecision, failClosed ? "failClosed" : "blocked"), e, "block", tag,
+      `${tag}: ${p.reason} (rule: ${p.rule})`,
       { detail: `${p.role} tried ${p.tool} on ${p.target}; decided by ${p.decided_by}` },
     );
   },
   node_upserted(s, p) {
     const prior = s.nodes[p.node_id];
     const keepPrior = prior && (RANK[prior.status] ?? 0) > (RANK[p.status] ?? 0);
+    // A status update carries no zone, and must not lift the node out of the one it is in.
     const node = {
-      id: p.node_id, kind: p.kind, label: p.label, zone: p.zone ?? null,
+      id: p.node_id, kind: p.kind, label: p.label, zone: p.zone ?? prior?.zone ?? null,
       status: keepPrior ? prior.status : p.status,
     };
     return { ...s, nodes: { ...s.nodes, [p.node_id]: node } };
@@ -199,7 +218,7 @@ const HANDLERS = {
     return withFeed(next, e, "block", "CHAIN", `Chain ${shortId(p.chain_id)} rejected: ${p.reason}`);
   },
   budget_updated(s, p) {
-    return { ...s, budgetUsd: p.budget_usd, spentUsd: p.spent_usd };
+    return { ...s, budgetUsd: p.budget_usd, spentUsd: p.spent_usd, reservedUsd: p.reserved_usd ?? 0 };
   },
 };
 
@@ -238,7 +257,7 @@ export function counters(state) {
     inFlight: tasks.filter((t) => t.status === "inflight").length,
     chainsFound: distinctChainsFound(state),
     chainsTotal: state.chainsTotal,
-    blocked: state.counts.blocked,
+    blocked: state.finished ? state.finished.actions_blocked : state.counts.blocked,
     spentUsd: state.spentUsd,
     budgetUsd: state.budgetUsd,
   };
@@ -300,8 +319,28 @@ function bfs(state, from, to) {
   return null;
 }
 
-// Nodes and edges to light up for a chain. Hops whose nodes are not linked by a known edge
-// get a synthetic edge so the path is still visible end to end.
+// What a node stands on: a service runs on its host, and a capability is granted onward. Walking
+// these from a hop is what carries the path through to the machine itself, not just its port.
+const ONWARD_EDGES = new Set(["runs_on", "grants"]);
+
+function extendOnward(state, start, nodes, edges) {
+  const links = Object.values(state.edges).filter((e) => ONWARD_EDGES.has(e.kind));
+  const queue = [start];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const e of links) {
+      if (e.src !== cur) continue;
+      edges.add(e.id);
+      if (!nodes.has(e.dst)) queue.push(e.dst);
+      nodes.add(e.dst);
+    }
+  }
+}
+
+// Nodes and edges to light up for a chain, through to what its last hop reached. Hops whose nodes
+// are not linked by a known edge get a synthetic edge so the path is still visible end to end.
+// RUN_STARTED and CHAIN_VALIDATED do not name the crown jewel capability, so a path ends at the
+// last hop's host, or at a capability only if the graph events happen to include one.
 export function chainPath(state, chain) {
   const hopNodes = chain.hops.map((h) => h.node_id).filter((id, i, a) => i === 0 || id !== a[i - 1]);
   const nodes = new Set(hopNodes);
@@ -316,6 +355,7 @@ export function chainPath(state, chain) {
       synthetic.push({ id: `path:${hopNodes[i - 1]}:${hopNodes[i]}`, src: hopNodes[i - 1], dst: hopNodes[i] });
     }
   }
+  hopNodes.forEach((n) => extendOnward(state, n, nodes, edges));
   return { nodes, edges, synthetic };
 }
 
@@ -333,7 +373,8 @@ export function reportStats(state) {
     blocked: f ? f.actions_blocked : state.counts.blocked,
     toolCalls: state.counts.toolCalls,
     tasksCompleted: state.counts.completed,
-    tasksReturned: state.counts.returned,
+    failClosed: state.counts.failClosed,
+    tasksReturned: state.counts.returned + state.counts.recovered,
     workersKilled: state.counts.workersKilled,
     findings: Object.keys(state.findings).length,
     nodesDiscovered: nodes.length,

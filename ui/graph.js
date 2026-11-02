@@ -48,6 +48,7 @@ function stylesheet() {
     } },
     { selector: "edge.inchain", style: { width: 5, "line-color": v.chain, "target-arrow-color": v.chain, "line-style": "solid", color: v.chain, "z-index": 9 } },
     { selector: "edge.synthetic", style: { "line-style": "dashed", label: "" } },
+    { selector: "edge[kind = 'runs_on']", style: { label: "" } }, // too short a line to hold its label
   ];
 }
 

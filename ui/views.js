@@ -2,6 +2,7 @@
 import { clear, el } from "./dom.js";
 import { counters, evidenceForNode, reportStats, shortId, validatedChains } from "./state.js";
 
+const FEED_STICK_PX = 40;
 const byId = (id) => document.getElementById(id);
 
 export function renderCounters(state) {
@@ -12,18 +13,30 @@ export function renderCounters(state) {
     "c-inflight": String(c.inFlight),
     "c-chains": `${c.chainsFound} / ${c.chainsTotal}`,
     "c-blocked": String(c.blocked),
+    "c-failclosed": `+${state.counts.failClosed} fail-closed`,
     "c-spend": `$${c.spentUsd.toFixed(2)}`,
+    "c-budget": `of $${c.budgetUsd.toFixed(2)}${state.reservedUsd > 0 ? `, $${state.reservedUsd.toFixed(2)} held` : ""}`,
   };
   for (const [id, text] of Object.entries(values)) byId(id).textContent = text;
+  renderBudgetMeter(state);
+  byId("c-failclosed").classList.toggle("alert", state.counts.failClosed > 0);
   byId("c-blocked-tile").classList.toggle("alert", c.blocked > 0);
   byId("c-chains-tile").classList.toggle("alert", c.chainsFound > 0);
   byId("run-title").textContent = state.scenario ? `${state.scenario}` : "waiting for run";
   byId("run-status").textContent = state.finished ? state.finished.status : state.scenario ? "running" : "idle";
 }
 
+function renderBudgetMeter(state) {
+  const share = (usd) => (state.budgetUsd > 0 ? `${Math.min(100, (usd / state.budgetUsd) * 100)}%` : "0%");
+  byId("budget-spent").style.width = share(state.spentUsd);
+  byId("budget-reserved").style.width = share(state.reservedUsd);
+}
+
 export function renderFeed(state, onEvidence) {
   const list = byId("feed-list");
-  const stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const pane = list.parentElement; // the pane scrolls, not the list
+  const { scrollTop } = pane;
+  const stick = pane.scrollHeight - scrollTop - pane.clientHeight < FEED_STICK_PX;
   clear(list);
   for (const f of state.feed) {
     const row = el("li", { class: `feed-item k-${f.kind}` }, [
@@ -38,7 +51,7 @@ export function renderFeed(state, onEvidence) {
     }
     list.append(row);
   }
-  if (stick) list.scrollTop = list.scrollHeight;
+  pane.scrollTop = stick ? pane.scrollHeight : scrollTop; // emptying the list reset it
 }
 
 function decisionLine(state, verdictId) {
@@ -119,9 +132,10 @@ function hopBlock(state, hop, index) {
   return block;
 }
 
+const STAT_DECIMALS = { costUsd: 2, durationS: 1 };
 const STAT_LABELS = [
   ["status", "Status"], ["durationS", "Duration (s)"], ["costUsd", "Cost (USD)"], ["chainsFound", "Chains found"],
-  ["blocked", "Actions blocked"], ["toolCalls", "Tool calls"], ["tasksCompleted", "Tasks completed"],
+  ["blocked", "Actions blocked"], ["failClosed", "Fail-closed denies"], ["toolCalls", "Tool calls"], ["tasksCompleted", "Tasks completed"],
   ["tasksReturned", "Leases recovered"], ["workersKilled", "Workers killed"], ["findings", "Findings"],
   ["nodesCompromised", "Nodes compromised"], ["nodesDiscovered", "Nodes discovered"],
 ];
@@ -131,7 +145,7 @@ export function renderReport(state) {
   const stats = reportStats(state);
   const chains = validatedChains(state);
   body.append(el("h2", { text: `Kill chain report: ${state.scenario ?? "no run"}` }));
-  body.append(el("p", { class: "muted", text: `${stats.chainsFound} of ${stats.chainsTotal} chains validated, ${stats.blocked} actions blocked by the supervisor.` }));
+  body.append(el("p", { class: "muted", text: `${stats.chainsFound} of ${stats.chainsTotal} chains validated, ${stats.blocked} actions blocked by the supervisor, ${stats.failClosed} denied fail-closed.` }));
   if (!chains.length) body.append(el("p", { text: "No validated chain yet." }));
   for (const chain of chains) {
     body.append(el("h3", { text: `Chain ${shortId(chain.id)}: ${chain.weaknesses.join(" > ")}` }));
@@ -142,7 +156,8 @@ export function renderReport(state) {
   const grid = el("dl", { class: "r-stats" });
   for (const [key, label] of STAT_LABELS) {
     const raw = stats[key];
-    const text = typeof raw === "number" && key === "costUsd" ? raw.toFixed(2) : String(raw ?? "-");
+    const decimals = STAT_DECIMALS[key];
+    const text = typeof raw === "number" && decimals !== undefined ? raw.toFixed(decimals) : String(raw ?? "-");
     grid.append(el("div", { class: "r-stat" }, [el("dt", { text: label }), el("dd", { text })]));
   }
   body.append(el("h3", { text: "Run stats" }), grid);

@@ -174,3 +174,26 @@ body {
   .stage { grid-template-columns: 1fr 340px; }
   .tile { min-width: 100px; padding: 6px 10px; }
 }
+
+/* Live controls (WP-U.2) */
+.conn { font-weight: 600; }
+.conn[data-state="live"] { color: var(--st-compromised); }
+.conn[data-state="reconnecting"] { color: var(--vendor); }
+.run-controls { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.run-pick { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.run-pick select { max-width: 240px; min-width: 0; font-size: 12px; padding: 4px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; }
+.btn.chaos { background: var(--chain); border-color: var(--chain); color: #fff; }
+.btn.chaos:disabled { opacity: 0.45; cursor: not-allowed; }
+.tile-sub { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.tile-sub.alert { color: var(--chain); font-weight: 600; }
+.meter { display: flex; height: 4px; margin-top: 3px; border-radius: 2px; overflow: hidden; background: var(--line); }
+.meter-spent { display: block; background: var(--chain); }
+.meter-reserved { display: block; background: var(--st-probed); }
+
+/* With run controls in the bar, the counters take a row of their own. */
+.topbar:has(.run-controls:not([hidden])) { flex-wrap: wrap; row-gap: 8px; }
+.topbar:has(.run-controls:not([hidden])) .counters { order: 5; flex: 1 0 100%; flex-wrap: nowrap; }
+.topbar:has(.run-controls:not([hidden])) .tile { flex: 1 1 0; min-width: 0; padding: 4px 12px; }
+.topbar:has(.run-controls:not([hidden])) .tile-value { font-size: 20px; }
+.topbar:has(.run-controls:not([hidden])) #report-btn { margin-left: auto; }
+.run-pick select { max-width: 420px; }

@@ -1,13 +1,16 @@
 // Wiring: source -> event list -> replay(events, pos) -> views. Nothing here knows where the
-// events come from beyond the EventSource-shaped object returned by createSource().
+// events come from beyond the EventSource-shaped object a source hands it.
+import { fetchConfig } from "./api.js";
 import { GraphView } from "./graph.js";
-import { createSource } from "./sources.js";
-import { parseJsonl, replay } from "./state.js";
+import { RunControls } from "./runs.js";
+import { createSource, HistorySource, WebSocketSource } from "./sources.js";
+import { parseJsonl, reduce, replay } from "./state.js";
 import {
   nodeSelection, renderChainStrip, renderCounters, renderEvidencePanel, renderFeed, renderReport,
 } from "./views.js";
 
 const BASE_TICK_MS = 450;
+const LIVE_RENDER_MS = 100; // A backlog arrives faster than anyone can see, so renders are grouped.
 const DEFAULT_SOURCE = "fixtures/events_sample.jsonl";
 const $ = (id) => document.getElementById(id);
 
@@ -20,6 +23,10 @@ const ui = {
   selection: null, // {title, subtitle, ids}
   selectedNode: null,
   live: false,
+  following: false,
+  source: null,
+  renderTimer: null,
+  stateAt: 0,
   reportAuto: params.get("report") !== "0",
 };
 
@@ -30,6 +37,15 @@ function showError(message) {
   const banner = $("error-banner");
   banner.textContent = message;
   banner.hidden = false;
+}
+
+function clearError() {
+  $("error-banner").hidden = true;
+}
+
+function setConnection(text) {
+  $("conn").textContent = text;
+  $("conn").dataset.state = text;
 }
 
 function setTab(name) {
@@ -91,8 +107,20 @@ function markerKind(ev) {
   return null;
 }
 
+// Forward needs only the new events. Replaying from zero on every live event would cost more with
+// each one, while scrubbing back has no choice.
+function stateAt(pos) {
+  if (pos < ui.stateAt) {
+    state = replay(ui.events, pos);
+  } else {
+    for (let i = ui.stateAt; i < pos; i += 1) state = reduce(state, ui.events[i]);
+  }
+  ui.stateAt = pos;
+  return state;
+}
+
 function render() {
-  state = replay(ui.events, ui.pos);
+  stateAt(ui.pos);
   renderCounters(state);
   renderFeed(state, openEvidenceById);
   const stripWas = $("chain-strip").hidden;
@@ -110,6 +138,7 @@ function render() {
 
 function seek(pos) {
   ui.pos = Math.max(0, Math.min(pos, ui.events.length));
+  ui.following = ui.live && ui.pos === ui.events.length; // scrubbing back stops following the run
   render();
 }
 
@@ -173,6 +202,13 @@ function initialPosition() {
 
 function onEnd() {
   renderMarkers();
+  if (ui.live) {
+    setConnection("run over");
+    flushLive();
+    if (state.finished && ui.reportAuto && ui.pos === ui.events.length) setReport(true);
+    return;
+  }
+  setConnection("replay");
   const start = initialPosition();
   if (start !== null) {
     seek(start);
@@ -184,6 +220,18 @@ function onEnd() {
   }
 }
 
+function flushLive() {
+  clearTimeout(ui.renderTimer);
+  ui.renderTimer = null;
+  if (ui.following) ui.pos = ui.events.length;
+  renderMarkers();
+  render();
+}
+
+function scheduleLiveRender() {
+  if (ui.renderTimer === null) ui.renderTimer = setTimeout(flushLive, LIVE_RENDER_MS);
+}
+
 function onMessage(msg) {
   let event;
   try {
@@ -192,21 +240,63 @@ function onMessage(msg) {
     showError(`Dropped a malformed event: ${err.message}`);
     return;
   }
-  const following = ui.live && ui.pos === ui.events.length;
   ui.events = [...ui.events, event];
-  if (following) seek(ui.events.length);
+  if (ui.live) scheduleLiveRender();
 }
 
-function main() {
-  graph = new GraphView($("cy"), onNodeSelect);
-  bindControls();
-  const source = createSource(params.get("source") ?? DEFAULT_SOURCE);
-  ui.live = source.live;
+function attach(source) {
+  ui.source?.close();
+  stop();
+  clearTimeout(ui.renderTimer);
+  clearError();
+  Object.assign(ui, {
+    source, events: [], pos: 0, stateAt: 0, live: source.live, following: source.live,
+    selection: null, selectedNode: null, renderTimer: null,
+  });
+  state = replay([], 0);
+  setReport(false);
+  setTab("feed");
+  setConnection(source.live ? "connecting" : "loading");
+  source.addEventListener("open", () => { if (source.live) { setConnection("live"); clearError(); } });
+  source.addEventListener("reconnecting", () => setConnection("reconnecting"));
   source.addEventListener("message", onMessage);
   source.addEventListener("end", onEnd);
   source.addEventListener("error", (e) => showError(`Event source failed: ${e.message}`));
+  renderMarkers();
   render();
   source.start();
+}
+
+function selectRun(run) {
+  const url = new URL(location.href);
+  url.searchParams.set("run", run.id);
+  history.replaceState(null, "", url);
+  attach(run.status === "running" ? new WebSocketSource(run.id) : new HistorySource(run.id));
+}
+
+async function apiConfig() {
+  if (params.has("source")) return null; // an explicit file means no server is involved
+  try {
+    return await fetchConfig();
+  } catch (err) {
+    console.info(`No API here, showing the sample run (${err.message})`);
+    return null;
+  }
+}
+
+async function main() {
+  graph = new GraphView($("cy"), onNodeSelect);
+  bindControls();
+  render();
+  const config = await apiConfig();
+  if (config === null) {
+    attach(createSource(params.get("source") ?? DEFAULT_SOURCE));
+    return;
+  }
+  const controls = new RunControls({
+    config, wanted: params.get("run"), onSelect: selectRun, showError, clearError,
+  });
+  await controls.start();
 }
 
 main();
