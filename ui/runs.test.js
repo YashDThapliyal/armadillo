@@ -164,7 +164,7 @@ test("a pending retry stays enabled, is labelled a retry, and is not called a st
   controls(1, { runId: "run-1", requestId: "k-1" }).render();
   assert.equal(document.getElementById("chaos").disabled, false);
   assert.equal(label(), "Retry kill");
-  assert.match(reason(), /already sent/);
+  assert.match(reason(), /cannot kill a second worker/);
   assert.doesNotMatch(reason(), /stall/);
 });
 

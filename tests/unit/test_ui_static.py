@@ -24,7 +24,7 @@ def test_node_reducer_tests_pass() -> None:
     node = shutil.which("node")
     assert node is not None, "node is required for the UI reducer tests and is not on PATH"
     result = subprocess.run(  # noqa: S603 - fixed argv, no untrusted input
-        [node, "--test", str(UI / "state.test.js")],
+        [node, "--test", *map(str, sorted(UI.glob("*.test.js")))],
         capture_output=True,
         text=True,
         timeout=NODE_TIMEOUT_S,
