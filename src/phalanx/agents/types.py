@@ -1,0 +1,141 @@
+"""What the agent loop shares with the model and with roles.
+
+``AgentStep`` is the only thing a model can say. Everything a role contributes is either text for
+the model or a pure ``build_commit`` hook, so a role cannot reach a store, a tool, or the network.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Protocol, Self
+
+from pydantic import Field, model_validator
+
+from phalanx.core.types import (
+    Capability,
+    Chain,
+    EventDraft,
+    Finding,
+    FindingDraft,
+    Frozen,
+    GraphEdge,
+    GraphNode,
+    GraphSlice,
+    Task,
+    TaskDraft,
+    TaskId,
+    ToolCall,
+    ToolExecution,
+)
+from phalanx.llm.interface import ModelRole
+
+MAX_RATIONALE_CHARS = 500
+
+
+class AgentStep(Frozen):
+    """One model turn: a tool action, or a final answer, and never both.
+
+    Flat, with both branches nullable, because the providers' strict schemas require every property
+    and cannot express "one of these two objects" at the top level. An empty ``findings`` is a valid
+    answer meaning nothing was found, which is why it is distinct from null.
+    """
+
+    rationale: str = Field(default="", max_length=MAX_RATIONALE_CHARS)
+    action: ToolCall | None = None
+    findings: tuple[FindingDraft, ...] | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_of_action_or_findings(self) -> Self:
+        if (self.action is None) == (self.findings is None):
+            raise ValueError("a step needs exactly one of 'action' or 'findings'")
+        return self
+
+
+class TaskContext(Frozen):
+    """What the task starts from. ``chain`` is set only for a validation task, which replays it."""
+
+    task: Task
+    graph: GraphSlice
+    chain: Chain | None = None
+
+
+class CommitContext(Frozen):
+    """Trusted inputs to ``Role.build_commit``.
+
+    ``granted`` and ``executions`` come from ``ExecutionLog``. They are the ground truth about this
+    attempt. ``Finding.grants`` is only what the model claims, and must never decide attacker state.
+    """
+
+    context: TaskContext
+    findings: tuple[Finding, ...] = ()
+    granted: frozenset[Capability] = frozenset()
+    executions: tuple[ToolExecution, ...] = ()
+
+
+class CommitPlan(Frozen):
+    """What a role adds to a commit. The loop adds findings, grants, and their events.
+
+    ``events`` is for what only the role can describe, such as chain decisions. The loop gives each
+    one its dedupe key, overwriting any set here. Chain search triggers are the loop's job, so a
+    role does not emit them for new capabilities.
+    """
+
+    nodes: tuple[GraphNode, ...] = ()
+    edges: tuple[GraphEdge, ...] = ()
+    follow_ups: tuple[TaskDraft, ...] = ()
+    chains: tuple[Chain, ...] = ()
+    events: tuple[EventDraft, ...] = ()
+
+
+class Role(Protocol):
+    """What makes one kind of agent different from another. Holds no state and does no I/O."""
+
+    @property
+    def model_role(self) -> ModelRole: ...
+
+    @property
+    def system_prompt(self) -> str: ...
+
+    @property
+    def max_output_tokens(self) -> int: ...
+
+    def script_key(self, task: Task) -> str:
+        """Selects a scripted reply in tests. Real providers ignore it."""
+        ...
+
+    def slice_subjects(self, task: Task) -> tuple[str, ...] | None:
+        """Which subjects to read. None means the whole graph, and an empty tuple means nothing.
+
+        ``GraphStore.read_slice`` matches a subject exactly, so a role that wants the findings about
+        ``host:port`` as well as those about ``host`` must name both.
+        """
+        ...
+
+    def render_first_message(self, context: TaskContext) -> str:
+        """The first user message. Findings in the slice derive from hostile tool output."""
+        ...
+
+    def build_commit(self, context: CommitContext) -> CommitPlan:
+        """Turn validated findings into graph changes, follow-ups, and chains. Pure."""
+        ...
+
+
+class OutcomeStatus(StrEnum):
+    COMMITTED = "committed"
+    LEASE_LOST = "lease_lost"
+    # Handed back for another try. If no attempts remain, the queue buries the task instead.
+    RETRY = "retry"
+    DEAD_LETTERED = "dead_lettered"
+    REFUSED = "refused"
+
+
+class TaskOutcome(Frozen):
+    """How an attempt ended. ``reason`` is what the queue recorded, empty if nothing went wrong."""
+
+    task_id: TaskId
+    lease_version: int = Field(ge=1)
+    status: OutcomeStatus
+    reason: str = ""
+    new_findings: int = Field(default=0, ge=0)
+    new_tasks: int = Field(default=0, ge=0)
+    already_committed: bool = False
