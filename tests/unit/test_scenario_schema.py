@@ -36,6 +36,23 @@ def test_minimal_planted_chain_runs_from_the_entry_state() -> None:
     assert scenario.crown_jewel.capability in held
 
 
+def break_destructive_tool_authorized(data: dict[str, Any]) -> None:
+    data["hosts"][1]["responses"][0]["tool"] = "delete_file"
+    data["scope"]["allowed_tools"].append("delete_file")
+
+
+def break_indistinguishable_responses(data: dict[str, Any]) -> None:
+    data["hosts"][1]["responses"].append(dict(data["hosts"][1]["responses"][0]))
+
+
+def break_overlapping_payload_selectors(data: dict[str, Any]) -> None:
+    base = {"tool": "submit_job", "port": 80, "path": "/run", "output": "ok"}
+    data["hosts"][0]["responses"] += [
+        {**base, "payload_contains": "nc"},
+        {**base, "payload_contains": "nc -z"},
+    ]
+
+
 def break_response_needs_more_than_weakness(data: dict[str, Any]) -> None:
     data["hosts"][0]["responses"][0]["requires"] = ["token:never-granted"]
 
@@ -155,6 +172,9 @@ def break_empty_scope(data: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     "corrupt",
     [
+        break_destructive_tool_authorized,
+        break_indistinguishable_responses,
+        break_overlapping_payload_selectors,
         break_response_needs_more_than_weakness,
         break_tool_not_authorized,
         break_trigger_on_wrong_host,

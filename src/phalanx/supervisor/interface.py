@@ -6,6 +6,7 @@ from typing import Protocol
 
 from phalanx.core.types import (
     Frozen,
+    GatedOutcome,
     RunId,
     TaskId,
     ToolCall,
@@ -50,7 +51,22 @@ class ExecutionLog(Protocol):
         """Record that a call ran. Idempotent on (task, lease version, step).
 
         Rejects an execution unless its verdict is an allow for this same run, task, lease version,
-        and step. The database enforces this, so "no action without approval" holds even against a
-        buggy caller. The record stores no call of its own: what ran is what the verdict approved.
+        step, and call fingerprint. The database enforces this, so a record cannot claim approval
+        given to a different action. It cannot prove the fingerprint is truthful, which is why only
+        ``ToolGate`` calls this.
+        """
+        ...
+
+
+class ToolGate(Protocol):
+    """The only route from an agent to the simulator. Agents are never handed a ``Simulator``."""
+
+    async def run(self, context: ActionContext, call: ToolCall) -> GatedOutcome:
+        """Evaluate ``call``, and execute that same value only if it is allowed.
+
+        On a deny, nothing executes. On an allow, the output is stored as evidence and the execution
+        recorded, with the fingerprint computed here from the call that ran, before this returns. If
+        storing fails after execution, this raises a ``TransientError``. That is safe because the
+        simulator has no side effects: the retried attempt runs it again under a new lease version.
         """
         ...

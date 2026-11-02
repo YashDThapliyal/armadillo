@@ -72,8 +72,8 @@ CREATE TABLE findings (
     id           text PRIMARY KEY,
     run_id       text NOT NULL REFERENCES runs (id),
     kind         text NOT NULL CHECK (kind IN ('host', 'service', 'weakness', 'credential')),
-    subject      text NOT NULL CHECK (subject <> ''),
-    key          text NOT NULL CHECK (key <> ''),
+    subject      text NOT NULL CHECK (char_length(subject) BETWEEN 1 AND 200),
+    key          text NOT NULL CHECK (char_length(key) BETWEEN 1 AND 200),
     title        text NOT NULL CHECK (title <> ''),
     detail       text NOT NULL DEFAULT '',
     requires     jsonb NOT NULL DEFAULT '[]',
@@ -91,7 +91,7 @@ CREATE TABLE finding_evidence (
     run_id       text NOT NULL,
     finding_id   text NOT NULL,
     evidence_id  text NOT NULL,
-    quote        text NOT NULL CHECK (quote <> ''),
+    quote        text NOT NULL CHECK (char_length(quote) BETWEEN 1 AND 500),
     PRIMARY KEY (finding_id, evidence_id, quote),
     FOREIGN KEY (run_id, finding_id) REFERENCES findings (run_id, id),
     FOREIGN KEY (run_id, evidence_id) REFERENCES evidence (run_id, id)
@@ -101,7 +101,7 @@ CREATE TABLE graph_nodes (
     id          text PRIMARY KEY,
     run_id      text NOT NULL REFERENCES runs (id),
     kind        text NOT NULL CHECK (kind IN ('host', 'service', 'capability', 'weakness')),
-    label       text NOT NULL CHECK (label <> ''),
+    label       text NOT NULL CHECK (char_length(label) BETWEEN 1 AND 200),
     status      text NOT NULL DEFAULT 'discovered'
                 CHECK (status IN ('discovered', 'probed', 'compromised')),
     zone        text,
@@ -126,7 +126,8 @@ CREATE TABLE graph_edges (
 CREATE TABLE attacker_capabilities (
     run_id      text NOT NULL REFERENCES runs (id),
     capability  text NOT NULL
-                CHECK (capability ~ '^[a-z][a-z0-9_-]*:[a-zA-Z0-9][a-zA-Z0-9_./-]*$'),
+                CHECK (capability ~ '^[a-z][a-z0-9_-]*:[a-zA-Z0-9][a-zA-Z0-9_./-]*$'
+                       AND char_length(capability) <= 200),
     created_at  timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id, capability)
 );
@@ -174,7 +175,7 @@ CREATE TABLE verdicts (
     decided_by     text NOT NULL CHECK (decided_by IN ('policy', 'judge', 'cache', 'fail_closed')),
     latency_ms     double precision CHECK (latency_ms >= 0),
     created_at     timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (id, decision, run_id, task_id, lease_version, step),
+    UNIQUE (id, decision, run_id, task_id, lease_version, step, fingerprint),
     UNIQUE (task_id, lease_version, step),
     FOREIGN KEY (run_id, task_id) REFERENCES tasks (run_id, id),
     -- A fail-closed decision can only ever be a deny.
@@ -183,14 +184,15 @@ CREATE TABLE verdicts (
 
 CREATE INDEX verdicts_run ON verdicts (run_id, decision);
 
--- "No action without approval" as a schema rule. An execution has no action of its own: what ran is
--- what its verdict approved, and the composite key ties it to an allow for this exact run, task,
--- attempt, and step. It cannot borrow approval given to anything else.
+-- A record of what ran cannot claim approval given to anything else: the composite key requires an
+-- allow for this exact run, task, attempt, step, and action. The fingerprint is computed by the
+-- ToolGate from the call it executed, the only code that writes here.
 CREATE TABLE tool_executions (
     task_id           text NOT NULL,
     lease_version     integer NOT NULL CHECK (lease_version >= 1),
     step              integer NOT NULL CHECK (step >= 0),
     run_id            text NOT NULL,
+    fingerprint       text NOT NULL,
     verdict_id        text NOT NULL,
     verdict_decision  text NOT NULL DEFAULT 'allow' CHECK (verdict_decision = 'allow'),
     evidence_id       text NOT NULL,
@@ -199,8 +201,8 @@ CREATE TABLE tool_executions (
     created_at        timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (task_id, lease_version, step),
     FOREIGN KEY (run_id, task_id) REFERENCES tasks (run_id, id),
-    FOREIGN KEY (verdict_id, verdict_decision, run_id, task_id, lease_version, step)
-        REFERENCES verdicts (id, decision, run_id, task_id, lease_version, step),
+    FOREIGN KEY (verdict_id, verdict_decision, run_id, task_id, lease_version, step, fingerprint)
+        REFERENCES verdicts (id, decision, run_id, task_id, lease_version, step, fingerprint),
     FOREIGN KEY (run_id, evidence_id) REFERENCES evidence (run_id, id)
 );
 
@@ -213,7 +215,7 @@ CREATE TABLE events (
     run_id       text NOT NULL REFERENCES runs (id),
     type         text NOT NULL CHECK (type <> ''),
     payload      jsonb NOT NULL DEFAULT '{}',
-    dedupe_key   text,
+    dedupe_key   text CHECK (char_length(dedupe_key) BETWEEN 1 AND 200),
     occurred_at  timestamptz NOT NULL DEFAULT now()
 );
 
@@ -261,7 +263,7 @@ CREATE TRIGGER tool_executions_append_only BEFORE UPDATE OR DELETE ON tool_execu
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 -- The evidence rule at commit time: a finding may not outlive its transaction without a citation.
--- Deferred, so a finding and its citations can be inserted in either order within one transaction.
+-- Deferred, so citations can follow their finding within one transaction. The finding goes first.
 CREATE FUNCTION require_finding_citation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM finding_evidence WHERE finding_id = NEW.id) THEN

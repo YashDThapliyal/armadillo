@@ -45,6 +45,7 @@ def test_every_required_contract_exists() -> None:
         "ModelClient",
         "Simulator",
         "Supervisor",
+        "ToolGate",
         "UnitOfWork",
     }
 

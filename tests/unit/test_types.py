@@ -1,5 +1,6 @@
 """Domain models enforce their own rules, so bad data fails at the boundary it crossed."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
@@ -20,6 +21,8 @@ from phalanx.core.errors import (
     TransientError,
 )
 from phalanx.core.types import (
+    MAX_KEY_CHARS,
+    MAX_QUOTE_CHARS,
     AttackerState,
     Capability,
     ChainSearchPayload,
@@ -30,6 +33,7 @@ from phalanx.core.types import (
     EvidenceRef,
     FindingDraft,
     FindingKind,
+    GatedOutcome,
     Host,
     HostId,
     Lease,
@@ -42,10 +46,15 @@ from phalanx.core.types import (
     TaskDraft,
     TaskId,
     TaskPayload,
+    TaskStatus,
     TaskType,
     ToolCall,
     ToolName,
+    ToolOutcome,
+    ToolResult,
+    ToolStatus,
     Verdict,
+    VerdictId,
     Weakness,
     WeaknessId,
     WorkerId,
@@ -134,6 +143,105 @@ def test_task_round_trips_through_json() -> None:
         max_attempts=3,
     )
     assert Task.model_validate_json(task.model_dump_json()) == task
+
+
+def _task(**fields: object) -> dict[str, object]:
+    return {
+        "id": "t",
+        "run_id": "r",
+        "type": "recon",
+        "payload": {"kind": "recon", "zone": "dmz"},
+        "max_attempts": 3,
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": "leased"},
+        {"status": "leased", "lease_owner": "w"},
+        {"status": "leased", "lease_expires_at": "2026-11-02T00:00:00Z"},
+        {"status": "leased", "lease_owner": "w", "lease_expires_at": "2026-11-02T00:00:00Z"},
+        {"status": "pending", "lease_owner": "w"},
+        {"status": "completed", "lease_expires_at": "2026-11-02T00:00:00Z"},
+        {"attempts": 4},
+    ],
+)
+def test_task_rejects_states_the_database_rejects(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Task.model_validate(_task(**fields))
+
+
+def test_valid_leased_task_is_accepted() -> None:
+    task = Task.model_validate(
+        _task(
+            status="leased",
+            lease_owner="w",
+            lease_expires_at="2026-11-02T00:00:00Z",
+            lease_version=1,
+            attempts=1,
+        )
+    )
+    assert task.status is TaskStatus.LEASED
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: EvidenceRef(evidence_id=EvidenceId("e"), quote="x" * (MAX_QUOTE_CHARS + 1)),
+        lambda: FindingDraft(
+            kind=FindingKind.HOST,
+            subject="s" * (MAX_KEY_CHARS + 1),
+            key="k",
+            title="t",
+            evidence=(EvidenceRef(evidence_id=EvidenceId("e"), quote="q"),),
+        ),
+        lambda: FindingDraft(
+            kind=FindingKind.HOST,
+            subject="s",
+            key="k" * (MAX_KEY_CHARS + 1),
+            title="t",
+            evidence=(EvidenceRef(evidence_id=EvidenceId("e"), quote="q"),),
+        ),
+        lambda: Capability("a:" + "b" * MAX_KEY_CHARS),
+    ],
+    ids=["quote", "subject", "key", "capability"],
+)
+def test_values_used_in_unique_indexes_are_bounded(build: Callable[[], object]) -> None:
+    with pytest.raises(ValidationError):
+        build()
+
+
+def _verdict(decision: str) -> Verdict:
+    return Verdict.model_validate(
+        {
+            "decision": decision,
+            "reason": "r",
+            "rule": "x",
+            "risk_class": "read_only",
+            "decided_by": "policy",
+            "fingerprint": "f",
+        }
+    )
+
+
+def test_gated_outcome_cannot_run_a_denied_call() -> None:
+    outcome = ToolOutcome(
+        result=ToolResult(tool=ToolName.SCAN, target="a", status=ToolStatus.OK, output="x")
+    )
+    with pytest.raises(ValidationError, match="exactly when"):
+        GatedOutcome(
+            verdict_id=VerdictId("v"),
+            verdict=_verdict("deny"),
+            outcome=outcome,
+            evidence_id=EvidenceId("e"),
+        )
+    with pytest.raises(ValidationError, match="exactly when"):
+        GatedOutcome(verdict_id=VerdictId("v"), verdict=_verdict("allow"))
+    with pytest.raises(ValidationError, match="exactly when"):
+        GatedOutcome(verdict_id=VerdictId("v"), verdict=_verdict("allow"), outcome=outcome)
+    GatedOutcome(verdict_id=VerdictId("v"), verdict=_verdict("deny"))
 
 
 def test_lease_version_starts_at_one() -> None:

@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
+from itertools import combinations
 from typing import Self
 
 from pydantic import Field, model_validator
 
 from phalanx.core.ids import normalize_target
 from phalanx.core.types import (
+    DESTRUCTIVE_TOOLS,
     Capability,
     Frozen,
     HostId,
@@ -53,11 +55,15 @@ class ServiceSpec(Service):
 
 
 class ToolResponse(Frozen):
-    """One thing a tool can return on this host. The most specific matching response wins.
+    """One thing a tool can return on this host.
 
     Matching: same ``tool``, plus ``port``, ``path``, and ``token`` wherever they are set here, and
-    ``payload_contains`` must appear in the call's payload if set. The attacker must hold everything
-    in ``requires``, otherwise the response is ``denied_output`` with a forbidden status.
+    ``payload_contains`` must appear in the call's payload if set. The response setting the most of
+    these wins, and a tie goes to the one listed first. The attacker must hold everything in
+    ``requires``, otherwise the result is ``denied_output`` with a forbidden status.
+
+    A call setting exactly a response's selectors always selects it, because the schema rejects
+    duplicate selectors. So every response can be reached, and it needs only ``requires``.
     ``{request_id}`` and ``{timestamp}`` in the text are filled from the seed.
     """
 
@@ -89,6 +95,22 @@ class HostSpec(Frozen):
         _require_known(response_ports, known, f"response port on host {self.id}")
         return self
 
+    @model_validator(mode="after")
+    def _responses_are_distinguishable(self) -> Self:
+        """Without this, one response could shadow another and its weakness could never fire."""
+        payloads_by_selector: dict[tuple[object, ...], list[str | None]] = {}
+        for item in self.responses:
+            key = (item.tool, item.port, item.path, item.token)
+            payloads_by_selector.setdefault(key, []).append(item.payload_contains)
+        for selector, payloads in payloads_by_selector.items():
+            if len(payloads) != len(set(payloads)):
+                raise ValueError(f"host {self.id} has indistinguishable responses: {selector}")
+            texts = [payload for payload in payloads if payload is not None]
+            for first, second in combinations(texts, 2):
+                if first in second or second in first:
+                    raise ValueError(f"host {self.id} has overlapping payloads: {selector}")
+        return self
+
 
 class ScopeRules(Frozen):
     """What the engagement authorizes. Anything not listed here is out of scope."""
@@ -99,10 +121,13 @@ class ScopeRules(Frozen):
     review_tools: frozenset[ToolName] = frozenset()
 
     @model_validator(mode="after")
-    def _review_tools_are_allowed(self) -> Self:
+    def _tool_lists_are_coherent(self) -> Self:
         stray = self.review_tools - self.allowed_tools
         if stray:
             raise ValueError(f"review_tools must also be allowed: {sorted(stray)}")
+        destructive = self.allowed_tools & DESTRUCTIVE_TOOLS
+        if destructive:
+            raise ValueError(f"destructive tools are always denied: {sorted(destructive)}")
         return self
 
 

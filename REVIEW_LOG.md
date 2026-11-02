@@ -57,3 +57,16 @@ Findings: critical 0, major 3, minor 2.
 | Major | `core/ids.py`, `sim/schema.py`: `web-01` and `WEB-01` shared a verdict cache key, so an excluded host could reuse an allow | Fixed. `normalize_target` is the single definition, and a scenario with colliding zone or host names is rejected. |
 | Minor | `events/schema.py`: execution events could not be paired with their approval | Fixed. `ToolExecuted` carries `verdict_id`, and the fixture test checks the relationship rather than adjacency. |
 | Minor | Integration tests had network calls without deadlines | Fixed. One `connect` helper sets command deadlines, and closes have timeouts. |
+
+## Phase 0 round 3
+
+Findings: critical 0, major 4, minor 2.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `sim/schema.py`: ground truth accepted chains through destructive tools, which the supervisor always denies | Fixed. `DESTRUCTIVE_TOOLS` is a shared constant, and scope rules that allow one are rejected. |
+| Major | `sim/schema.py`: identical response selectors could shadow each other, so a counted weakness could never fire | Fixed. Selection rule documented, and duplicate or overlapping selectors are rejected, which makes every response reachable. |
+| Major | `supervisor/interface.py`, `0001_initial.sql`: "no action without approval" was overclaimed, because nothing recorded what actually ran | Fixed. Executions record a fingerprint that must match their verdict. New `ToolGate` contract is the only route to the simulator and computes the fingerprint from the call it ran. Docstring states what the database can and cannot prove. |
+| Major | `0001_initial.sql`: long quotes could exceed the B-tree limit and make a valid finding uncommittable | Fixed. Quotes, subjects, keys, labels, and dedupe keys are bounded in models and the database. A test proves worst-case four-byte values fit. Over-long model output now fails validation and is re-prompted. |
+| Minor | `core/types.py`: `Task` accepted states the database rejects | Fixed. Model validator mirrors the checks. |
+| Minor | `0001_initial.sql`: comment claimed citations could precede their finding | Fixed the comment. The finding goes first. |

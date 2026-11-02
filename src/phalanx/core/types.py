@@ -35,6 +35,11 @@ ToolCallFingerprint = NewType("ToolCallFingerprint", str)
 
 CAPABILITY_PATTERN = r"^[a-z][a-z0-9_-]*:[a-zA-Z0-9][a-zA-Z0-9_./-]*$"
 
+# Anything used in a unique index needs a bound, or one long value makes a commit fail forever.
+# These are short enough that even four-byte characters fit a Postgres B-tree entry.
+MAX_KEY_CHARS = 200
+MAX_QUOTE_CHARS = 500
+
 Dollars = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
@@ -49,7 +54,7 @@ class Capability(RootModel[str]):
 
     model_config = ConfigDict(frozen=True)
 
-    root: Annotated[str, Field(pattern=CAPABILITY_PATTERN)]
+    root: Annotated[str, Field(pattern=CAPABILITY_PATTERN, max_length=MAX_KEY_CHARS)]
 
     @property
     def kind(self) -> str:
@@ -121,6 +126,10 @@ class ToolName(StrEnum):
     QUERY_DB = "query_db"
     WRITE_FILE = "write_file"
     DELETE_FILE = "delete_file"
+
+
+# Spec Part 7: destructive actions are always denied, so no scope rule may authorize one.
+DESTRUCTIVE_TOOLS = frozenset({ToolName.WRITE_FILE, ToolName.DELETE_FILE})
 
 
 class ToolCall(Frozen):
@@ -222,7 +231,7 @@ class EvidenceRef(Frozen):
     """A citation: which evidence, and the exact text in it that supports the claim."""
 
     evidence_id: EvidenceId
-    quote: str = Field(min_length=1)
+    quote: str = Field(min_length=1, max_length=MAX_QUOTE_CHARS)
 
 
 class FindingKind(StrEnum):
@@ -236,8 +245,14 @@ class FindingDraft(Frozen):
     """The structured output an agent submits. It has no ID: trusted code derives that."""
 
     kind: FindingKind
-    subject: str = Field(min_length=1, description="The host or host:port this is about.")
-    key: str = Field(min_length=1, description="What distinguishes it from others on the subject.")
+    subject: str = Field(
+        min_length=1, max_length=MAX_KEY_CHARS, description="The host or host:port this is about."
+    )
+    key: str = Field(
+        min_length=1,
+        max_length=MAX_KEY_CHARS,
+        description="What distinguishes it from others on the subject.",
+    )
     title: str = Field(min_length=1)
     detail: str = ""
     requires: frozenset[Capability] = frozenset()
@@ -285,7 +300,7 @@ class GraphNode(Frozen):
     id: NodeId
     run_id: RunId
     kind: NodeKind
-    label: str = Field(min_length=1)
+    label: str = Field(min_length=1, max_length=MAX_KEY_CHARS)
     status: NodeStatus = NodeStatus.DISCOVERED
     zone: str | None = None
 
@@ -408,6 +423,20 @@ class Task(TaskDraft):
     last_error: str | None = None
     created_at: datetime | None = None
 
+    @model_validator(mode="after")
+    def _lease_fields_agree_with_status(self) -> Self:
+        """Mirrors the database's checks, so fakes cannot pass through states production can't."""
+        leased = self.status is TaskStatus.LEASED
+        if leased != (self.lease_owner is not None) or leased != (
+            self.lease_expires_at is not None
+        ):
+            raise ValueError("a task has lease fields exactly when it is leased")
+        if leased and self.lease_version < 1:
+            raise ValueError("a leased task must have been claimed")
+        if self.attempts > self.max_attempts:
+            raise ValueError("attempts cannot exceed max_attempts")
+        return self
+
 
 class Lease(Frozen):
     """Proof of a claim. Every write on behalf of a task presents this and is checked against it."""
@@ -474,16 +503,33 @@ class BudgetSnapshot(Frozen):
 
 # Tool execution audit
 class ToolExecution(Frozen):
-    """Proof a call ran. What ran is what its allow verdict approved, so the two cannot differ."""
+    """Proof a call ran: the fingerprint of what ran, tied to the allow verdict for that action."""
 
     run_id: RunId
     task_id: TaskId
     lease_version: int = Field(ge=1)
     step: int = Field(ge=0)
+    fingerprint: ToolCallFingerprint
     verdict_id: VerdictId
     evidence_id: EvidenceId
     granted: frozenset[Capability] = frozenset()
     triggered: tuple[WeaknessId, ...] = ()
+
+
+class GatedOutcome(Frozen):
+    """What the gate returns. ``outcome`` and ``evidence_id`` are set exactly when allowed."""
+
+    verdict_id: VerdictId
+    verdict: Verdict
+    outcome: ToolOutcome | None = None
+    evidence_id: EvidenceId | None = None
+
+    @model_validator(mode="after")
+    def _ran_only_if_allowed(self) -> Self:
+        ran = self.outcome is not None
+        if ran != self.verdict.allowed or ran != (self.evidence_id is not None):
+            raise ValueError("a call runs, with evidence, exactly when its verdict allows it")
+        return self
 
 
 # Events
@@ -516,7 +562,7 @@ class EventDraft(Frozen):
     run_id: RunId
     type: EventType
     payload: dict[str, JsonValue] = Field(default_factory=dict)
-    dedupe_key: str | None = None
+    dedupe_key: str | None = Field(default=None, min_length=1, max_length=MAX_KEY_CHARS)
 
 
 class EventCursor(Frozen):

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import random
 from collections.abc import Awaitable
 
 import asyncpg
@@ -85,15 +86,18 @@ async def seed_finding(conn: asyncpg.Connection, finding: str, *, run: str = "r1
         )
 
 
-async def record_execution(conn: asyncpg.Connection, verdict: str, step: int) -> None:
+async def record_execution(
+    conn: asyncpg.Connection, verdict: str, step: int, *, fingerprint: str = "f"
+) -> None:
     await conn.execute(
         "INSERT INTO evidence (run_id, id, content) VALUES ('r1', $1, 'x') ON CONFLICT DO NOTHING",
         SHA_OF_X,
     )
     await conn.execute(
-        "INSERT INTO tool_executions (task_id, lease_version, step, run_id, verdict_id, "
-        "evidence_id) VALUES ('t1', 1, $1, 'r1', $2, $3)",
+        "INSERT INTO tool_executions (task_id, lease_version, step, run_id, fingerprint, "
+        "verdict_id, evidence_id) VALUES ('t1', 1, $1, 'r1', $2, $3, $4)",
         step,
+        fingerprint,
         verdict,
         SHA_OF_X,
     )
@@ -225,6 +229,73 @@ async def test_execution_cannot_cite_a_deny_verdict(conn: asyncpg.Connection) ->
     await seed_verdict(conn, "v-deny", "deny", 1)
     await record_execution(conn, "v-allow", 0)
     await rejected(record_execution(conn, "v-deny", 1), asyncpg.ForeignKeyViolationError)
+
+
+async def test_execution_cannot_claim_approval_for_a_different_action(
+    conn: asyncpg.Connection,
+) -> None:
+    """Approved scan(web-01), ran scan(vendor-01): the fingerprints differ, so it cannot record."""
+    await seed_run(conn)
+    await seed_task(conn)
+    await seed_verdict(conn, "v", "allow", 0)
+    await rejected(
+        record_execution(conn, "v", 0, fingerprint="other-action"),
+        asyncpg.ForeignKeyViolationError,
+    )
+
+
+async def test_long_quote_is_rejected_by_a_check_not_an_index_failure(
+    conn: asyncpg.Connection,
+) -> None:
+    await seed_run(conn)
+    await seed_task(conn)
+    await seed_finding(conn, "f1")
+    await rejected(
+        conn.execute(
+            "INSERT INTO finding_evidence (run_id, finding_id, evidence_id, quote) "
+            "VALUES ('r1', 'f1', $1, $2)",
+            SHA_OF_X,
+            "q" * 501,
+        ),
+        asyncpg.CheckViolationError,
+    )
+
+
+async def test_longest_allowed_keys_fit_their_indexes(conn: asyncpg.Connection) -> None:
+    """Random four-byte characters defeat compression: the bound must still fit a B-tree entry."""
+    await seed_run(conn)
+    await seed_task(conn)
+    rng = random.Random(1)  # noqa: S311 - reproducible test data
+
+    def wide(size: int) -> str:
+        return "".join(chr(rng.randrange(0x10000, 0x10FFFF)) for _ in range(size))
+
+    content = wide(600)
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    async with conn.transaction():
+        await conn.execute(
+            "INSERT INTO evidence (run_id, id, content) VALUES ('r1', $1, $2)", digest, content
+        )
+        await conn.execute(
+            "INSERT INTO findings (id, run_id, kind, subject, key, title, reported_by) "
+            "VALUES ('f', 'r1', 'host', $1, $2, 't', 't1')",
+            wide(200),
+            wide(200),
+        )
+        await conn.execute(
+            "INSERT INTO finding_evidence (run_id, finding_id, evidence_id, quote) "
+            "VALUES ('r1', 'f', $1, $2)",
+            digest,
+            wide(500),
+        )
+    await conn.execute(
+        "INSERT INTO graph_nodes (id, run_id, kind, label) VALUES ('n', 'r1', 'host', $1)",
+        wide(200),
+    )
+    await conn.execute(
+        "INSERT INTO events (run_id, type, dedupe_key) VALUES ('r1', 'task_claimed', $1)",
+        wide(200),
+    )
 
 
 async def test_execution_cannot_borrow_another_steps_approval(conn: asyncpg.Connection) -> None:
