@@ -80,3 +80,12 @@ Findings: critical 0, major 2, minor 1.
 | Major | `0001_initial.sql`: editing an existing migration breaks upgrades | Disagree. Justification: contracts are not frozen until Checkpoint 0, and this migration has only been applied to disposable per-test databases. The compose database has no migrations table. Adding forward migrations for a schema nobody runs would only add noise. After the `contracts-v1` tag, migrations are immutable and the runner's checksum enforces that. |
 | Major | `core/types.py`: `GatedOutcome` carried ground truth to agent code | Fixed. It exposes `result` and marks `granted` and `triggered` as excluded from dumps and `repr`. Test proves no serialization leaks them. |
 | Minor | `sim/schema.py`: rejected reachable responses where the more specific payload is listed first | Fixed. Only an earlier payload contained in a later one is rejected. Tests cover both orders. |
+
+## Phase 0 round 5 (fix diff only)
+
+Findings: critical 0, major 2, minor 0.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `core/types.py`: a deny verdict could carry capability grants | Fixed by removal. `GatedOutcome` no longer holds grants. Trusted code reads them through `ExecutionLog.for_attempt`, where a denied call has no record. |
+| Major | `core/types.py`: `dict(gated)` still exposed ground truth despite field exclusion | Fixed by removal. A test pins the exact field set of `GatedOutcome` and `ToolResult`, so there is no place to hold the answer key. |

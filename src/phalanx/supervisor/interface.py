@@ -57,6 +57,13 @@ class ExecutionLog(Protocol):
         """
         ...
 
+    async def for_attempt(self, task_id: TaskId, lease_version: int) -> tuple[ToolExecution, ...]:
+        """Every execution of one attempt, by step. How trusted code learns what was granted.
+
+        Only allowed calls have records, so a denied call can never contribute a capability.
+        """
+        ...
+
 
 class ToolGate(Protocol):
     """The only route from an agent to the simulator. Agents are never handed a ``Simulator``."""

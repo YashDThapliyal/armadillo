@@ -244,18 +244,10 @@ def test_gated_outcome_cannot_run_a_denied_call() -> None:
     GatedOutcome(verdict_id=VerdictId("v"), verdict=_verdict("deny"))
 
 
-def test_gated_outcome_never_serializes_ground_truth() -> None:
-    gated = GatedOutcome(
-        verdict_id=VerdictId("v"),
-        verdict=_verdict("allow"),
-        result=_result(),
-        evidence_id=EvidenceId("e"),
-        granted=frozenset({cap("secret:answer")}),
-        triggered=(WeaknessId("secret-weakness"),),
-    )
-    assert gated.granted == {cap("secret:answer")}
-    for rendered in (gated.model_dump_json(), repr(gated), str(gated.model_dump())):
-        assert "secret" not in rendered
+def test_gated_outcome_has_no_ground_truth_to_leak() -> None:
+    """The agent-facing object must not even have a place to hold the answer key."""
+    assert set(GatedOutcome.model_fields) == {"verdict_id", "verdict", "result", "evidence_id"}
+    assert set(ToolResult.model_fields) == {"tool", "target", "status", "output"}
 
 
 def test_lease_version_starts_at_one() -> None:

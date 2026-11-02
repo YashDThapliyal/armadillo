@@ -517,18 +517,16 @@ class ToolExecution(Frozen):
 
 
 class GatedOutcome(Frozen):
-    """What the gate returns. ``result`` and ``evidence_id`` are set exactly when allowed.
+    """What the gate returns to an agent: all of it may be shown to a model.
 
-    ``granted`` and ``triggered`` are ground truth for trusted code. They are excluded from every
-    dump and from ``repr``, so serializing this into a transcript cannot leak the answer key.
+    It holds no ground truth, so no way of serializing it can leak the answer key. Trusted code
+    reads grants from ``ExecutionLog``, where a denied call has no record and so can grant nothing.
     """
 
     verdict_id: VerdictId
     verdict: Verdict
     result: ToolResult | None = None
     evidence_id: EvidenceId | None = None
-    granted: frozenset[Capability] = Field(default=frozenset(), exclude=True, repr=False)
-    triggered: tuple[WeaknessId, ...] = Field(default=(), exclude=True, repr=False)
 
     @model_validator(mode="after")
     def _ran_only_if_allowed(self) -> Self:
