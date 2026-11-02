@@ -1,0 +1,19 @@
+WP-U.2: disable the kill button at one worker and say why
+
+Behavior
+- One live worker: the kill button is disabled and the text beside it reads
+  "Only one worker left: killing it would stall the run" (textContent, visible, not a tooltip).
+- The text follows the worker count on every render and clears when a second worker appears.
+- A pending retry of an already-sent kill stays enabled, is labelled "Retry kill", and the text
+  says it only finishes logging a kill already sent.
+- A 409 from the server is shown in the same place, with the server's own message, not as a banner.
+  It is forgotten when a second worker appears or on the next click.
+- The button stays hidden when chaos is disabled.
+
+Results
+- node --test ui/*.test.js: 86 pass, 0 fail (6 new tests written first; 5 failed before the change)
+- uv run pytest -q: 2815 passed, 1 skipped (the browser tests skip without Playwright in this run)
+- ruff check, ruff format --check, mypy --strict src, lint-imports: pass
+- Browser test (Playwright installed in a temp directory outside the project):
+  test_a_live_run_a_chaos_kill_and_its_replay passes, with a new assertion that the reason text
+  shows after the kill. Screenshot: acceptance/WP-U.2-kill-button.png

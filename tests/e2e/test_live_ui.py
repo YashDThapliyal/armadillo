@@ -234,6 +234,10 @@ async def _live_run_with_chaos(page: Page, shots: Path) -> str:
     await page.wait_for_feed("RECOVERED:")
     await page.page.locator(".feed-item", has_text="RECOVERED:").first.scroll_into_view_if_needed()
     await page.screenshot(shots, "recovery")
+    # One worker is left: the button is off and the page says why, in text beside it.
+    await page.until("() => document.getElementById('chaos').disabled")
+    assert "Only one worker left" in await page.text("#chaos-reason")
+    await page.screenshot(shots, "kill-button")
     return page.page.url.split("run=")[1]
 
 

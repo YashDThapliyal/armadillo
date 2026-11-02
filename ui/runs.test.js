@@ -133,3 +133,64 @@ test("a completed kill of a run is followed by a fresh ID next time", async () =
   kills[1].answer(200, ok);
   await next;
 });
+
+// WP-U.2: the button says why it is disabled, in visible text.
+const reason = () => document.getElementById("chaos-reason").textContent;
+const label = () => document.getElementById("chaos").textContent;
+const LAST_WORKER = "Only one worker left: killing it would stall the run";
+
+test("one live worker shows the reason next to the disabled button", () => {
+  controls(1, null).render();
+  assert.equal(document.getElementById("chaos").disabled, true);
+  assert.equal(reason(), LAST_WORKER);
+  assert.equal(label(), "Kill a worker");
+});
+
+test("the reason updates live and clears when a second worker appears", () => {
+  const c = controls(1, null);
+  c.render();
+  assert.equal(reason(), LAST_WORKER);
+  c.runs = c.runs.map((r) => ({ ...r, live_workers: 2 }));
+  c.render();
+  assert.equal(reason(), "");
+  assert.equal(document.getElementById("chaos").disabled, false);
+  c.runs = c.runs.map((r) => ({ ...r, live_workers: 1 }));
+  c.render();
+  assert.equal(reason(), LAST_WORKER);
+  assert.equal(document.getElementById("chaos").disabled, true);
+});
+
+test("a pending retry stays enabled, is labelled a retry, and is not called a stall", () => {
+  controls(1, { runId: "run-1", requestId: "k-1" }).render();
+  assert.equal(document.getElementById("chaos").disabled, false);
+  assert.equal(label(), "Retry kill");
+  assert.match(reason(), /already sent/);
+  assert.doesNotMatch(reason(), /stall/);
+});
+
+test("a plain kill is labelled Kill a worker again after a retry is done", () => {
+  controls(1, { runId: "run-1", requestId: "k-1" }).render();
+  controls(2, null).render();
+  assert.equal(label(), "Kill a worker");
+  assert.equal(reason(), "");
+});
+
+test("no run chosen shows no reason", () => {
+  const c = controls(1, null);
+  c.current = null;
+  c.render();
+  assert.equal(reason(), "");
+});
+
+test("the server's 409 last_worker message is shown as the reason, not as an error banner", async () => {
+  const { c, kills } = rig();
+  const errors = [];
+  c.showError = (m) => errors.push(m);
+  c.pick("run-1");
+  const click = c.chaos();
+  kills[0].answer(409, { success: false, error: { code: "last_worker", message: "Refusing to kill the last worker." } });
+  await click;
+  assert.equal(reason(), "Refusing to kill the last worker.");
+  assert.deepEqual(errors, []);
+  assert.equal(c.pendingKills.has("run-1"), false);
+});

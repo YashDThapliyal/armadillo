@@ -5,6 +5,11 @@ import { el, clear } from "./dom.js";
 const REFRESH_MS = 3000;
 const SHORT_RUN_ID = 12;
 const HTTP_SERVER_ERROR_MIN = 500;
+const HTTP_CONFLICT = 409;
+const KILL_LABEL = "Kill a worker";
+const RETRY_LABEL = "Retry kill";
+const LAST_WORKER_REASON = "Only one worker left: killing it would stall the run";
+const RETRY_REASON = "A kill was already sent: retrying it only finishes logging it";
 const $ = (id) => document.getElementById(id);
 
 function optionLabel(run) {
@@ -24,6 +29,8 @@ export class RunControls {
     // Run ID -> request ID of a kill not yet answered for good. One entry per run, so that an
     // answer for one run can never touch another's.
     this.pendingKills = new Map();
+    // Run ID -> the server's own refusal text for a kill, shown until the worker count says more.
+    this.refusals = new Map();
   }
 
   async start() {
@@ -65,6 +72,7 @@ export class RunControls {
       const listed = await fetchRuns();
       const outside = this.current && !listed.some((r) => r.id === this.current);
       this.runs = outside ? [...listed, await fetchRun(this.current)] : listed;
+      this.forgetStaleRefusals();
       this.render();
     } catch (err) {
       this.showError(`Could not list runs: ${err.message}`);
@@ -91,6 +99,23 @@ export class RunControls {
     // A kill already sent but not confirmed may be retried whatever the count now says.
     const retrying = this.pendingKills.has(this.current);
     $("chaos").disabled = !run || (run.live_workers < 2 && !retrying);
+    $("chaos").textContent = retrying ? RETRY_LABEL : KILL_LABEL;
+    $("chaos-reason").textContent = this.chaosReason(run, retrying);
+  }
+
+  // A second worker has appeared, so the server's earlier refusal no longer applies.
+  forgetStaleRefusals() {
+    const stale = new Set(this.runs.filter((r) => r.live_workers >= 2).map((r) => r.id));
+    this.refusals = new Map([...this.refusals].filter(([id]) => !stale.has(id)));
+  }
+
+  // Plain words beside the button, never only a tooltip.
+  chaosReason(run, retrying) {
+    if (!run) return "";
+    const refused = this.refusals.get(run.id);
+    if (refused && run.live_workers < 2) return refused;
+    if (run.live_workers >= 2) return "";
+    return retrying ? RETRY_REASON : LAST_WORKER_REASON;
   }
 
   pick(runId) {
@@ -119,6 +144,7 @@ export class RunControls {
     const button = $("chaos");
     button.disabled = true;
     const runId = this.current;
+    this.refusals = new Map([...this.refusals].filter(([id]) => id !== runId));
     // Kept until the server has answered for good, so a click after a lost answer is a retry.
     const requestId = this.pendingKills.get(runId) ?? crypto.randomUUID();
     this.pendingKills = new Map([...this.pendingKills, [runId, requestId]]);
@@ -128,7 +154,11 @@ export class RunControls {
       this.clearError();
     } catch (err) {
       if (err.status < HTTP_SERVER_ERROR_MIN) this.settle(runId, requestId);
-      this.showError(`Chaos failed: ${err.message}`);
+      if (err.status === HTTP_CONFLICT) {
+        this.refusals = new Map([...this.refusals, [runId, err.message]]);
+      } else {
+        this.showError(`Chaos failed: ${err.message}`);
+      }
     }
     await this.refresh();
   }
