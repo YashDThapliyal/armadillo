@@ -198,3 +198,78 @@ test("claiming a chain search leaves other queued work alone", () => {
   const state = replay([enqueue("p", "probe", 1), claim("c", "chain_search", 2)]);
   assert.equal(state.tasks.p.status, "queued");
 });
+
+const decision = (verdict, decidedBy) => ({
+  type: "supervisor_decision",
+  seq: 1,
+  payload: {
+    verdict_id: verdict, decision: "deny", decided_by: decidedBy, reason: "r", rule: "x",
+    role: "recon", tool: "scan", target: "h", task_id: "t", risk_class: "probing", latency_ms: 1,
+  },
+});
+
+test("fail-closed denies are counted apart, so the blocked count cannot drop at run end", () => {
+  const events = [decision("v1", "policy"), decision("v2", "fail_closed"), decision("v3", "judge")];
+  const live = events.reduce(reduce, initialState());
+  assert.equal(counters(live).blocked, 2);
+  assert.equal(live.counts.failClosed, 1);
+  assert.equal(live.feed[1].tag, "FAIL-CLOSED");
+  const finished = {
+    type: "run_finished", seq: 9,
+    payload: { status: "completed", chains_found: 0, chains_total: 1, actions_blocked: 2, cost_usd: 0, duration_s: 1 },
+  };
+  const done = reduce(live, finished);
+  assert.equal(counters(done).blocked, 2);
+  assert.equal(done.counts.failClosed, 1);
+  assert.equal(reportStats(done).failClosed, 1);
+});
+
+test("a status update with no zone leaves a node in its zone", () => {
+  const upsert = (status, zone) => ({ type: "node_upserted", payload: { node_id: "n", kind: "host", label: "web-01", status, zone } });
+  const state = [upsert("discovered", "dmz"), upsert("probed", null)].reduce(reduce, initialState());
+  assert.equal(state.nodes.n.zone, "dmz");
+  assert.equal(state.nodes.n.status, "probed");
+});
+
+test("the budget meter's numbers come from budget events, and a finished run holds nothing", () => {
+  const budget = { type: "budget_updated", payload: { budget_usd: 5, reserved_usd: 0.25, spent_usd: 1.5 } };
+  const live = reduce(initialState(), budget);
+  assert.deepEqual([live.budgetUsd, live.reservedUsd, live.spentUsd], [5, 0.25, 1.5]);
+  const finished = {
+    type: "run_finished",
+    payload: { status: "completed", chains_found: 0, chains_total: 0, actions_blocked: 0, cost_usd: 1.5, duration_s: 1 },
+  };
+  assert.equal(reduce(live, finished).reservedUsd, 0);
+});
+
+test("a task taken over from a killed worker shows as recovered", () => {
+  const claim = (worker, attempt) => ({
+    type: "task_claimed", seq: attempt,
+    payload: { task_id: "t", task_type: "probe", worker_id: worker, lease_version: attempt, attempt },
+  });
+  const state = [claim("a", 1), claim("b", 2)].reduce(reduce, initialState());
+  assert.equal(state.counts.recovered, 1);
+  assert.equal(reportStats(state).tasksReturned, 1);
+  const recovered = state.feed.filter((f) => f.kind === "recover");
+  assert.equal(recovered.length, 1);
+  assert.match(recovered[0].text, /RECOVERED: b took over probe/);
+  assert.equal(state.tasks.t.worker, "b");
+});
+
+test("a validated chain's path reaches the host its last hop runs on", () => {
+  const node = (id, kind, label) => ({ type: "node_upserted", payload: { node_id: id, kind, label, status: "probed", zone: "z" } });
+  const edge = (id, kind, src, dst) => ({ type: "edge_upserted", payload: { edge_id: id, kind, src, dst } });
+  const hop = (id) => ({ finding_id: `f${id}`, title: id, node_id: id, tool: "scan", target: id, evidence_ids: ["e"] });
+  const state = [
+    node("svc-web", "service", "web:80"), node("web", "host", "web"),
+    node("svc-db", "service", "db:5432"), node("db", "host", "db"),
+    edge("e1", "runs_on", "svc-web", "web"), edge("e2", "runs_on", "svc-db", "db"),
+  ].reduce(reduce, initialState());
+  const path = chainPath(state, { hops: [hop("svc-web"), hop("svc-db")] });
+  assert.ok(path.nodes.has("db"), "the database host is on the path");
+  assert.ok(path.edges.has("e2"), "the edge to the database host is on the path");
+  assert.ok(path.nodes.has("web"));
+  assert.deepEqual(path.synthetic.map((s) => [s.src, s.dst]), [["svc-web", "svc-db"]]);
+});
+
+import "./sources.test.js";

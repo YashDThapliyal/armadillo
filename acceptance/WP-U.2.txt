@@ -1,0 +1,51 @@
+WP-U.2 API and live wiring
+
+Gates, from the worktree:
+  ruff check: all checks passed. ruff format --check: 187 files formatted.
+  mypy --strict src: no issues in 97 files.
+  lint-imports: 2 kept, 0 broken, including "nothing outside api imports api".
+  pytest -q: 2717 passed, 1 skipped in 265.69s. The skip is tests/e2e/test_live_ui.py, because
+  Playwright is deliberately not a project dependency. It was run separately, below.
+  node --test ui/state.test.js: 34 pass, 0 fail (includes ui/sources.test.js).
+
+Browser acceptance: tests/e2e/test_live_ui.py, 4 passed in 29.34s. Chromium headless, Playwright
+installed in a temp directory outside the project, real API process, real Postgres, real orchestrator
+and worker subprocesses, scripted model, tests/fixtures/scenario_minimal.yaml.
+  test_a_live_run_a_chaos_kill_and_its_replay PASSED
+    A run started from the UI renders live. The chaos button SIGKILLs a worker, the feed shows the
+    injection, the kill, and another worker taking over the task at attempt 2, and the run completes
+    1/1. Graph path lit through web-01:80, web-01, db-01:5432, db-01. A new browser replays the stored
+    run by page and scrub with counters matching RUN_FINISHED. No console errors on either page.
+  test_no_chaos_controls_without_the_flag_but_replay_still_works PASSED
+  test_hostile_tool_output_stays_text PASSED
+  test_the_page_reconnects_from_its_cursor_when_the_server_returns PASSED
+    The API was stopped, an event written, and a new API started on the port: no gap or duplicate.
+    The one tolerated console error is the browser's own report of the failed reconnect attempts.
+Screenshots, looked at: acceptance/WP-U.2-{live,recovery,chain,report,replay,replay-scrubbed}.png
+
+Required tests, in tests/integration/test_api*.py:
+  Stream resume, no gaps or duplicates: test_resuming_from_a_cursor_has_no_gaps_or_duplicates,
+    test_resuming_repeatedly_while_events_arrive_stays_exact.
+  Slow client dropped, no memory growth: test_a_socket_that_never_reads_is_dropped_with_no_memory_growth
+    (server process, 96 MB log, raw socket that never reads; RSS growth under 70 MB, connection really
+    closed, under half the log delivered), plus TestBoundedBuffer with an endless fake log.
+  Chaos refused without the flag: TestWithoutTheFlag, test_chaos_refuses_to_bind_beyond_loopback.
+  Kill cannot reach a process the API did not start: test_a_client_cannot_name_a_process_to_kill,
+    test_a_run_this_api_did_not_start_has_nothing_to_kill, TestRegistry (reused PID never signaled).
+  Reaping: TestReaping covers SIGTERM and SIGKILL of the API; no child survives either.
+
+docker compose, from a clean state: `docker compose -p phalanx-u2-verify build --no-cache` then
+`up -d --wait` on alternate ports with a new volume. Worked: postgres healthy, migrate applied
+0001_initial and exited 0, api healthy. Over HTTP on the published port: UI served, /api/config and
+/api/runs answered, POST /api/runs refused with chaos_disabled, and a row inserted with psql came
+back from /api/runs/{id}/events. No browser was pointed at the compose stack, no run was started in
+it, and the image was not rebuilt after the last UI-only change. Project and volume removed after.
+
+Could not be proved, or not done:
+  The crown jewel capability cannot be shown: CHAIN_VALIDATED and RUN_STARTED do not carry it
+    (Chain.target exists but is not in the frozen event schema). The path ends at the last hop's host.
+    The old fixture's last hop is ci-01, so its path still stops there.
+  Scripted runs cost $0.00, so the budget meter's fill was only tested through the reducer. In a real
+    browser it showed "$0.00 of $5.00" with an empty bar.
+  A SIGKILLed worker logs no TASK_RETURNED, as nothing does on lease expiry. Recovery is shown from the
+    later TASK_CLAIMED of a task still in flight under another worker.

@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: phalanx # local-only development credential, never used outside this compose file
       POSTGRES_DB: phalanx
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${PHALANX_POSTGRES_PORT:-5432}:5432"
     volumes:
       - phalanx-pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -14,6 +14,36 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  migrate:
+    build: .
+    command: ["python", "-m", "phalanx.migrations"]
+    environment:
+      PHALANX_DATABASE_URL: postgresql://phalanx:phalanx@postgres:5432/phalanx
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # Chaos stays off here: the kill endpoint only binds to loopback, and a container's API cannot.
+  api:
+    build: .
+    environment:
+      PHALANX_DATABASE_URL: postgresql://phalanx:phalanx@postgres:5432/phalanx
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${PHALANX_API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://localhost:8000/api/config', timeout=3)"
+      interval: 3s
+      timeout: 5s
+      retries: 20
 
 volumes:
   phalanx-pgdata:

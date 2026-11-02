@@ -15,16 +15,23 @@
       <span class="logo" aria-hidden="true"></span>
       <div>
         <div class="brand-name">PHALANX</div>
-        <div class="brand-sub"><span id="run-title">waiting for run</span> <span class="dot">/</span> <span id="run-status">idle</span></div>
+        <div class="brand-sub"><span id="run-title">waiting for run</span> <span class="dot">/</span> <span id="run-status">idle</span> <span class="dot">/</span> <span id="conn" class="conn">idle</span></div>
       </div>
+    </div>
+    <div id="run-controls" class="run-controls" hidden>
+      <label class="run-pick">Run <select id="run-picker" aria-label="Choose a run"></select></label>
+      <button id="new-run" class="btn ghost" type="button" hidden>New run</button>
+      <button id="chaos" class="btn chaos" type="button" hidden disabled>Kill a worker</button>
     </div>
     <div class="counters">
       <div class="tile"><div class="tile-label">Active agents</div><div class="tile-value" id="c-agents">0</div></div>
       <div class="tile"><div class="tile-label">Tasks queued</div><div class="tile-value" id="c-queued">0</div></div>
       <div class="tile"><div class="tile-label">Tasks in flight</div><div class="tile-value" id="c-inflight">0</div></div>
       <div class="tile" id="c-chains-tile"><div class="tile-label">Chains found</div><div class="tile-value" id="c-chains">0 / 0</div></div>
-      <div class="tile" id="c-blocked-tile"><div class="tile-label">Actions blocked</div><div class="tile-value" id="c-blocked">0</div></div>
-      <div class="tile"><div class="tile-label">Spent</div><div class="tile-value" id="c-spend">$0.00</div></div>
+      <div class="tile" id="c-blocked-tile"><div class="tile-label">Actions blocked</div><div class="tile-value" id="c-blocked">0</div><div class="tile-sub" id="c-failclosed">+0 fail-closed</div></div>
+      <div class="tile"><div class="tile-label">Spent</div><div class="tile-value" id="c-spend">$0.00</div>
+        <div class="meter" aria-hidden="true"><span id="budget-spent" class="meter-spent"></span><span id="budget-reserved" class="meter-reserved"></span></div>
+        <div class="tile-sub" id="c-budget">of $0.00</div></div>
     </div>
     <button id="report-btn" class="btn" type="button">Final report</button>
   </header>
