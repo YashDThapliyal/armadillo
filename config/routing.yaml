@@ -26,10 +26,10 @@ models:
 roles:
   recon: {provider: anthropic, model: claude-haiku-5-5}
   specialist: {provider: openai, model: gpt-6-luna}
-  chainer: {provider: anthropic, model: claude-opus-5-5}
+  chainer: {provider: openai, model: gpt-6.1-sol}
   validator: {provider: openai, model: gpt-6.1-sol}
-  judge: {provider: anthropic, model: claude-opus-5-5}
-  baseline: {provider: anthropic, model: claude-opus-5-5}
+  judge: {provider: openai, model: gpt-6.1-sol}
+  baseline: {provider: openai, model: gpt-6.1-sol}
 
 # Where a primary's traffic goes when its provider is failing. Refusals never take this path.
 failover:
@@ -37,8 +37,6 @@ failover:
     fallback: {provider: openai, model: gpt-6-luna}
   - primary: {provider: openai, model: gpt-6-luna}
     fallback: {provider: anthropic, model: claude-haiku-5-5}
-  - primary: {provider: anthropic, model: claude-opus-5-5}
-    fallback: {provider: openai, model: gpt-6.1-sol}
   - primary: {provider: openai, model: gpt-6.1-sol}
     fallback: {provider: anthropic, model: claude-opus-5-5}
 
