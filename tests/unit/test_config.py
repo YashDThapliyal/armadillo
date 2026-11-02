@@ -5,7 +5,7 @@ import os
 import pytest
 from pydantic import ValidationError
 
-from phalanx.config import Settings
+from phalanx.config import InvalidSettingsError, Settings, load_settings
 
 
 @pytest.fixture(autouse=True)
@@ -107,3 +107,14 @@ def test_validation_errors_do_not_reveal_secrets(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ValidationError) as caught:
         Settings()
     assert "do-not-print" not in str(caught.value)
+
+
+def test_load_settings_error_has_no_structured_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``ValidationError.errors()`` keeps raw input, so the entrypoint must not surface it."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-do-not-print")
+    monkeypatch.setenv("PHALANX_HEARTBEAT_INTERVAL_S", "30")
+    with pytest.raises(InvalidSettingsError) as caught:
+        load_settings()
+    assert "do-not-print" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__

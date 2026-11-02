@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Annotated, Self
 
-from pydantic import Field, PositiveInt, SecretStr, model_validator
+from pydantic import Field, PositiveInt, SecretStr, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # allow_inf_nan=False matters: an "inf" timeout or budget would silently remove the limit.
@@ -67,3 +67,21 @@ class Settings(BaseSettings):
         if self.llm_backoff_base_s > self.llm_backoff_max_s:
             raise ValueError("llm_backoff_base_s must not exceed llm_backoff_max_s")
         return self
+
+
+class InvalidSettingsError(Exception):
+    """Configuration is invalid. Carries field names and reasons, never the supplied values."""
+
+
+def load_settings() -> Settings:
+    """Build settings at a process entrypoint, dropping the error that holds raw secret inputs."""
+    try:
+        return Settings()
+    except ValidationError as error:
+        reasons = "; ".join(
+            f"{'.'.join(str(part) for part in detail['loc']) or 'settings'}: {detail['msg']}"
+            for detail in error.errors(
+                include_input=False, include_url=False, include_context=False
+            )
+        )
+    raise InvalidSettingsError(f"invalid settings: {reasons}")

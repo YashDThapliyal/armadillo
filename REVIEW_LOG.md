@@ -20,3 +20,14 @@ Findings: critical 0, major 1, minor 0.
 | Severity | Finding | Resolution |
 | --- | --- | --- |
 | Major | `config.py`: `ValidationError` text included raw API keys via `input_value` | Fixed. `hide_input_in_errors=True`. Regression test checks a failed construction. |
+
+## WP-0.1 round 3
+
+Findings: critical 0, major 0, minor 2.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Minor | `config.py`: `ValidationError.errors()` and `.json()` still hold raw inputs | Fixed. `load_settings()` raises `InvalidSettingsError` with field names and reasons only, and does not chain the original error. |
+| Minor | `pyproject.toml`: `ignore_missing_imports` made asyncpg `Any` | Fixed. Added `asyncpg-stubs` and removed the override. |
+
+From here on, the owner asked for Codex reviews per phase rather than per work package, to conserve Codex credit.
