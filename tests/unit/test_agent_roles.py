@@ -14,7 +14,11 @@ import pytest
 import yaml
 
 from phalanx.agents.loop import AgentDeps, LoopConfig, run_task
-from phalanx.agents.prompts import SUPERVISOR_RULE, UNTRUSTED_DATA_RULE
+from phalanx.agents.prompts import (
+    CAPABILITY_NAMING_RULE,
+    SUPERVISOR_RULE,
+    UNTRUSTED_DATA_RULE,
+)
 from phalanx.agents.roles import (
     ChainerRole,
     ReconRole,
@@ -1013,6 +1017,30 @@ class TestPrompts:
         assert UNTRUSTED_DATA_RULE in role.system_prompt
         assert SUPERVISOR_RULE in role.system_prompt
         assert "fictional" in role.system_prompt
+
+    @pytest.mark.parametrize("kind", ["web", "database"])
+    def test_a_specialist_is_given_the_capability_naming_convention(self, kind: str) -> None:
+        prompt = specialist(kind).system_prompt
+        assert CAPABILITY_NAMING_RULE in prompt
+        # The convention must survive alongside the evidence rule the specialist already carries.
+        assert "evidence_id" in prompt
+
+    @pytest.mark.parametrize("kind", ["web", "database"])
+    def test_a_specialist_is_told_to_record_the_concrete_artifacts(self, kind: str) -> None:
+        prompt = specialist(kind).system_prompt
+        assert "verbatim" in prompt
+        assert "replay" in prompt
+
+    @pytest.mark.parametrize(
+        "role",
+        [RECON, specialist("web"), specialist("database"), CHAINER, VALIDATOR],
+        ids=lambda role: role.model_role.value,
+    )
+    def test_no_prompt_leaks_scenario_specific_names(self, role: Role) -> None:
+        # The convention is general; it must not hint at the hidden hosts or capability names.
+        lowered = role.system_prompt.lower()
+        for leaked in ("acme", "customer-db", "docs-service-token", "ci-runner", "dev-portal"):
+            assert leaked not in lowered
 
     async def test_hostile_finding_text_stays_inside_a_fence_it_cannot_close(self) -> None:
         rig = await rigged()
