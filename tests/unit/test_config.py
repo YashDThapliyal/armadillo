@@ -155,10 +155,10 @@ def test_load_settings_error_has_no_structured_input(monkeypatch: pytest.MonkeyP
     assert caught.value.__context__ is None
 
 
-def test_run_budget_defaults_to_five_dollars_and_eval_total_to_zero() -> None:
+def test_budget_defaults_are_five_per_run_and_twenty_five_per_eval() -> None:
     settings = Settings()
     assert settings.run_budget_usd == 5.0
-    assert settings.eval_total_budget_usd == 0.0
+    assert settings.eval_total_budget_usd == 25.0
 
 
 def test_eval_total_budget_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
