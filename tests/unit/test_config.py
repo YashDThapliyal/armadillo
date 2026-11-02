@@ -117,4 +117,4 @@ def test_load_settings_error_has_no_structured_input(monkeypatch: pytest.MonkeyP
         load_settings()
     assert "do-not-print" not in str(caught.value)
     assert caught.value.__cause__ is None
-    assert caught.value.__suppress_context__
+    assert caught.value.__context__ is None
