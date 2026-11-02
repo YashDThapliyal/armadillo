@@ -291,9 +291,12 @@ def _check_chains(
 
 
 def _merge_chain(state: MemoryState, chain: Chain) -> None:
-    """Only a proposed chain can change, so a decision is final and its proof is never erased."""
+    """Only a proposed chain can change, and only to a decision, so a decision is final and its
+    proof is never erased. Proposing a chain again changes nothing, as in the database.
+    """
     existing = state.chains.get(chain.id)
-    if existing is None or existing.status is ChainStatus.PROPOSED:
+    decides = existing is not None and existing.status is ChainStatus.PROPOSED
+    if existing is None or (decides and chain.status is not ChainStatus.PROPOSED):
         state.chains[chain.id] = chain
 
 

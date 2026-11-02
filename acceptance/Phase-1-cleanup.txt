@@ -1,0 +1,5 @@
+Phase 1: close-out cleanup
+ruff check, ruff format --check, mypy --strict src, lint-imports: pass
+pytest -q: 1339 passed
+test_llm_router.py split into 7 files, 75 tests collected before and after
+Contract tests added: queue durations, evidence NUL, proposed chain re-commit; events contract polls with a bounded deadline

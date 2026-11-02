@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from phalanx.core.errors import EvidenceNotFoundError
+from phalanx.core.errors import EvidenceNotFoundError, PermanentError
 from phalanx.core.ids import evidence_id as derive_evidence_id
 from phalanx.core.types import Evidence, EvidenceId, RunId
 from phalanx.evidence.interface import EvidenceStore
 from phalanx.uow.memory import MemoryState, require_run
+
+NUL = "\x00"
 
 
 class MemoryEvidenceStore(EvidenceStore):
@@ -18,6 +20,8 @@ class MemoryEvidenceStore(EvidenceStore):
         self._state = state
 
     async def put(self, run_id: RunId, content: str) -> EvidenceId:
+        if NUL in content:
+            raise PermanentError("evidence contains a NUL character, which Postgres cannot store")
         stored_id = derive_evidence_id(content)
         async with self._state.transaction():
             require_run(self._state, run_id)

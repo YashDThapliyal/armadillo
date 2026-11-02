@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from contracts.events_contract import _visible
 from contracts.helpers import (
     EVIDENCE_TEXT,
     LEASE_S,
@@ -191,7 +192,7 @@ class UnitOfWorkContract(RunFixtures):
         assert (await stores.graph.attacker_state(stores.run)).capabilities == {DMZ}
         assert await stores.graph.get_chain(stores.run, chain.id) == chain
         assert (await stores.queue.get(follow_up.id)).max_attempts == MAX_ATTEMPTS
-        events = await stores.events.read_after(stores.run, EventCursor(), limit=READ_ALL)
+        events = await _visible(stores.events, stores.run, 1)
         assert [e.payload for e in events] == [{"note": "done"}]
 
     async def test_a_commit_with_no_results_completes_the_task(self, stores: Stores) -> None:
@@ -309,7 +310,7 @@ class UnitOfWorkContract(RunFixtures):
         results = await asyncio.gather(stores.commit(commit), stores.commit(commit))
         assert sorted(r.already_committed for r in results) == [False, True]
         assert sum(r.new_findings for r in results) == 1
-        events = await stores.events.read_after(stores.run, EventCursor(), limit=READ_ALL)
+        events = await _visible(stores.events, stores.run, 1)
         assert len(events) == 1
 
     # Merging findings
@@ -681,6 +682,15 @@ class UnitOfWorkContract(RunFixtures):
         await stores.commit(TaskCommit(lease=validator.lease, chains=(validated,)))
         assert await stores.graph.get_chain(stores.run, proposed.id) == validated
 
+    async def test_proposing_a_proposed_chain_again_changes_nothing(self, stores: Stores) -> None:
+        first, second = await stores.claim("a"), await stores.claim("b")
+        found = await stores.finding(first)
+        proposed = make_chain(stores.run, (found.id,), weaknesses=(WeaknessId("w1"),))
+        again = make_chain(stores.run, (found.id,), weaknesses=(WeaknessId("w2"),))
+        await stores.commit(TaskCommit(lease=first.lease, findings=(found,), chains=(proposed,)))
+        await stores.commit(TaskCommit(lease=second.lease, chains=(again,)))
+        assert await stores.graph.get_chain(stores.run, proposed.id) == proposed
+
     @pytest.mark.parametrize("terminal", [ChainStatus.VALIDATED, ChainStatus.REJECTED])
     async def test_a_decided_chain_never_returns_to_proposed(
         self, stores: Stores, terminal: ChainStatus
@@ -751,7 +761,7 @@ class UnitOfWorkContract(RunFixtures):
                 events=(make_event(stores.run, dedupe_key="once", note="also dropped"),),
             )
         )
-        events = await stores.events.read_after(stores.run, EventCursor(), limit=READ_ALL)
+        events = await _visible(stores.events, stores.run, 3)
         assert [e.payload["note"] for e in events] == ["before", "one", "two"]
         assert events[1].tx == events[2].tx
         assert events[0].tx != events[1].tx

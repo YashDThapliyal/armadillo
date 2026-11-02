@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from datetime import datetime, timedelta
 
-from phalanx.core.errors import NotFoundError
+from phalanx.core.errors import NotFoundError, PermanentError
 from phalanx.core.types import (
     ClaimedTask,
     DeadLetter,
@@ -31,6 +32,13 @@ from phalanx.uow.memory import (
 
 EXPIRED_REASON = "lease expired with no attempts left"
 UNSPECIFIED_REASON = "failed with no error message"
+
+
+def _require_seconds(name: str, value: float, *, minimum_exclusive: bool) -> None:
+    """Refuse NaN, infinity, or a negative, as the database-backed queue does."""
+    in_range = value > 0 if minimum_exclusive else value >= 0
+    if not (math.isfinite(value) and in_range):
+        raise PermanentError(f"{name} out of range: {value}")
 
 
 def _lease_expired(task: Task, now: datetime) -> bool:
@@ -59,6 +67,7 @@ class MemoryTaskQueue(TaskQueue):
     async def claim(
         self, run_id: RunId, worker_id: WorkerId, *, lease_duration_s: float
     ) -> ClaimedTask | None:
+        _require_seconds("lease_duration_s", lease_duration_s, minimum_exclusive=True)
         async with self._state.transaction():
             now = self._state.clock()
             for task in tuple(self._state.tasks.values()):
@@ -91,6 +100,7 @@ class MemoryTaskQueue(TaskQueue):
         return ClaimedTask(task=leased, lease=lease)
 
     async def heartbeat(self, lease: Lease, *, lease_duration_s: float) -> Lease:
+        _require_seconds("lease_duration_s", lease_duration_s, minimum_exclusive=True)
         async with self._state.transaction():
             task = fenced_task(self._state, lease)
             expires_at = self._state.clock() + timedelta(seconds=lease_duration_s)
@@ -110,6 +120,7 @@ class MemoryTaskQueue(TaskQueue):
     async def fail(
         self, lease: Lease, *, error: str, retry_delay_s: float, retryable: bool
     ) -> None:
+        _require_seconds("retry_delay_s", retry_delay_s, minimum_exclusive=False)
         async with self._state.transaction():
             task = fenced_task(self._state, lease)
             if retryable and task.attempts < task.max_attempts:

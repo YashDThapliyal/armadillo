@@ -33,12 +33,18 @@ class Settings(BaseSettings):
     db_pool_max_size: PositiveInt = 20
     db_connect_timeout_s: Seconds = 5.0
     db_command_timeout_s: Seconds = 10.0
+    db_pool_acquire_timeout_s: Seconds = 10.0
+    db_pool_close_timeout_s: Seconds = 5.0
+    db_retry_attempts: PositiveInt = 4
+    db_retry_backoff_base_s: Seconds = 0.05
+    db_retry_backoff_max_s: Seconds = 2.0
     migrations_dir: Path = Path("migrations")
 
     # Task queue
     lease_duration_s: Seconds = 30.0
     heartbeat_interval_s: Seconds = 10.0
     max_task_attempts: PositiveInt = 3
+    queue_max_burials_per_claim: PositiveInt = 50
 
     # Agents and budgets
     agent_step_limit: PositiveInt = 20
@@ -68,6 +74,8 @@ class Settings(BaseSettings):
             raise ValueError("db_pool_min_size must not exceed db_pool_max_size")
         if self.llm_backoff_base_s > self.llm_backoff_max_s:
             raise ValueError("llm_backoff_base_s must not exceed llm_backoff_max_s")
+        if self.db_retry_backoff_base_s > self.db_retry_backoff_max_s:
+            raise ValueError("db_retry_backoff_base_s must not exceed db_retry_backoff_max_s")
         return self
 
 
