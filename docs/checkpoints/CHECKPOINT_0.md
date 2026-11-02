@@ -11,8 +11,7 @@
 All checks pass locally: ruff, ruff format, mypy strict, the core purity linter, and pytest against
 real Postgres. Saved output is in `acceptance/`.
 
-**Not verified:** "CI green on push." The repo has no GitHub remote. The CI workflow runs the same
-commands, but it has never run on GitHub.
+CI is green on GitHub.
 
 ## Codex findings
 

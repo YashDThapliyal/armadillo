@@ -218,3 +218,13 @@ Reviewer: Codex. Findings: critical 0, major 2, minor 0.
 | --- | --- | --- |
 | Major | `api/launcher.py`: the last-worker check can go stale while the database is awaited | Fixed. The count is rechecked immediately before the signal, with no await between. Residual, accepted: a worker dying on its own after that instant cannot be prevented by a check. This is a local demo control, and the run's deadline bounds the stall. |
 | Major | `ui/runs.js`: an older run's response clears another run's retry ID | Fixed. Pending requests are per run, and only the completed request is cleared. |
+
+## Live UI round 4 (fix diff)
+
+Reviewer: Codex. Findings: critical 0, major 1, minor 0.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `api/launcher.py`: the final last-worker guard reads cached process state, so a worker that just died can still count as alive | Disagree that this needs more code. Justification: this narrows the residual accepted in round 3. It affects only the local demo kill button, needs a worker to die on its own in the instant before a human-triggered kill, and the worst case is a stalled run ended by its deadline, with no results lost and invariants intact. Closing it fully means supervising and replacing workers, which is out of scope for a demo control. |
+
+No critical or major finding is open without a fix or a written justification.
