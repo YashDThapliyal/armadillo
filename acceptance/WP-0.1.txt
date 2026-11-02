@@ -1,0 +1,20 @@
+# WP-0.1 acceptance, 2026-11-02T11:09:23Z
+$ uv run ruff check . && uv run mypy --strict src
+   Building phalanx @ file://<repo>
+      Built phalanx @ file://<repo>
+Uninstalled 1 package in 1ms
+Installed 1 package in 2ms
+All checks passed!
+Success: no issues found in 14 source files
+$ uv run lint-imports
+core is pure: it imports nothing else in phalanx KEPT
+
+Contracts: 1 kept, 0 broken.
+$ uv run pytest
+
+tests/unit/test_config.py ......                                         [100%]
+
+============================== 6 passed in 0.18s ===============================
+$ docker compose up -d --wait postgres && pg_isready
+ Container phalanx-postgres-1 Healthy 
+localhost:5432 - accepting connections

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: phalanx
+          POSTGRES_PASSWORD: phalanx
+          POSTGRES_DB: phalanx
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U phalanx -d phalanx"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      PHALANX_DATABASE_URL: postgresql://phalanx:phalanx@localhost:5432/phalanx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy --strict src
+      - run: uv run lint-imports
+      - run: uv run pytest
