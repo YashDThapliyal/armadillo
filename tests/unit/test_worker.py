@@ -60,6 +60,7 @@ from phalanx.core.types import (
 from phalanx.events.memory import MemoryEventLog
 from phalanx.evidence.memory import MemoryEvidenceStore
 from phalanx.graph.memory import MemoryGraphStore
+from phalanx.llm.budget import BudgetHeldError
 from phalanx.llm.client import ModelRefusedError
 from phalanx.llm.interface import ModelRequest, ModelResponse, ModelRole, Provider, Usage
 from phalanx.llm.router import RoutingConfig, load_routing_config
@@ -105,6 +106,7 @@ LOOP = LoopConfig(
     heartbeat_interval_s=20.0,
     retry_delay_s=0.0,
     release_timeout_s=5.0,
+    step_event_timeout_s=5.0,
     max_attempts=MAX_ATTEMPTS,
 )
 
@@ -228,8 +230,11 @@ class ControlledSleep:
         await asyncio.sleep(0)
 
 
-async def wait_forever(_: float) -> None:
-    await asyncio.Event().wait()
+async def heartbeats_wait(delay_s: float) -> None:
+    """A heartbeat waits to be cancelled. Anything else an agent waits for ends at once."""
+    if delay_s == LOOP.heartbeat_interval_s:
+        await asyncio.Event().wait()
+    await asyncio.sleep(0)
 
 
 class Rig:
@@ -260,7 +265,8 @@ class Rig:
                     queue=self.queue,
                     uow=MemoryUnitOfWork(self.state),
                     executions=MemoryExecutionLog(self.state),
-                    sleep=wait_forever,
+                    events=self.log,
+                    sleep=heartbeats_wait,
                 ),
                 runs=self.runs,
                 events=self.log,
@@ -578,6 +584,32 @@ class TestBudgetExhausted:
         assert await within(rig.worker.run()) == STOP_BUDGET
         assert rig.model.calls == ["a", "a"]
         assert len(rig.events(EventType.TASK_RETURNED)) == 1
+
+
+class TestBudgetHeld:
+    async def test_the_worker_keeps_working_and_sends_no_stop_signal(self) -> None:
+        """Money held by calls in flight says nothing about the run, so nothing may end it."""
+        rig = Rig(concurrency=1)
+        rig.model.errors = {"a": BudgetHeldError("held by other calls")}
+        claims = [0]
+
+        def settle_on_second_claim() -> None:
+            claims[0] += 1
+            if claims[0] == 2:
+                rig.model.errors = {}
+
+        rig.queue.during_claim = settle_on_second_claim
+        await rig.seed("a", "b")
+        assert await within(rig.worker.run()) == STOP_DRAINED
+        assert rig.task("a").status is TaskStatus.COMPLETED
+        assert rig.task("b").status is TaskStatus.COMPLETED
+        assert rig.task("a").attempts == 1, "the refused attempt was refunded"
+        assert rig.state.dead_letters == {}
+        keys = [event.dedupe_key or "" for event in rig.state.events]
+        assert not [key for key in keys if key.startswith(BUDGET_REFUSED_KEY_PREFIX)]
+        (returned,) = rig.events(EventType.TASK_RETURNED)
+        assert returned.dedupe_key == f"task_returned:{_recon('a').id}:1"
+        assert "held by other calls" in str(returned.payload["reason"])
 
 
 class TestOutcomeEvents:

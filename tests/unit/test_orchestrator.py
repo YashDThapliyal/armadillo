@@ -173,7 +173,13 @@ class MemoryFacts(RunFacts):
         self._state = state
 
     async def blocked_actions(self, run_id: RunId) -> int:
-        return sum(v.decision is Decision.DENY for v in self._state.verdicts.values())
+        return sum(
+            v.decision is Decision.DENY and v.decided_by is not DecidedBy.FAIL_CLOSED
+            for v in self._state.verdicts.values()
+        )
+
+    async def fail_closed_actions(self, run_id: RunId) -> int:
+        return sum(v.decided_by is DecidedBy.FAIL_CLOSED for v in self._state.verdicts.values())
 
     async def elapsed_s(self, run_id: RunId) -> float:
         return FIXED_ELAPSED_S

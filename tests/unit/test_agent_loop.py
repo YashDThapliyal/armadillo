@@ -21,7 +21,7 @@ from pydantic import BaseModel, ValidationError
 from phalanx.agents import loop as loop_module
 from phalanx.agents.loop import AgentDeps, LoopConfig, run_task
 from phalanx.agents.types import AgentStep, CommitContext, CommitPlan, OutcomeStatus, TaskContext
-from phalanx.core.errors import BudgetExhaustedError, DatabaseUnavailableError
+from phalanx.core.errors import BudgetExhaustedError, DatabaseUnavailableError, PermanentError
 from phalanx.core.ids import (
     evidence_id,
     finding_id,
@@ -35,6 +35,7 @@ from phalanx.core.types import (
     ClaimedTask,
     DecidedBy,
     Decision,
+    EventDraft,
     EventType,
     FindingKind,
     GatedOutcome,
@@ -57,9 +58,11 @@ from phalanx.core.types import (
     Verdict,
     WorkerId,
 )
+from phalanx.events.memory import MemoryEventLog
 from phalanx.events.schema import parse_payload
 from phalanx.evidence.memory import MemoryEvidenceStore
 from phalanx.graph.memory import MemoryGraphStore
+from phalanx.llm.budget import BudgetHeldError
 from phalanx.llm.client import ModelRefusedError, strict_schema
 from phalanx.llm.interface import ModelRequest, ModelResponse, ModelRole, Provider, Usage
 from phalanx.llm.scripted import ScriptedModelClient
@@ -95,6 +98,7 @@ CONFIG = LoopConfig(
     heartbeat_interval_s=20.0,
     retry_delay_s=RETRY_DELAY_S,
     release_timeout_s=1.0,
+    step_event_timeout_s=1.0,
     max_attempts=3,
 )
 
@@ -306,6 +310,7 @@ class Rig:
             queue=self.queue,
             uow=uow or self.uow,
             executions=self.executions,
+            events=MemoryEventLog(self.state),
             sleep=self.sleep,
         )
 
@@ -373,10 +378,16 @@ def shared_tables(state: MemoryState) -> dict[str, Any]:
 
 
 def final_state(state: MemoryState) -> dict[str, Any]:
-    """What a run ends with, leaving out what must differ between attempts: the lease version."""
+    """What a run ends with, leaving out what must differ between attempts: the lease version, and
+    the steps of an attempt that did not finish, which did happen and are not part of the result.
+    """
     return {
         **shared_tables(state),
-        "events": [(event.type, event.payload) for event in state.events],
+        "events": [
+            (event.type, event.payload)
+            for event in state.events
+            if event.type is not EventType.AGENT_STEP
+        ],
         "tasks": {t.id: (t.type, t.status, t.payload) for t in state.tasks.values()},
     }
 
@@ -716,6 +727,200 @@ async def test_an_exhausted_budget_on_a_lost_lease_reports_the_lost_lease() -> N
     await rig.queue.release(claimed.lease)
     outcome = await run_clean(rig.deps(BrokeModel()), claimed)
     assert outcome.status is OutcomeStatus.LEASE_LOST
+
+
+class HeldModel:
+    async def complete[T: BaseModel](
+        self, request: ModelRequest, schema: type[T]
+    ) -> ModelResponse[T]:
+        raise BudgetHeldError("other calls hold the money")
+
+
+async def _both_waits_started(rig: Rig) -> None:
+    async with asyncio.timeout(DEADLINE_S):
+        while len(rig.sleep.durations) < 2:  # noqa: ASYNC110 - both waits are the rig's own
+            await asyncio.sleep(0)
+
+
+async def test_a_held_budget_waits_then_returns_the_task_without_penalty() -> None:
+    """``fail`` could delay but charges an attempt. ``release`` refunds but cannot delay."""
+    rig, claimed = await rigged()
+    status_during_wait: list[TaskStatus] = []
+
+    async def sleep(delay_s: float) -> None:
+        if delay_s != CONFIG.retry_delay_s:
+            await asyncio.Event().wait()
+        status_during_wait.append(rig.task(claimed).status)
+
+    deps = dataclasses.replace(rig.deps(HeldModel()), sleep=sleep)
+    outcome = await run_clean(deps, claimed)
+    assert outcome.status is OutcomeStatus.BUDGET_HELD
+    assert "BudgetHeldError" in outcome.reason
+    assert status_during_wait == [TaskStatus.LEASED]
+    task = rig.task(claimed)
+    assert task.status is TaskStatus.PENDING
+    assert task.attempts == 0, "the attempt must be refunded"
+    assert rig.state.dead_letters == {}
+
+
+async def test_a_held_budget_wait_stays_under_the_heartbeat() -> None:
+    rig, claimed = await rigged()
+    running = asyncio.create_task(
+        run_task(rig.deps(HeldModel()), claimed, FakeRole(), config=CONFIG)
+    )
+    await _both_waits_started(rig)
+    assert sorted(rig.sleep.durations) == sorted(
+        [CONFIG.heartbeat_interval_s, CONFIG.retry_delay_s]
+    )
+    rig.sleep.tick()
+    rig.sleep.tick()
+    assert (await asyncio.wait_for(running, DEADLINE_S)).status is OutcomeStatus.BUDGET_HELD
+
+
+async def test_cancelling_during_a_held_budget_wait_still_returns_the_task() -> None:
+    rig, claimed = await rigged()
+    running = asyncio.create_task(
+        run_task(rig.deps(HeldModel()), claimed, FakeRole(), config=CONFIG)
+    )
+    await _both_waits_started(rig)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert rig.task(claimed).status is TaskStatus.PENDING
+    assert rig.task(claimed).attempts == 0
+
+
+# Agent steps
+def said(rationale: str) -> dict[str, Any]:
+    action = {"tool": "scan", "target": HOST}
+    return {"output": {"rationale": rationale, "action": action, "findings": None}}
+
+
+async def test_every_model_step_is_logged_with_its_rationale() -> None:
+    rig, claimed = await rigged()
+    outcome = await run_clean(rig.deps(script(said("look first"), final())), claimed)
+    assert outcome.status is OutcomeStatus.COMMITTED
+    steps = rig.events(EventType.AGENT_STEP)
+    assert [parse_payload(event).model_dump() for event in steps] == [
+        {"task_id": claimed.task.id, "role": "recon", "step": 0, "summary": "look first"},
+        {"task_id": claimed.task.id, "role": "recon", "step": 1, "summary": "done"},
+    ]
+    assert [event.dedupe_key for event in steps] == [
+        f"agent_step:{claimed.task.id}:{claimed.lease.lease_version}:{step}" for step in (0, 1)
+    ]
+
+
+async def test_a_step_is_logged_before_the_gate_runs_it() -> None:
+    rig, claimed = await rigged()
+    logged_at_gate: list[int] = []
+    gate_run = rig.gate.run
+
+    async def watched(context: ActionContext, call: Any) -> Any:
+        logged_at_gate.append(len(rig.events(EventType.AGENT_STEP)))
+        return await gate_run(context, call)
+
+    rig.gate.run = watched  # type: ignore[method-assign]
+    await run_clean(rig.deps(script(act(), final())), claimed)
+    assert logged_at_gate == [1]
+
+
+async def test_a_rejected_answer_gets_its_own_step_number() -> None:
+    """Tool steps do not advance on a re-prompt, so numbering by them would dedupe real steps."""
+    rig, claimed = await rigged()
+    await run_clean(rig.deps(script(final(draft(cites="0" * 64)), final())), claimed)
+    assert [e.payload["step"] for e in rig.events(EventType.AGENT_STEP)] == [0, 1]
+
+
+async def test_a_later_attempt_logs_its_steps_again() -> None:
+    rig, claimed = await rigged()
+    first = await run_clean(rig.deps(script(act(), {"error": "server_error"})), claimed)
+    assert first.status is OutcomeStatus.RETRY
+    rig.clock.advance(RETRY_DELAY_S + 1.0)
+    second = await rig.reclaim()
+    await run_clean(rig.deps(script(final())), second)
+    task = claimed.task.id
+    assert [e.dedupe_key for e in rig.events(EventType.AGENT_STEP)] == [
+        f"agent_step:{task}:{claimed.lease.lease_version}:0",
+        f"agent_step:{task}:{second.lease.lease_version}:0",
+    ]
+
+
+async def test_a_long_rationale_is_cut_to_the_named_limit() -> None:
+    rig, claimed = await rigged()
+    await run_clean(rig.deps(script(said("x" * 500), final())), claimed)
+    first = rig.events(EventType.AGENT_STEP)[0]
+    assert first.payload["summary"] == "x" * loop_module.MAX_STEP_SUMMARY_CHARS
+    assert loop_module.MAX_STEP_SUMMARY_CHARS < 500
+
+
+async def test_a_summary_holds_only_printable_text_on_one_line() -> None:
+    """Postgres refuses NUL in jsonb, and a bidi override could make a feed line lie."""
+    rig, claimed = await rigged()
+    hostile = "first\nline\t\x00<b>bold</b>\u202e\x1b[31m"
+    await run_clean(rig.deps(script(said(hostile), final())), claimed)
+    summary = rig.events(EventType.AGENT_STEP)[0].payload["summary"]
+    assert summary == "first line <b>bold</b>[31m", "markup stays literal: the UI uses textContent"
+
+
+class BrokenLog(MemoryEventLog):
+    def __init__(self, state: MemoryState, error: Exception) -> None:
+        super().__init__(state)
+        self._error = error
+
+    async def append(self, draft: EventDraft) -> None:
+        raise self._error
+
+
+class StuckLog(MemoryEventLog):
+    def __init__(self, state: MemoryState) -> None:
+        super().__init__(state)
+        self.arrived = asyncio.Event()
+
+    async def append(self, draft: EventDraft) -> None:
+        self.arrived.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DatabaseUnavailableError("log down"),
+        PermanentError("log refused it"),
+        ValueError("bug in the log"),
+    ],
+)
+async def test_a_failed_step_event_does_not_stop_the_task(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig, claimed = await rigged()
+    deps = dataclasses.replace(rig.deps(script(act(), final())), events=BrokenLog(rig.state, error))
+    with caplog.at_level(logging.WARNING, logger=loop_module.__name__):
+        outcome = await run_clean(deps, claimed)
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert rig.task(claimed).status is TaskStatus.COMPLETED
+    assert "agent step" in caplog.text
+
+
+async def test_a_stuck_event_log_cannot_hold_a_task_up() -> None:
+    rig, claimed = await rigged()
+    deps = dataclasses.replace(rig.deps(script(final())), events=StuckLog(rig.state))
+    config = dataclasses.replace(CONFIG, step_event_timeout_s=0.01)
+    outcome = await run_clean(deps, claimed, config=config)
+    assert outcome.status is OutcomeStatus.COMMITTED
+
+
+async def test_cancelling_during_a_step_event_still_releases_the_task() -> None:
+    """Containing the log's failures must not contain cancellation."""
+    rig, claimed = await rigged()
+    log = StuckLog(rig.state)
+    deps = dataclasses.replace(rig.deps(script(final())), events=log)
+    config = dataclasses.replace(CONFIG, step_event_timeout_s=DEADLINE_S)
+    running = asyncio.create_task(run_task(deps, claimed, FakeRole(), config=config))
+    await asyncio.wait_for(log.arrived.wait(), DEADLINE_S)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert rig.task(claimed).status is TaskStatus.PENDING
 
 
 # Cancellation

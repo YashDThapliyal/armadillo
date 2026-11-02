@@ -39,6 +39,15 @@ _UNAVAILABLE_ERRORS = (
 )
 
 
+class BudgetHeldError(BudgetExhaustedError):
+    """Refused only because other calls hold the money: this request fits what is left unspent.
+
+    Those calls settle, or expire and stay charged, so this cannot last. A plain
+    ``BudgetExhaustedError`` is the final answer: spent plus this request is over the budget even
+    with nothing else reserved. A ``BudgetLedger`` that cannot tell them apart raises the plain one.
+    """
+
+
 def to_ledger_usd(amount: float | Decimal) -> Decimal:
     """Round up to the microdollars the ledger stores. Floats convert by their shortest repr."""
     value = amount if isinstance(amount, Decimal) else Decimal(str(amount))
@@ -57,8 +66,10 @@ def _checked_reserve_amount(reservation: Reservation, expires_in_s: float) -> De
     return to_ledger_usd(reservation.amount_usd)
 
 
-def _exhausted(reservation: Reservation) -> BudgetExhaustedError:
-    return BudgetExhaustedError(
+def _refusal(reservation: Reservation, *, fits_unspent: bool) -> BudgetExhaustedError:
+    """``fits_unspent``: the request would fit if nothing else were reserved."""
+    kind = BudgetHeldError if fits_unspent else BudgetExhaustedError
+    return kind(
         f"run {reservation.run_id} cannot cover ${reservation.amount_usd} "
         f"for reservation {reservation.id}"
     )
@@ -104,7 +115,7 @@ class MemoryBudgetLedger:
             return
         run = self._run(run_id)
         if run.budget - run.spent - run.reserved < amount:
-            raise _exhausted(reservation)
+            raise _refusal(reservation, fits_unspent=run.budget - run.spent >= amount)
         self._runs[run_id] = replace(run, reserved=run.reserved + amount)
         self._entries[reservation.id] = _MemoryEntry(
             run_id=run_id, amount=amount, expires_at=self._clock() + expires_in_s
@@ -170,6 +181,7 @@ _RESERVE_ON_RUN = """
     WHERE id = $1 AND budget_usd - spent_usd - reserved_usd >= $2
     RETURNING id
 """
+_FITS_UNSPENT = "SELECT budget_usd - spent_usd >= $2 FROM runs WHERE id = $1"
 _LOCK_ENTRY = "SELECT run_id, amount_usd, state FROM budget_ledger WHERE id = $1 FOR UPDATE"
 _SETTLE_RESERVED_ON_RUN = """
     UPDATE runs SET reserved_usd = reserved_usd - $2, spent_usd = spent_usd + $3 WHERE id = $1
@@ -243,7 +255,8 @@ class PostgresBudgetLedger:
                 return
             # Raising rolls back the ledger row inserted above.
             if await conn.fetchval(_RESERVE_ON_RUN, run_id, amount) is None:
-                raise _exhausted(reservation)
+                fits_unspent = bool(await conn.fetchval(_FITS_UNSPENT, run_id, amount))
+                raise _refusal(reservation, fits_unspent=fits_unspent)
 
     async def settle(self, reservation_id: str, *, usage: Usage) -> None:
         actual = to_ledger_usd(usage.cost_usd)

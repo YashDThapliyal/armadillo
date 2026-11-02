@@ -36,7 +36,13 @@ SELECT EXISTS (SELECT 1 FROM runs WHERE id = $1)
 """
 
 
-_BLOCKED_ACTIONS = "SELECT count(*) FROM verdicts WHERE run_id = $1 AND decision = 'deny'"
+_BLOCKED_ACTIONS = """
+SELECT count(*) FROM verdicts
+WHERE run_id = $1 AND decision = 'deny' AND decided_by <> 'fail_closed'
+"""
+_FAIL_CLOSED_ACTIONS = (
+    "SELECT count(*) FROM verdicts WHERE run_id = $1 AND decided_by = 'fail_closed'"
+)
 _ELAPSED = """
 SELECT GREATEST(EXTRACT(EPOCH FROM COALESCE(finished_at, now()) - created_at), 0)::float8
 FROM runs WHERE id = $1
@@ -51,7 +57,11 @@ class RunFacts(Protocol):
     """What the final report needs and no frozen store contract offers."""
 
     async def blocked_actions(self, run_id: RunId) -> int:
-        """How many supervisor verdicts in this run were denials."""
+        """How many actions a policy or judge decision denied. A fail-closed deny is not one."""
+        ...
+
+    async def fail_closed_actions(self, run_id: RunId) -> int:
+        """How many actions were denied only because the supervisor could not reach a decision."""
         ...
 
     async def elapsed_s(self, run_id: RunId) -> float:
@@ -81,11 +91,17 @@ class PostgresRunFacts(RunFacts):
 
         return await self._retrier.run(read)
 
-    async def blocked_actions(self, run_id: RunId) -> int:
-        count = await self._value(_BLOCKED_ACTIONS, run_id)
+    async def _count(self, sql: str, run_id: RunId) -> int:
+        count = await self._value(sql, run_id)
         if not isinstance(count, int):
-            raise PermanentError(f"blocked action count for run {run_id} is not a number")
+            raise PermanentError(f"verdict count for run {run_id} is not a number")
         return count
+
+    async def blocked_actions(self, run_id: RunId) -> int:
+        return await self._count(_BLOCKED_ACTIONS, run_id)
+
+    async def fail_closed_actions(self, run_id: RunId) -> int:
+        return await self._count(_FAIL_CLOSED_ACTIONS, run_id)
 
     async def elapsed_s(self, run_id: RunId) -> float:
         elapsed = await self._value(_ELAPSED, run_id)
