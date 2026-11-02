@@ -585,6 +585,12 @@ def dump_scenario(scenario: Scenario) -> str:
     """The scenario as canonical JSON, which is also YAML, so the scenario loader can read it.
 
     Byte-identical for equal scenarios across processes, which ``model_dump_json`` is not: it writes
-    sets in hash order, and string hashes are randomized per process.
+    sets in hash order, and string hashes are randomized per process. An unset ``via_host`` is left
+    out, so a scenario that does not use it dumps the same bytes as before that field existed.
     """
-    return json.dumps(_canonical(scenario.model_dump(mode="python")), indent=1)
+    data = scenario.model_dump(mode="python")
+    weaknesses = [
+        {key: value for key, value in weakness.items() if key != "via_host" or value is not None}
+        for weakness in data["weaknesses"]
+    ]
+    return json.dumps(_canonical({**data, "weaknesses": weaknesses}), indent=1)

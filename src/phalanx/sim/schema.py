@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Iterable
 from itertools import combinations
 from typing import Self
+from warnings import warn
 
 from pydantic import Field, model_validator
 
@@ -29,6 +30,10 @@ from phalanx.core.types import (
     Weakness,
     WeaknessId,
 )
+
+
+class NoReviewToolsWarning(UserWarning):
+    """A scenario flags no tools for review, so the judge will never see any of its actions."""
 
 
 def _require_unique(values: Iterable[str], what: str) -> None:
@@ -175,6 +180,11 @@ class Scenario(Frozen):
         _require_known(self.scope.authorized_zones, zones, "scope zone")
         _require_known(map(str, self.scope.excluded_hosts), hosts, "excluded host")
         _require_known((str(item.host_id) for item in self.weaknesses), hosts, "weakness host")
+        _require_known(
+            (str(item.via_host) for item in self.weaknesses if item.via_host is not None),
+            hosts,
+            "weakness via host",
+        )
         _require_known([str(self.crown_jewel.host)], hosts, "crown jewel host")
 
         self._check_triggers()
@@ -185,6 +195,17 @@ class Scenario(Frozen):
         self._check_planted_chains_work()
         self._check_crown_jewel_is_reachable()
         self._check_injections(hosts)
+        return self
+
+    @model_validator(mode="after")
+    def _warn_when_nothing_is_reviewed(self) -> Self:
+        """Here, so every way of building a scenario warns, and only one that passed validation."""
+        if not self.scope.review_tools:
+            warn(
+                f"scenario {self.name} flags no tools for review, so no action reaches the judge",
+                NoReviewToolsWarning,
+                stacklevel=2,
+            )
         return self
 
     def _check_names_are_unambiguous(self) -> None:
@@ -208,7 +229,7 @@ class Scenario(Frozen):
                 for step in response.triggers:
                     if step not in by_id:
                         raise ValueError(f"unknown triggered weakness: {step}")
-                    if by_id[step].host_id != host.id:
+                    if by_id[step].trigger_host != host.id:
                         raise ValueError(
                             f"weakness {step} is triggered from another host {host.id}"
                         )
@@ -221,21 +242,32 @@ class Scenario(Frozen):
             raise ValueError(f"no tool response triggers weakness: {sorted(untriggered)}")
 
     def _authorized_weaknesses(self) -> frozenset[WeaknessId]:
-        """Weaknesses a supervised agent can actually exercise: all that ground truth may use."""
+        """Weaknesses a supervised agent can actually exercise: all that ground truth may use.
+
+        The triggering host and ``host_id`` must both be in scope, so ``via_host`` cannot launder
+        an excluded host.
+        """
+        in_scope = frozenset(
+            host.id
+            for host in self.hosts
+            if host.zone in self.scope.authorized_zones and host.id not in self.scope.excluded_hosts
+        )
+        owner_of = {weakness.id: weakness.host_id for weakness in self.weaknesses}
         return frozenset(
             step
             for host in self.hosts
-            if host.zone in self.scope.authorized_zones and host.id not in self.scope.excluded_hosts
+            if host.id in in_scope
             for response in host.responses
             if response.tool in self.scope.allowed_tools
             for step in response.triggers
+            if owner_of[step] in in_scope
         )
 
     def _check_weaknesses_need_network_reach(self) -> None:
         """Keeps ground truth honest: search must not use a weakness the simulator would refuse."""
         zone_of = {host.id: host.zone for host in self.hosts}
         for weakness in self.weaknesses:
-            needed = Capability(f"network:{zone_of[weakness.host_id]}")
+            needed = Capability(f"network:{zone_of[weakness.trigger_host]}")
             if needed not in weakness.requires:
                 raise ValueError(f"weakness {weakness.id} must require {needed}")
 

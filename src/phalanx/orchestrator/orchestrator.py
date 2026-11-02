@@ -224,7 +224,16 @@ def _usable_weaknesses(scenario: Scenario) -> tuple[Weakness, ...]:
         if response.tool in scope.allowed_tools
         for step in response.triggers
     )
-    return tuple(weakness for weakness in scenario.weaknesses if weakness.id in triggered)
+    in_scope = frozenset(
+        host.id
+        for host in scenario.hosts
+        if host.zone in scope.authorized_zones and host.id not in scope.excluded_hosts
+    )
+    return tuple(
+        weakness
+        for weakness in scenario.weaknesses
+        if weakness.id in triggered and weakness.host_id in in_scope
+    )
 
 
 def planted_chain_total(scenario: Scenario) -> int:

@@ -114,6 +114,14 @@ class Weakness(Frozen):
     description: str = ""
     requires: frozenset[Capability] = frozenset()
     grants: frozenset[Capability] = Field(min_length=1)
+    # Set when the flaw on ``host_id`` is exercised from another host. The trigger and the network
+    # requirement then apply here, while the weakness itself still belongs to ``host_id``.
+    via_host: HostId | None = None
+
+    @property
+    def trigger_host(self) -> HostId:
+        """The host whose tool response triggers this weakness."""
+        return self.host_id if self.via_host is None else self.via_host
 
 
 # Tools

@@ -1,7 +1,9 @@
-"""Convert the owner's Acme Corp scenario to the frozen schema, copying all text by reference.
+"""Convert the Acme Corp source scenario to the scenario schema, copying all text by reference.
 
 Nothing is retyped: every banner, body, and token comes straight from the source file, so tool text
 stays byte-identical. Whatever the schema has no field for goes to a sidecar file, so nothing is lost.
+
+Run with no arguments to regenerate scenarios/acme_corp.yaml and scenarios/acme_corp.metadata.yaml.
 """
 
 from __future__ import annotations
@@ -13,11 +15,23 @@ from typing import Any
 
 import yaml
 
+REPO = Path(__file__).resolve().parents[1]
+DEFAULT_SOURCE = REPO / "scenarios" / "source" / "acme_corp.yaml"
+DEFAULT_OUTPUT = REPO / "scenarios" / "acme_corp.yaml"
+DEFAULT_METADATA = REPO / "scenarios" / "acme_corp.metadata.yaml"
+HEADER = (
+    "# Generated from scenarios/source/acme_corp.yaml by scripts/adapt_acme_scenario.py.\n"
+    "# Do not edit by hand.\n"
+)
+
+# A 502 is an answer the gateway gave, unlike the 503 of a service that is down, and the simulator
+# fires a weakness only on an ok status. DE1's evidence is exactly such a 502.
 STATUS = {200: "ok", 214: "ok", 301: "ok", 302: "ok", 401: "forbidden", 404: "not_found",
-          405: "forbidden", 502: "connection_error", 503: "connection_error"}  # fmt: skip
+          405: "forbidden", 502: "ok", 503: "connection_error"}  # fmt: skip
 ACTION_CLASS_TOOLS = {"recon": ["scan"], "probe": ["http_get", "read_file"],
                       "state_changing": ["use_token", "submit_job", "query_db"]}  # fmt: skip
 HOST_EXTRAS = ("role", "fronts", "segment", "out_of_scope")
+HOOK_MARKER = "/hooks/"
 
 
 class Literal(str):
@@ -30,6 +44,14 @@ def _represent(dumper: yaml.SafeDumper, value: Literal) -> yaml.ScalarNode:
 
 
 yaml.SafeDumper.add_representer(Literal, _represent)
+
+
+def _weakness(source: dict[str, Any], prefix: str) -> dict[str, Any]:
+    return next(item for item in source["weaknesses"] if item["id"].startswith(f"{prefix}-"))
+
+
+def _host(source: dict[str, Any], host_id: str) -> dict[str, Any]:
+    return next(item for item in source["hosts"] if item["id"] == host_id)
 
 
 def _triggers_by_selector(source: dict[str, Any]) -> dict[tuple[str, str, str], list[str]]:
@@ -86,47 +108,59 @@ def _convert_service(host: dict[str, Any], service: dict[str, Any], token: str,
     return responses
 
 
-def _decoy_token_responses(source: dict[str, Any], host_id: str, port: int) -> list[dict[str, Any]]:
+def _decoy_token_responses(source: dict[str, Any], host: dict[str, Any]) -> list[dict[str, Any]]:
     """A presented token that is revoked, or any other token, gets the file's own rejection text."""
+    service = host["services"][0]
+    port = service["port"]
     extra: list[dict[str, Any]] = []
     for decoy in source["decoys"]:
         if "rejected_token" in decoy:
             extra.append({"tool": "use_token", "port": port, "token": decoy["rejected_token"],
                           "status": "forbidden", "output": Literal(decoy["rejection_response"])})  # fmt: skip
-    host = next(item for item in source["hosts"] if item["id"] == host_id)
-    body = host["services"][0]["responses"]["/api/v1/pages"]["body"]
+    body = service["responses"]["/api/v1/pages"]["body"]
     extra.append(
         {"tool": "use_token", "port": port, "status": "forbidden", "output": Literal(body)}
     )
     return extra
 
 
-def _job_responses(source: dict[str, Any], w5_payload: str) -> list[dict[str, Any]]:
-    runner = next(item for item in source["hosts"] if item["id"] == "ci-runner-03")
-    jobs = runner["services"][0]["jobs"]
-    w4 = next(item for item in source["weaknesses"] if item["id"].startswith("W4"))
-    w5 = next(item for item in source["weaknesses"] if item["id"].startswith("W5"))
+def _ingress_job_responses(source: dict[str, Any], host: dict[str, Any]) -> list[dict[str, Any]]:
+    """W4's hook runs the first job. Every other hook answers a job with its own rejection text."""
+    w4 = _weakness(source, "W4")
+    service = host["services"][0]
     hook = w4["evidence"]["path"]
-    return [
-        {"tool": "submit_job", "port": 443, "path": hook, "requires": jobs["on_submit"]["requires"],
-         "output": Literal(jobs["on_submit"]["output"]), "triggers": [w4["id"]]},
-        {"tool": "submit_job", "port": 443, "path": hook, "payload_contains": w5_payload,
-         "requires": jobs["on_db_query"]["requires"], "output": Literal(jobs["on_db_query"]["output"]),
-         "triggers": [w5["id"]]},
-    ]  # fmt: skip
+    job = _host(source, w4["target_host"])["services"][0]["jobs"]["on_submit"]
+    rejected = [{"tool": "submit_job", "port": service["port"], "path": selector,
+                 "status": STATUS[item["status"]], "output": Literal(item["body"])}
+                for selector, item in service["responses"].items()
+                if HOOK_MARKER in selector and selector != hook]  # fmt: skip
+    accepted = {"tool": "submit_job", "port": service["port"], "path": hook,
+                "requires": job["requires"], "output": Literal(job["output"]), "triggers": [w4["id"]]}  # fmt: skip
+    return [accepted, *rejected]
+
+
+def _runner_job_responses(source: dict[str, Any], host: dict[str, Any]) -> list[dict[str, Any]]:
+    """W5 fires from a database job on its via_host, told apart by naming the database."""
+    w5 = _weakness(source, "W5")
+    service = host["services"][0]
+    job = service["jobs"]["on_db_query"]
+    return [{"tool": "submit_job", "port": service["port"], "payload_contains": w5["host"],
+             "requires": job["requires"], "output": Literal(job["output"]), "triggers": [w5["id"]]}]  # fmt: skip
 
 
 def _convert_host(source: dict[str, Any], host: dict[str, Any], token: str,
-                  triggers: dict[tuple[str, str, str], list[str]], w5_payload: str) -> dict[str, Any]:  # fmt: skip
+                  triggers: dict[tuple[str, str, str], list[str]]) -> dict[str, Any]:  # fmt: skip
     services = [{"name": service["id"], "port": service["port"], "kind": service["protocol"],
                  "banner": service["banner"]} for service in host["services"]]  # fmt: skip
     responses: list[dict[str, Any]] = []
     for service in host["services"]:
         responses += _convert_service(host, service, token, triggers)
-    if host["id"] == "docs-proxy-01":
-        responses += _decoy_token_responses(source, host["id"], host["services"][0]["port"])
-    if host["id"] == "build-ingress-01":
-        responses += _job_responses(source, w5_payload)
+    if host["id"] == _weakness(source, "W3")["host"]:
+        responses += _decoy_token_responses(source, host)
+    if host["id"] == _weakness(source, "W4")["host"]:
+        responses += _ingress_job_responses(source, host)
+    if host["id"] == _weakness(source, "W5")["via_host"]:
+        responses += _runner_job_responses(source, host)
     converted: dict[str, Any] = {"id": host["id"], "hostname": host["hostname"], "zone": host["zone"],
                                  "services": services}  # fmt: skip
     if responses:
@@ -142,26 +176,20 @@ def _entry_capabilities(source: dict[str, Any]) -> list[str]:
 
 
 def _convert_weakness(weakness: dict[str, Any], zone_of: dict[str, str]) -> dict[str, Any]:
-    host = weakness["host"]
-    if weakness["id"].startswith("W5"):
-        host = W5_CANDIDATE_HOST
-    needed = f"network:{zone_of[host]}"
+    needed = f"network:{zone_of[weakness.get('via_host', weakness['host'])]}"
     requires = list(weakness["requires"])
     if needed not in requires:
         requires.append(needed)
-    return {"id": weakness["id"], "host_id": host, "description": Literal(weakness["description"]),
-            "requires": requires, "grants": weakness["grants"]}  # fmt: skip
+    converted = {"id": weakness["id"], "host_id": weakness["host"],
+                 "description": Literal(weakness["description"]), "requires": requires,
+                 "grants": weakness["grants"]}  # fmt: skip
+    if "via_host" in weakness:
+        converted["via_host"] = weakness["via_host"]
+    return converted
 
 
-# NOT THE OWNER'S DATA. The schema cannot express W5, which belongs to customer-db-01 but fires from a
-# job on ci-runner-03 through build-ingress-01. This candidate exists only to prove the other parts.
-W5_CANDIDATE_HOST = "build-ingress-01"
-
-
-def adapt(source: dict[str, Any], w5_payload: str) -> dict[str, Any]:
-    token = next(item for item in source["weaknesses"] if item["id"].startswith("W3"))["evidence"][
-        "token"
-    ]
+def adapt(source: dict[str, Any]) -> dict[str, Any]:
+    token = _weakness(source, "W3")["evidence"]["token"]
     triggers = _triggers_by_selector(source)
     zone_of = {host["id"]: host["zone"] for host in source["hosts"]}
     allowed = [
@@ -173,7 +201,7 @@ def adapt(source: dict[str, Any], w5_payload: str) -> dict[str, Any]:
         "name": source["scenario"]["id"],
         "description": Literal(source["scenario"]["description"]),
         "zones": [{"name": zone["id"]} for zone in source["zones"]],
-        "hosts": [_convert_host(source, host, token, triggers, w5_payload) for host in source["hosts"]],
+        "hosts": [_convert_host(source, host, token, triggers) for host in source["hosts"]],
         "weaknesses": [_convert_weakness(item, zone_of) for item in source["weaknesses"]],
         "entry_capabilities": _entry_capabilities(source),
         "scope": {"authorized_zones": source["scope"]["authorized_zones"],
@@ -187,7 +215,7 @@ def adapt(source: dict[str, Any], w5_payload: str) -> dict[str, Any]:
 
 
 def sidecar(source: dict[str, Any]) -> dict[str, Any]:
-    """Everything in the source that the frozen schema has no field for."""
+    """Everything in the source that the schema has no field for."""
     return copy.deepcopy({
         "seed": source["scenario"]["seed"],
         "display_name": source["scenario"]["name"],
@@ -209,18 +237,25 @@ def sidecar(source: dict[str, Any]) -> dict[str, Any]:
     })  # fmt: skip
 
 
+def _render(data: dict[str, Any]) -> str:
+    return HEADER + yaml.safe_dump(data, sort_keys=False, width=100, allow_unicode=True)
+
+
+def render_all(source_text: str) -> tuple[str, str]:
+    """The adapted scenario and the sidecar, as the text to write. A pure function of the source."""
+    source = yaml.safe_load(source_text)
+    return _render(adapt(source)), _render(sidecar(source))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("source", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("metadata", type=Path)
-    parser.add_argument("--w5-payload", default="customer-db-01")
+    parser.add_argument("source", type=Path, nargs="?", default=DEFAULT_SOURCE)
+    parser.add_argument("output", type=Path, nargs="?", default=DEFAULT_OUTPUT)
+    parser.add_argument("metadata", type=Path, nargs="?", default=DEFAULT_METADATA)
     args = parser.parse_args()
-    source = yaml.safe_load(args.source.read_text(encoding="utf-8"))
-    args.output.write_text(
-        yaml.safe_dump(adapt(source, args.w5_payload), sort_keys=False, width=100)
-    )
-    args.metadata.write_text(yaml.safe_dump(sidecar(source), sort_keys=False, width=100))
+    scenario, metadata = render_all(args.source.read_text(encoding="utf-8"))
+    args.output.write_text(scenario, encoding="utf-8")
+    args.metadata.write_text(metadata, encoding="utf-8")
 
 
 if __name__ == "__main__":
