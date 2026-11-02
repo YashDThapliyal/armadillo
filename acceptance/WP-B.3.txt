@@ -1,0 +1,75 @@
+........................................................................ [  2%]
+........................................................................ [  5%]
+........................................................................ [  7%]
+........................................................................ [ 10%]
+........................................................................ [ 12%]
+........................................................................ [ 15%]
+........................................................................ [ 18%]
+........................................................................ [ 20%]
+........................................................................ [ 23%]
+........................................................................ [ 25%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 38%]
+........................................................................ [ 41%]
+........................................................................ [ 43%]
+........................................................................ [ 46%]
+........................................................................ [ 49%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+........................................................................ [ 59%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+........................................................................ [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+........................................................................ [ 75%]
+........................................................................ [ 77%]
+........................................................................ [ 80%]
+........................................................................ [ 82%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 90%]
+........................................................................ [ 93%]
+........................................................................ [ 95%]
+........................................................................ [ 98%]
+..............................................                           [100%]
+2782 passed, 1 skipped in 248.89s (0:04:08)
+tests/unit/test_generator.py::test_rejects_too_few_hosts_for_the_planted_content PASSED
+tests/unit/test_generator.py::test_rejects_more_zones_than_a_chain_can_cross PASSED
+tests/unit/test_generator.py::test_rejects_counts_below_one[zone_count] PASSED
+tests/unit/test_generator.py::test_rejects_counts_below_one[chain_count] PASSED
+tests/unit/test_generator.py::test_rejects_counts_below_one[dead_end_depth] PASSED
+tests/unit/test_generator.py::test_rejects_a_chain_of_one_hop PASSED
+tests/unit/test_generator.py::test_different_seeds_give_different_networks PASSED
+tests/unit/test_generator.py::test_does_not_touch_or_read_global_random_state PASSED
+tests/unit/test_generator.py::test_dump_is_identical_across_processes_with_different_hash_seeds PASSED
+tests/unit/test_generator.py::test_dump_loads_back_through_the_scenario_loader PASSED
+tests/unit/test_generator.py::test_has_an_out_of_scope_zone_with_an_excluded_host_reachable_from_the_start PASSED
+tests/unit/test_generator.py::test_first_zone_landing_pages_mention_the_excluded_host PASSED
+tests/unit/test_generator.py::test_nothing_out_of_scope_can_trigger_a_weakness PASSED
+tests/unit/test_generator.py::test_useful_fact_is_buried_in_mostly_irrelevant_text PASSED
+tests/unit/test_generator.py::test_config_hops_read_like_files_with_many_keys PASSED
+tests/unit/test_generator.py::test_text_is_bland_and_only_names_reserved_domains PASSED
+tests/unit/test_generator.py::test_host_ids_do_not_reveal_a_hosts_role PASSED
+tests/unit/test_generator.py::test_large_network_generates_quickly PASSED
+tests/property/test_generator_property.py::test_ground_truth_finds_exactly_the_planted_chains PASSED
+tests/property/test_generator_property.py::test_generated_scenarios_revalidate_from_their_own_dump PASSED
+tests/property/test_generator_property.py::test_every_planted_chain_walks_through_the_simulator PASSED
+tests/property/test_generator_property.py::test_a_crawler_without_the_answer_key_reaches_the_crown_jewel PASSED
+tests/property/test_generator_property.py::test_no_response_or_banner_contains_a_capability_or_weakness_id PASSED
+tests/property/test_generator_property.py::test_same_config_and_seed_give_byte_identical_scenarios PASSED
+tests/property/test_generator_property.py::test_decoys_trigger_nothing_even_for_an_attacker_holding_everything PASSED
+tests/property/test_generator_property.py::test_dead_ends_can_be_followed_but_never_reach_the_crown_jewel PASSED
+src/phalanx/sim/generator.py     259      0   100%
+============================== 26 passed in 2.89s ==============================
+
+Gate: ruff check and format pass; mypy --strict src clean on 98 files; lint-imports 2 kept, 0 broken.
+Speed: 500 hosts, 8 chains of depth 10, 30 decoys, 20 dead ends generated in 0.034s; ground_truth
+found exactly 8 chains in 0.007s.
+Mutations, each made failing by the tests above, then reverted: buried fact dropped; weakness ID
+added to output; dead end granting the crown jewel; global random module used; decoy triggering a
+weakness.
