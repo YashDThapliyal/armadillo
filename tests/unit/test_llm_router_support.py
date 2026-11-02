@@ -174,6 +174,7 @@ class Rig:
         max_retries: int = MAX_RETRIES,
         max_reprompts: int = 1,
         threshold: int = THRESHOLD,
+        rate: float = 1000.0,
         burst: int = 1000,
         ledger: BudgetLedger | None = None,
         wrap_ledger: Callable[[BudgetLedger], BudgetLedger] | None = None,
@@ -192,6 +193,7 @@ class Rig:
         self.client = RoutedModelClient(
             config=routing_config(
                 threshold=threshold,
+                rate=rate,
                 burst=burst,
                 ledger_timeout_s=ledger_timeout_s,
                 framing_margin_tokens=framing_margin_tokens,
