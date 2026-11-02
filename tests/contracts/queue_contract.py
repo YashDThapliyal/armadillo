@@ -541,3 +541,17 @@ class TaskQueueContract(RunFixtures):
             claimed = await claim_draft(queue, draft)
             await queue.fail(claimed.lease, error=ERROR, retry_delay_s=0.0, retryable=False)
         assert [d.task_id for d in await queue.dead_letters(run_id)] == [d.id for d in drafts]
+
+    @pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+    async def test_nonsense_durations_are_refused_and_change_nothing(
+        self, queue: TaskQueue, run_id: RunId, bad: float
+    ) -> None:
+        """NaN, infinite, and negative durations are errors on every backend, not silent state."""
+        with pytest.raises(PermanentError):
+            await queue.claim(run_id, WORKER_1, lease_duration_s=bad)
+        claimed = await claim_draft(queue, recon(run_id))
+        with pytest.raises(PermanentError):
+            await queue.heartbeat(claimed.lease, lease_duration_s=bad)
+        with pytest.raises(PermanentError):
+            await queue.fail(claimed.lease, error=ERROR, retry_delay_s=bad, retryable=True)
+        assert (await queue.get(claimed.task.id)).status is TaskStatus.LEASED

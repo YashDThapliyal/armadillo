@@ -8,7 +8,7 @@ import hashlib
 import pytest
 
 from contracts.helpers import EVIDENCE_TEXT, OTHER_EVIDENCE_TEXT, RunFixtures
-from phalanx.core.errors import EvidenceNotFoundError, NotFoundError
+from phalanx.core.errors import EvidenceNotFoundError, NotFoundError, PermanentError
 from phalanx.core.types import EvidenceId, RunId
 from phalanx.evidence.interface import EvidenceStore
 
@@ -93,3 +93,10 @@ class EvidenceStoreContract(RunFixtures):
     async def test_put_for_an_unknown_run_is_refused(self, evidence: EvidenceStore) -> None:
         with pytest.raises(NotFoundError):
             await evidence.put(RunId("no-such-run"), EVIDENCE_TEXT)
+
+    async def test_content_with_a_nul_character_is_refused(
+        self, evidence: EvidenceStore, run_id: RunId
+    ) -> None:
+        """Postgres text cannot hold NUL, so no backend may accept what production would reject."""
+        with pytest.raises(PermanentError):
+            await evidence.put(run_id, "before\x00after")

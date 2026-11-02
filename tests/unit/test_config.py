@@ -57,6 +57,10 @@ def test_heartbeat_must_be_shorter_than_lease(
     [
         "PHALANX_DB_CONNECT_TIMEOUT_S",
         "PHALANX_DB_COMMAND_TIMEOUT_S",
+        "PHALANX_DB_POOL_ACQUIRE_TIMEOUT_S",
+        "PHALANX_DB_POOL_CLOSE_TIMEOUT_S",
+        "PHALANX_DB_RETRY_BACKOFF_BASE_S",
+        "PHALANX_DB_RETRY_BACKOFF_MAX_S",
         "PHALANX_LEASE_DURATION_S",
         "PHALANX_HEARTBEAT_INTERVAL_S",
         "PHALANX_LLM_REQUEST_TIMEOUT_S",
@@ -86,6 +90,37 @@ def test_backoff_base_cannot_exceed_maximum(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("PHALANX_LLM_BACKOFF_BASE_S", "60")
     monkeypatch.setenv("PHALANX_LLM_BACKOFF_MAX_S", "30")
     with pytest.raises(ValidationError, match="llm_backoff_base_s"):
+        Settings()
+
+
+def test_db_retry_backoff_base_cannot_exceed_maximum(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PHALANX_DB_RETRY_BACKOFF_BASE_S", "5")
+    monkeypatch.setenv("PHALANX_DB_RETRY_BACKOFF_MAX_S", "2")
+    with pytest.raises(ValidationError, match="db_retry_backoff_base_s"):
+        Settings()
+
+
+def test_db_retry_backoff_equal_bounds_are_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PHALANX_DB_RETRY_BACKOFF_BASE_S", "2")
+    monkeypatch.setenv("PHALANX_DB_RETRY_BACKOFF_MAX_S", "2")
+    assert Settings().db_retry_backoff_base_s == 2.0
+
+
+def test_production_wiring_defaults_are_usable() -> None:
+    """The defaults must construct a Retrier, a PostgresTaskQueue, and a Database as they are."""
+    settings = Settings()
+    assert settings.db_retry_attempts >= 1
+    assert settings.queue_max_burials_per_claim >= 1
+    assert settings.db_retry_backoff_base_s <= settings.db_retry_backoff_max_s
+
+
+@pytest.mark.parametrize(
+    "name", ["PHALANX_DB_RETRY_ATTEMPTS", "PHALANX_QUEUE_MAX_BURIALS_PER_CLAIM"]
+)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_counts_must_be_positive(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
         Settings()
 
 
