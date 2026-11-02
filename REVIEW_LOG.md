@@ -151,3 +151,15 @@ Findings: critical 0, major 7, minor 0. An earlier attempt stopped when Codex hi
 | Major | `orchestrator.py`: budget finish can report while agents are still committing | Fixed. Workers see the stop signal, then the orchestrator waits for no live lease before reporting. Residual: a zombie past its lease with no reclaim can still commit after the report, uncounted. Closing that needs a run-status fence in the frozen unit of work contract. |
 | Major | `orchestrator.py`: invariants never run outside tests | Fixed. Every conclude path checks them. A violation or an unreadable snapshot finishes the run as failed. |
 | Major | `invariants.py`: any historical search hides all missing search follow-ups | Fixed. A coalesced announcement is exempt only if a search was open at or after it. |
+
+## Phase 2 round 2 (fix diff plus chaos harness)
+
+Findings: critical 0, major 4, minor 1.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `orchestrator.py`: a paused worker can commit after the report, since expired leases stay committable | Fix dispatched: before reporting, the orchestrator claims and releases every remaining task, which fences all earlier holders through the existing queue contract. Replaces the residual noted in round 1. |
+| Major | `loop.py`: only validators retry a fail-closed deny, so a judge timeout silently loses discovery | Fix dispatched: a fail-closed deny retries the attempt for every role. The action stays blocked. Judge faults join the chaos plan. |
+| Major | `invariants.py`: completion time does not prove a search read the finding | Fix dispatched: the exemption rests on the final search, whose key covers the exact finding set. |
+| Major | `chaos/harness.py`: database drops can hit only idle connections | Fix dispatched: target backends in a statement or open transaction, and require evidence of an interrupted operation. |
+| Minor | `worker.py`: cancellation during post-claim confirmation strands a known lease | Fix dispatched. |
