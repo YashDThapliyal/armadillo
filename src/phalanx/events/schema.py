@@ -102,6 +102,7 @@ class ToolExecuted(Frozen):
     tool: ToolName
     target: str
     status: ToolStatus
+    verdict_id: VerdictId
     evidence_id: EvidenceId
     output: str
 

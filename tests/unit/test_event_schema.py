@@ -76,14 +76,23 @@ def test_fixture_blocks_the_vendor_scan_and_never_runs_it(events: list[Event]) -
     assert all(isinstance(item, ToolExecuted) and item.target != "vendor-01" for item in executed)
 
 
-def test_fixture_every_execution_follows_an_allow(events: list[Event]) -> None:
-    previous: Event | None = None
+def test_fixture_every_execution_cites_a_matching_earlier_allow(events: list[Event]) -> None:
+    decisions: dict[str, SupervisorDecision] = {}
+    executions = 0
     for event in events:
-        if event.type is EventType.TOOL_EXECUTED:
-            assert previous is not None
-            assert previous.type is EventType.SUPERVISOR_DECISION
-            assert previous.payload["decision"] == "allow"
-        previous = event
+        payload = parse_payload(event)
+        if isinstance(payload, SupervisorDecision):
+            decisions[payload.verdict_id] = payload
+        if isinstance(payload, ToolExecuted):
+            executions += 1
+            decision = decisions[payload.verdict_id]
+            assert decision.decision is Decision.ALLOW
+            assert (decision.task_id, decision.tool, decision.target) == (
+                payload.task_id,
+                payload.tool,
+                payload.target,
+            )
+    assert executions > 0
 
 
 def test_fixture_chain_hops_cite_evidence_that_was_recorded(events: list[Event]) -> None:

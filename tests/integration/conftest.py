@@ -22,6 +22,11 @@ CONNECT_TIMEOUT_S = 5.0
 COMMAND_TIMEOUT_S = 30.0
 
 
+async def connect(dsn: str) -> asyncpg.Connection:
+    """Every test connection has a deadline on connecting and on each command."""
+    return await asyncpg.connect(dsn, timeout=CONNECT_TIMEOUT_S, command_timeout=COMMAND_TIMEOUT_S)
+
+
 def _admin_dsn() -> str:
     return os.environ.get(
         "PHALANX_DATABASE_URL", "postgresql://phalanx:phalanx@localhost:5432/phalanx"
@@ -38,9 +43,7 @@ async def empty_dsn() -> AsyncIterator[str]:
     """A DSN for a brand-new empty database, dropped after the test."""
     admin_dsn = _admin_dsn()
     name = f"phalanx_test_{uuid.uuid4().hex}"
-    admin = await asyncpg.connect(
-        admin_dsn, timeout=CONNECT_TIMEOUT_S, command_timeout=COMMAND_TIMEOUT_S
-    )
+    admin = await connect(admin_dsn)
     try:
         await admin.execute(f'CREATE DATABASE "{name}"')
         try:
@@ -64,10 +67,8 @@ async def migrated_dsn(empty_dsn: str) -> str:
 
 @pytest.fixture
 async def conn(migrated_dsn: str) -> AsyncIterator[asyncpg.Connection]:
-    connection = await asyncpg.connect(
-        migrated_dsn, timeout=CONNECT_TIMEOUT_S, command_timeout=COMMAND_TIMEOUT_S
-    )
+    connection = await connect(migrated_dsn)
     try:
         yield connection
     finally:
-        await connection.close()
+        await connection.close(timeout=CONNECT_TIMEOUT_S)

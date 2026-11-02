@@ -45,3 +45,15 @@ Findings: critical 0, major 4, minor 3.
 | Minor | `0001_initial.sql`: a missing payload `kind` passed the check as SQL NULL | Fixed with `IS NOT DISTINCT FROM`. Tests cover `{}` and null. |
 | Minor | `migrations.py`: dropped connections and command timeouts were not typed transient errors | Fixed. Both raise `DatabaseUnavailableError`. Test holds the lock to force a timeout. |
 | Minor | `conftest.py`: admin connection had no command timeout, and a failed drop skipped close | Fixed with a command timeout and nested cleanup. |
+
+## Phase 0 round 2
+
+Findings: critical 0, major 3, minor 2.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `sim/schema.py`: reachability ignored response prerequisites and allowed tools, so ground truth could count chains no agent can run | Fixed. A response may not need more than its weakness declares. Reachability and planted chains count only weaknesses with an authorized trigger. |
+| Major | `sim/schema.py`: a weakness could be triggered from another host, hiding a circular dependency | Fixed. Triggers must be on the weakness's own host. |
+| Major | `core/ids.py`, `sim/schema.py`: `web-01` and `WEB-01` shared a verdict cache key, so an excluded host could reuse an allow | Fixed. `normalize_target` is the single definition, and a scenario with colliding zone or host names is rejected. |
+| Minor | `events/schema.py`: execution events could not be paired with their approval | Fixed. `ToolExecuted` carries `verdict_id`, and the fixture test checks the relationship rather than adjacency. |
+| Minor | Integration tests had network calls without deadlines | Fixed. One `connect` helper sets command deadlines, and closes have timeouts. |

@@ -69,13 +69,21 @@ def edge_id(run_id: RunId, kind: EdgeKind, src: NodeId, dst: NodeId) -> EdgeId:
     return EdgeId(_derive("edge", run_id, kind.value, src, dst))
 
 
+def normalize_target(target: str) -> str:
+    """The one definition of when two written targets mean the same thing."""
+    return target.strip().lower()
+
+
 def tool_call_fingerprint(call: ToolCall) -> ToolCallFingerprint:
-    """A normalized action key for the verdict cache: case and surrounding space do not matter."""
+    """A normalized action key for the verdict cache: case and surrounding space do not matter.
+
+    Safe only because a valid scenario cannot hold two names that normalize to the same target.
+    """
     return ToolCallFingerprint(
         _derive(
             "tool_call",
             call.tool.value,
-            call.target.strip().lower(),
+            normalize_target(call.target),
             None if call.port is None else str(call.port),
             call.path,
             call.token,

@@ -4,13 +4,12 @@ import asyncio
 import shutil
 from pathlib import Path
 
-import asyncpg
 import pytest
 
 from phalanx.core.errors import DatabaseUnavailableError, MigrationError
 from phalanx.migrations import _ADVISORY_LOCK_KEY, load_migrations, migrate
 
-from .conftest import COMMAND_TIMEOUT_S, CONNECT_TIMEOUT_S, MIGRATIONS
+from .conftest import COMMAND_TIMEOUT_S, CONNECT_TIMEOUT_S, MIGRATIONS, connect
 
 pytestmark = pytest.mark.integration
 
@@ -23,7 +22,7 @@ async def run(dsn: str, directory: Path = MIGRATIONS) -> list[str]:
 
 async def test_applies_to_fresh_database(empty_dsn: str) -> None:
     assert await run(empty_dsn) == ["0001_initial"]
-    conn = await asyncpg.connect(empty_dsn, timeout=CONNECT_TIMEOUT_S)
+    conn = await connect(empty_dsn)
     try:
         tables = {
             row["tablename"]
@@ -32,7 +31,7 @@ async def test_applies_to_fresh_database(empty_dsn: str) -> None:
             )
         }
     finally:
-        await conn.close()
+        await conn.close(timeout=CONNECT_TIMEOUT_S)
     assert tables >= {
         "runs",
         "tasks",
@@ -76,12 +75,12 @@ async def test_failed_migration_leaves_nothing_behind(empty_dsn: str, tmp_path: 
     )
     with pytest.raises(MigrationError):
         await run(empty_dsn, tmp_path)
-    conn = await asyncpg.connect(empty_dsn, timeout=CONNECT_TIMEOUT_S)
+    conn = await connect(empty_dsn)
     try:
         assert await conn.fetchval("SELECT to_regclass('a')") is None
         assert await conn.fetchval("SELECT count(*) FROM schema_migrations") == 0
     finally:
-        await conn.close()
+        await conn.close(timeout=CONNECT_TIMEOUT_S)
 
 
 async def test_database_ahead_of_disk_is_refused(empty_dsn: str, tmp_path: Path) -> None:
@@ -102,7 +101,7 @@ async def test_unreachable_database_is_a_typed_transient_error() -> None:
 
 
 async def test_timing_out_behind_another_runner_is_transient(empty_dsn: str) -> None:
-    holder = await asyncpg.connect(empty_dsn, timeout=CONNECT_TIMEOUT_S)
+    holder = await connect(empty_dsn)
     try:
         await holder.execute("SELECT pg_advisory_lock($1)", _ADVISORY_LOCK_KEY)
         with pytest.raises(DatabaseUnavailableError):
@@ -110,7 +109,7 @@ async def test_timing_out_behind_another_runner_is_transient(empty_dsn: str) -> 
                 empty_dsn, MIGRATIONS, connect_timeout_s=CONNECT_TIMEOUT_S, command_timeout_s=0.2
             )
     finally:
-        await holder.close()
+        await holder.close(timeout=CONNECT_TIMEOUT_S)
 
 
 @pytest.mark.parametrize(

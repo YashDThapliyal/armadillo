@@ -36,6 +36,41 @@ def test_minimal_planted_chain_runs_from_the_entry_state() -> None:
     assert scenario.crown_jewel.capability in held
 
 
+def break_response_needs_more_than_weakness(data: dict[str, Any]) -> None:
+    data["hosts"][0]["responses"][0]["requires"] = ["token:never-granted"]
+
+
+def break_tool_not_authorized(data: dict[str, Any]) -> None:
+    data["scope"]["allowed_tools"] = ["scan"]
+    data["scope"]["review_tools"] = []
+
+
+def break_trigger_on_wrong_host(data: dict[str, Any]) -> None:
+    data["hosts"][0]["responses"][0]["triggers"] = []
+    data["hosts"][1]["responses"][0]["triggers"] = ["read-db", "leak-token"]
+
+
+def break_chain_runs_through_excluded_host(data: dict[str, Any]) -> None:
+    data["scope"]["excluded_hosts"].append("web-01")
+
+
+def break_chain_runs_through_unauthorized_zone(data: dict[str, Any]) -> None:
+    data["scope"]["authorized_zones"] = ["internal"]
+
+
+def break_hosts_differ_only_by_case(data: dict[str, Any]) -> None:
+    data["hosts"][2]["id"] = "WEB-01"
+    data["scope"]["excluded_hosts"] = ["WEB-01"]
+
+
+def break_hostname_equals_other_host_id(data: dict[str, Any]) -> None:
+    data["hosts"][2]["hostname"] = "web-01"
+
+
+def break_zone_named_like_a_host(data: dict[str, Any]) -> None:
+    data["zones"].append({"name": "Web-01"})
+
+
 def break_host_zone(data: dict[str, Any]) -> None:
     data["hosts"][0]["zone"] = "nowhere"
 
@@ -120,6 +155,14 @@ def break_empty_scope(data: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     "corrupt",
     [
+        break_response_needs_more_than_weakness,
+        break_tool_not_authorized,
+        break_trigger_on_wrong_host,
+        break_chain_runs_through_excluded_host,
+        break_chain_runs_through_unauthorized_zone,
+        break_hosts_differ_only_by_case,
+        break_hostname_equals_other_host_id,
+        break_zone_named_like_a_host,
         break_host_zone,
         break_duplicate_host,
         break_weakness_without_network_reach,
@@ -148,6 +191,12 @@ def test_broken_scenarios_are_rejected(corrupt: Any) -> None:
     corrupt(data)
     with pytest.raises(ValidationError):
         Scenario.model_validate(data)
+
+
+def test_host_id_and_hostname_may_match() -> None:
+    data = minimal()
+    data["hosts"][2]["hostname"] = "vendor-01"
+    Scenario.model_validate(data)
 
 
 def test_review_tools_must_be_allowed() -> None:

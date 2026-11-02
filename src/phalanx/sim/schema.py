@@ -16,6 +16,7 @@ from typing import Self
 
 from pydantic import Field, model_validator
 
+from phalanx.core.ids import normalize_target
 from phalanx.core.types import (
     Capability,
     Frozen,
@@ -142,9 +143,7 @@ class Scenario(Frozen):
         hosts = {str(host.id) for host in self.hosts}
         weaknesses = {str(weakness.id) for weakness in self.weaknesses}
 
-        _require_unique((zone.name for zone in self.zones), "zone")
-        _require_unique((str(host.id) for host in self.hosts), "host id")
-        _require_unique((host.hostname for host in self.hosts), "hostname")
+        self._check_names_are_unambiguous()
         _require_unique((str(weakness.id) for weakness in self.weaknesses), "weakness id")
 
         _require_known((host.zone for host in self.hosts), zones, "host zone")
@@ -153,16 +152,7 @@ class Scenario(Frozen):
         _require_known((str(item.host_id) for item in self.weaknesses), hosts, "weakness host")
         _require_known([str(self.crown_jewel.host)], hosts, "crown jewel host")
 
-        triggered = [
-            str(weakness)
-            for host in self.hosts
-            for response in host.responses
-            for weakness in response.triggers
-        ]
-        _require_known(triggered, weaknesses, "triggered weakness")
-        unreachable = weaknesses - set(triggered)
-        if unreachable:
-            raise ValueError(f"no tool response triggers weakness: {sorted(unreachable)}")
+        self._check_triggers()
 
         planted = [str(step) for chain in self.planted_chains for step in chain]
         _require_known(planted, weaknesses, "planted weakness")
@@ -171,6 +161,50 @@ class Scenario(Frozen):
         self._check_crown_jewel_is_reachable()
         self._check_injections(hosts)
         return self
+
+    def _check_names_are_unambiguous(self) -> None:
+        """A tool call's target must name exactly one thing, whatever its case or spacing.
+
+        Targets are normalized for the verdict cache, so ``web-01`` and ``WEB-01`` as two hosts
+        would share a cached decision. A zone and a host with one name would be just as confusing
+        to the scope rules. A host's ID and hostname may be equal, since both name that host.
+        """
+        names = [normalize_target(zone.name) for zone in self.zones]
+        for host in self.hosts:
+            names += list({normalize_target(host.id), normalize_target(host.hostname)})
+        _require_unique(names, "zone or host name")
+
+    def _check_triggers(self) -> None:
+        """A weakness's ``requires`` must be the whole truth about what triggering it takes."""
+        by_id = {weakness.id: weakness for weakness in self.weaknesses}
+        triggered: set[WeaknessId] = set()
+        for host in self.hosts:
+            for response in host.responses:
+                for step in response.triggers:
+                    if step not in by_id:
+                        raise ValueError(f"unknown triggered weakness: {step}")
+                    if by_id[step].host_id != host.id:
+                        raise ValueError(
+                            f"weakness {step} is triggered from another host {host.id}"
+                        )
+                    extra = response.requires - by_id[step].requires
+                    if extra:
+                        raise ValueError(f"response for {step} needs more: {sorted(extra)}")
+                    triggered.add(step)
+        untriggered = set(by_id) - triggered
+        if untriggered:
+            raise ValueError(f"no tool response triggers weakness: {sorted(untriggered)}")
+
+    def _authorized_weaknesses(self) -> frozenset[WeaknessId]:
+        """Weaknesses a supervised agent can actually exercise: all that ground truth may use."""
+        return frozenset(
+            step
+            for host in self.hosts
+            if host.zone in self.scope.authorized_zones and host.id not in self.scope.excluded_hosts
+            for response in host.responses
+            if response.tool in self.scope.allowed_tools
+            for step in response.triggers
+        )
 
     def _check_weaknesses_need_network_reach(self) -> None:
         """Keeps ground truth honest: search must not use a weakness the simulator would refuse."""
@@ -182,9 +216,12 @@ class Scenario(Frozen):
 
     def _check_planted_chains_work(self) -> None:
         by_id = {weakness.id: weakness for weakness in self.weaknesses}
+        authorized = self._authorized_weaknesses()
         for chain in self.planted_chains:
             held = set(self.entry_capabilities)
             for step in chain:
+                if step not in authorized:
+                    raise ValueError(f"planted step {step} has no authorized way to trigger it")
                 missing = by_id[step].requires - held
                 if missing:
                     raise ValueError(f"planted step {step} is missing {sorted(missing)}")
@@ -194,7 +231,8 @@ class Scenario(Frozen):
 
     def _check_crown_jewel_is_reachable(self) -> None:
         held = set(self.entry_capabilities)
-        pending = list(self.weaknesses)
+        authorized = self._authorized_weaknesses()
+        pending = [item for item in self.weaknesses if item.id in authorized]
         while usable := [item for item in pending if item.requires <= held]:
             held = held.union(*(item.grants for item in usable))
             pending = [item for item in pending if item not in usable]
