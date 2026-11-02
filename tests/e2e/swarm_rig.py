@@ -37,6 +37,7 @@ REPO = Path(__file__).resolve().parents[2]
 SCENARIO = REPO / "tests" / "fixtures" / "scenario_minimal.yaml"
 SCRIPT = REPO / "tests" / "fixtures" / "scripts" / "swarm_minimal.yaml"
 SLOW_WORKER = Path(__file__).resolve().parent / "slow_worker.py"
+CHECKED_WORKER = Path(__file__).resolve().parent / "checked_worker.py"
 MIGRATIONS = REPO / "migrations"
 RUN = RunId("run-e2e")
 SEED = 7
@@ -57,7 +58,7 @@ SETTINGS = {
     "PHALANX_WORKER_POLL_JITTER_S": "0.02",
     "PHALANX_WORKER_RETRY_DELAY_S": "0",
 }
-_MODULE_WORKER = (sys.executable, "-m", "phalanx.worker")
+MODULE_WORKER = (sys.executable, "-m", "phalanx.worker")
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,7 @@ class Swarm:
             ),
         )
 
-    async def start_worker(self, prefix: Sequence[str] = _MODULE_WORKER) -> None:
+    async def start_worker(self, prefix: Sequence[str] = MODULE_WORKER) -> None:
         worker = await self._spawn(
             f"worker-{len(self.workers)}",
             (
@@ -337,7 +338,7 @@ async def run_swarm(
     directory: Path,
     *,
     processes: int,
-    worker_prefix: Sequence[str] = _MODULE_WORKER,
+    worker_prefix: Sequence[str] = MODULE_WORKER,
     midway: Midway = _nothing_midway,
     scenario: Path = SCENARIO,
     script: Path = SCRIPT,

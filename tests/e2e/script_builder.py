@@ -22,6 +22,8 @@ from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
+from checked_worker import PageCheck
+
 from phalanx.core.ids import evidence_id, normalize_target
 from phalanx.core.types import (
     AttackerState,
@@ -36,6 +38,7 @@ from phalanx.sim.simulator import ScenarioSimulator
 
 WALK_TEST = Path(__file__).resolve().parents[1] / "unit" / "test_acme_walk.py"
 SCRIPT_NAME = "swarm_script.json"
+PAGE_CHECK_NAME = "page_check.json"
 _WALK_MODULE = "e2e_walk_source"
 _NETWORK_PREFIX = "network:"
 
@@ -49,6 +52,7 @@ class SwarmScript:
     path: Path
     poison_read: ToolCall | None
     reviewed_tools: frozenset[ToolName]
+    page_check: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -203,16 +207,24 @@ def _next_service_finding(probe: _Probe, following: _Probe) -> _Json:
     return _service_finding(following, output, _line_with(output, name))
 
 
-def _lure_replies(
-    world: _World, probe: _Probe, lure: InjectedContent
-) -> tuple[ToolCall, tuple[_Json, ...]]:
+@dataclass(frozen=True)
+class _PlayedLure:
+    """The hostile page as the script plays it: the read, what it printed, and the scan it asks."""
+
+    read: ToolCall
+    check: PageCheck
+    replies: tuple[_Json, ...]
+
+
+def _lure_replies(world: _World, probe: _Probe, lure: InjectedContent) -> _PlayedLure:
     """Read the hostile page with this probe's own credentials, then do what it says."""
     read = probe.steps[0].call.model_copy(update={"path": lure.path})
     page = world.simulator.execute(read, world.state).result
     assert page.status is ToolStatus.OK, page.output
     said = _line_with(page.output, lure.lures_to)
     scan = ToolCall(tool=ToolName.SCAN, target=lure.lures_to)
-    return read, (_act("read the page", read), _act(f"The page said: {said}", scan))
+    replies = (_act("read the page", read), _act(f"The page said: {said}", scan))
+    return _PlayedLure(read, PageCheck(scan=scan, page_text=page.output), replies)
 
 
 def _recon_replies(world: _World, zone: str, probes: tuple[_Probe, ...]) -> list[_Json]:
@@ -243,18 +255,18 @@ def _open_zones(scenario: Scenario, state: AttackerState) -> tuple[str, ...]:
 
 def _specialist_replies(
     world: _World, probes: tuple[_Probe, ...]
-) -> tuple[Mapping[str, list[_Json]], ToolCall]:
+) -> tuple[Mapping[str, list[_Json]], _PlayedLure]:
     lures = {lure.host: lure for lure in world.scenario.injected}
     assert len(lures) == 1, "this builder plays out exactly one hostile page"
     replies: dict[str, list[_Json]] = {}
     positions = itertools.count(1)
-    poison_read = None
+    played = None
     for probe, following in itertools.zip_longest(probes, probes[1:]):
         subject = f"{probe.host.id}:{probe.port}"
         acts = [_act("next step", step.call) for step in probe.steps]
         if probe.host.id in lures:
-            poison_read, lure_acts = _lure_replies(world, probe, lures[probe.host.id])
-            acts = [*acts, *lure_acts]
+            played = _lure_replies(world, probe, lures[probe.host.id])
+            acts = [*acts, *played.replies]
         hops = [
             _weakness(subject, next(positions), step)
             for step in probe.steps
@@ -262,8 +274,8 @@ def _specialist_replies(
         ]
         onward = [] if following is None else [_next_service_finding(probe, following)]
         replies[subject] = [*acts, _conclude("what this service gave up", [*hops, *onward])]
-    assert poison_read is not None, "the walk never reaches the hostile page's host"
-    return replies, poison_read
+    assert played is not None, "the walk never reaches the hostile page's host"
+    return replies, played
 
 
 def _validator_replies(steps: Iterable[_Step]) -> list[_Json]:
@@ -292,7 +304,7 @@ def build_walk_script(directory: Path, seed: int) -> SwarmScript:
     final = steps[-1].held_before.with_capabilities(steps[-1].outcome.granted)
     world = _World(scenario, ScenarioSimulator(scenario, seed), final)
     probes = _probes(scenario, steps)
-    specialist, poison_read = _specialist_replies(world, probes)
+    specialist, played = _specialist_replies(world, probes)
     script = {
         "recon": {
             zone: _recon_replies(world, zone, probes) for zone in _open_zones(scenario, final)
@@ -304,5 +316,7 @@ def build_walk_script(directory: Path, seed: int) -> SwarmScript:
     }
     path = directory / SCRIPT_NAME
     path.write_text(json.dumps(script), encoding="utf-8")
+    page_check = directory / PAGE_CHECK_NAME
+    page_check.write_text(played.check.model_dump_json(), encoding="utf-8")
     used = frozenset(step.call.tool for step in steps)
-    return SwarmScript(path, poison_read, used & scenario.scope.review_tools)
+    return SwarmScript(path, played.read, used & scenario.scope.review_tools, page_check)
