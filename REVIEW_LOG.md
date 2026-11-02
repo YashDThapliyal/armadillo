@@ -96,8 +96,8 @@ Findings: critical 0, major 4, minor 1.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `llm/router.py`: reservations are estimates, because overhead per message is not counted | Fix dispatched. |
-| Major | `llm/router.py`: rate limits are per process, so N workers multiply the limit | Fix dispatched, using an explicit per-process share. Circuit breakers stay per process. Justification: each process finds a failing provider within a few calls and backs off on its own, and sharing them needs new schema with no safety gain. |
-| Major | `llm/client.py`: HTTP calls have inactivity timeouts but no total deadline | Fix dispatched. |
+| Major | `llm/router.py`: reservations are estimates, because overhead per message is not counted | Fixed. Estimate now counts the schema, system prompt, and per-turn overhead. Values above 1 byte per token are refused. A sweep of routed calls shows no overshoot. |
+| Major | `llm/router.py`: rate limits are per process, so N workers multiply the limit | Fixed with a required `process_share` that divides rate and burst. Circuit breakers stay per process. Justification: each process finds a failing provider within a few calls and backs off on its own, and sharing them needs new schema with no safety gain. |
+| Major | `llm/client.py`: HTTP calls have inactivity timeouts but no total deadline | Fixed. Each attempt runs under a total `asyncio.timeout`, and expiry is charged in full as an unknown outcome. |
 | Major | `core/chains.py`: returns only irredundant chains in one canonical order, not every valid sequence | Disagree. Justification: this is a deliberate definition, documented in the module. Padding a chain with unrelated steps or reordering independent steps does not describe a different attack path. Counting them would make enumeration explode and would make the recall metric meaningless. `is_valid_chain` answers the broader question for any given sequence. |
-| Minor | `uow/memory.py`: the fake accepts one ID for two identities, which Postgres rejects | Fix dispatched, with a contract test. |
+| Minor | `uow/memory.py`: the fake accepts one ID for two identities, which Postgres rejects | Fixed, with a contract test for nodes, edges, and findings. |
