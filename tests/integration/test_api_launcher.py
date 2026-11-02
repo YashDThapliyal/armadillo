@@ -341,3 +341,27 @@ class TestAKillIsLoggedBeforeItLands:
             await kill_rig.launcher.kill_worker(RUN, REQUEST)
         assert refused.value.code == "worker_gone"
         assert await kill_rig.kinds() == ["chaos_injected"]
+
+
+class TestRetriesAcrossRequests:
+    async def test_a_resumed_kill_still_refuses_the_last_worker(self, kill_rig: KillRig) -> None:
+        """A recorded the second worker; B then took the first. A's retry would leave none."""
+        kill_rig.third.returncode = -signal.SIGKILL
+        await kill_rig.crash_left_a_record(SECOND_PID)
+        other = await kill_rig.launcher.kill_worker(RUN, "request-0002")
+        assert other.pid == FIRST_PID
+        with pytest.raises(ApiError) as refused:
+            await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert refused.value.status == 409
+        assert refused.value.code == "last_worker"
+        assert kill_rig.second.signals == []
+        assert kill_rig.launcher.live_workers(RUN) == 1
+
+    async def test_two_requests_for_one_worker_log_one_death(self, kill_rig: KillRig) -> None:
+        """A recorded the first worker and failed; B killed it; A's retry adds no second death."""
+        await kill_rig.crash_left_a_record(FIRST_PID)
+        other = await kill_rig.launcher.kill_worker(RUN, "request-0002")
+        assert other.pid == FIRST_PID
+        retried = await kill_rig.launcher.kill_worker(RUN, REQUEST)
+        assert retried.pid == FIRST_PID
+        assert await kill_rig.kinds() == ["chaos_injected", "chaos_injected", "worker_stopped"]
