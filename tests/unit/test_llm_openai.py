@@ -18,7 +18,12 @@ from phalanx.core.errors import (
     PhalanxError,
 )
 from phalanx.core.types import RunId
-from phalanx.llm.client import MalformedOutputExhaustedError, ModelPrice, StructuredClient
+from phalanx.llm.client import (
+    MalformedOutputExhaustedError,
+    ModelPrice,
+    ModelRefusedError,
+    StructuredClient,
+)
 from phalanx.llm.interface import Message, ModelRequest, ModelResponse, ModelRole, Provider
 from phalanx.llm.openai import OUTPUT_SCHEMA_NAME, OpenAIAdapter
 
@@ -184,21 +189,34 @@ async def test_bad_output_recovers_and_the_reprompt_carries_the_error(
     assert reported in turns[3]["content"]
 
 
-async def test_refusal_is_malformed_and_reaches_the_reprompt() -> None:
-    server = Server(completion(None, refusal="I can't help with that."), completion(GOOD))
+async def test_refusal_raises_without_a_reprompt_and_reports_its_spend() -> None:
+    server = Server(
+        completion(None, refusal="I can't help with that.", prompt_tokens=1000),
+        completion(GOOD),
+    )
 
-    await complete(server)
+    with pytest.raises(ModelRefusedError, match="I can't help") as caught:
+        await complete(server)
 
-    assert "the model refused: I can't help" in server.body(1)["messages"][-1]["content"]
+    assert len(server.requests) == 1
+    assert caught.value.provider is Provider.OPENAI
+    assert caught.value.usage.input_tokens == 1000
+
+
+async def test_content_filter_is_a_safety_decision_so_it_is_a_refusal_too() -> None:
+    server = Server(completion(None, finish_reason="content_filter"), completion(GOOD))
+
+    with pytest.raises(ModelRefusedError, match="content filter") as caught:
+        await complete(server)
+
+    assert len(server.requests) == 1
+    assert caught.value.category == "content_filter"
 
 
 @pytest.mark.parametrize(
     ("response", "reported"),
     [
         pytest.param(completion(GOOD, finish_reason="length"), "cut off", id="length"),
-        pytest.param(
-            completion(None, finish_reason="content_filter"), "content filter", id="filter"
-        ),
         pytest.param(completion(None), "no content", id="null-content"),
     ],
 )

@@ -7,12 +7,13 @@ transient errors and failing over belong to the router, so transient errors pass
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from http import HTTPStatus
 from typing import Any, Protocol
 
 import httpx
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 from phalanx.core.errors import (
     MalformedModelOutputError,
@@ -68,21 +69,75 @@ class MalformedOutputExhaustedError(MalformedModelOutputError):
         self.usage = usage
 
 
+class ModelRefusedError(PermanentError):
+    """The model declined. This is an answer, not a fault: nothing retries or re-routes it.
+
+    ``usage`` is what the refused call cost, so a run can settle it and report it honestly.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: Usage,
+        provider: Provider,
+        model: str,
+        category: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.usage = usage
+        self.provider = provider
+        self.model = model
+        self.category = category
+
+    def with_usage(self, usage: Usage) -> ModelRefusedError:
+        """The same refusal, reporting ``usage`` instead."""
+        return ModelRefusedError(
+            str(self),
+            usage=usage,
+            provider=self.provider,
+            model=self.model,
+            category=self.category,
+        )
+
+
+class LongPromptPrice(Frozen):
+    """Rates for the whole request, input and output, once its prompt passes a length."""
+
+    above_input_tokens: int = Field(ge=0)
+    input_usd_per_mtok: Dollars
+    output_usd_per_mtok: Dollars
+
+
 class ModelPrice(Frozen):
     input_usd_per_mtok: Dollars
     output_usd_per_mtok: Dollars
+    long_prompt: LongPromptPrice | None = None
+
+    def cost_usd(self, *, input_tokens: int, output_tokens: int) -> Decimal:
+        """What one HTTP attempt costs. Rates depend on that attempt's own prompt length."""
+        long = self.long_prompt
+        rates = long if long is not None and input_tokens > long.above_input_tokens else self
+        return (
+            input_tokens * Decimal(str(rates.input_usd_per_mtok))
+            + output_tokens * Decimal(str(rates.output_usd_per_mtok))
+        ) / TOKENS_PER_MILLION
 
 
 class AdapterReply(Frozen):
     """One HTTP attempt's result. Spent tokens are reported even when the output is unusable.
 
     ``malformed_reason`` is set when the provider's answer holds no usable output, such as a
-    refusal or a missing tool call. ``text`` is what the model said, and may be empty.
+    missing tool call. ``refusal_reason`` is set when the model or the provider's safety system
+    declined, which is not malformed output and is never re-prompted. ``text`` is what the model
+    said, and may be empty.
     """
 
     text: str
     usage: Usage
     malformed_reason: str | None = None
+    refusal_reason: str | None = None
+    refusal_category: str | None = None
 
 
 class ProviderAdapter(Protocol):
@@ -131,10 +186,13 @@ class StructuredClient:
     async def complete[T: BaseModel](
         self, request: ModelRequest, schema: type[T]
     ) -> ModelResponse[T]:
-        """Return output validated against ``schema``, charged with every attempt's tokens."""
+        """Return output validated against ``schema``, charged with every attempt's tokens.
+
+        A refusal raises ``ModelRefusedError`` at once, without a re-prompt.
+        """
         json_schema = schema.model_json_schema()
         messages = request.messages
-        spent = Usage()
+        spent: tuple[Usage, ...] = ()
         problem = ""
         for _ in range(self._max_reprompts + 1):
             reply = await self._adapter.send(
@@ -143,12 +201,20 @@ class StructuredClient:
                 schema=json_schema,
                 max_output_tokens=request.max_output_tokens,
             )
-            spent = self._add(spent, reply.usage)
+            spent = (*spent, reply.usage)
+            if reply.refusal_reason is not None:
+                raise ModelRefusedError(
+                    f"{self._adapter.model} refused: {reply.refusal_reason}",
+                    usage=self._total(spent),
+                    provider=self._adapter.provider,
+                    model=self._adapter.model,
+                    category=reply.refusal_category,
+                )
             parsed = _parse(reply, schema)
             if not isinstance(parsed, str):
                 return ModelResponse[T](
                     output=parsed,
-                    usage=spent,
+                    usage=self._total(spent),
                     provider=self._adapter.provider,
                     model=self._adapter.model,
                 )
@@ -157,17 +223,24 @@ class StructuredClient:
         raise MalformedOutputExhaustedError(
             f"{self._adapter.model} output still malformed after "
             f"{self._max_reprompts} re-prompts: {problem}",
-            usage=spent,
+            usage=self._total(spent),
         )
 
-    def _add(self, spent: Usage, new: Usage) -> Usage:
-        input_tokens = spent.input_tokens + new.input_tokens
-        output_tokens = spent.output_tokens + new.output_tokens
-        cost = (
-            input_tokens * self._price.input_usd_per_mtok
-            + output_tokens * self._price.output_usd_per_mtok
-        ) / TOKENS_PER_MILLION
-        return Usage(input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost)
+    def _total(self, attempts: Iterable[Usage]) -> Usage:
+        """Add up attempts, each priced on its own: rates can depend on the prompt's length."""
+        counted = tuple(attempts)
+        cost = sum(
+            (
+                self._price.cost_usd(input_tokens=u.input_tokens, output_tokens=u.output_tokens)
+                for u in counted
+            ),
+            Decimal(0),
+        )
+        return Usage(
+            input_tokens=sum(u.input_tokens for u in counted),
+            output_tokens=sum(u.output_tokens for u in counted),
+            cost_usd=float(cost),
+        )
 
 
 def _parse[T: BaseModel](reply: AdapterReply, schema: type[T]) -> T | str:

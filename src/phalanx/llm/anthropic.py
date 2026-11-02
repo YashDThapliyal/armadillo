@@ -51,6 +51,7 @@ class _Block(_Envelope):
 
 
 class _StopDetails(_Envelope):
+    category: str | None = None
     explanation: str | None = None
 
 
@@ -153,15 +154,19 @@ def _to_reply(body: _MessageBody) -> AdapterReply:
     )
     said = "".join(b.text or "" for b in body.content if b.type == "text")
     text = json.dumps(call.input) if call is not None else said
-    return AdapterReply(
-        text=text, usage=_to_usage(body.usage), malformed_reason=_malformed_reason(body, call)
-    )
+    usage = _to_usage(body.usage)
+    if body.stop_reason == "refusal":
+        details = body.stop_details
+        return AdapterReply(
+            text=text,
+            usage=usage,
+            refusal_reason=(details.explanation if details else None) or "no explanation given",
+            refusal_category=details.category if details else None,
+        )
+    return AdapterReply(text=text, usage=usage, malformed_reason=_malformed_reason(body, call))
 
 
 def _malformed_reason(body: _MessageBody, call: _Block | None) -> str | None:
-    if body.stop_reason == "refusal":
-        explanation = body.stop_details.explanation if body.stop_details else None
-        return f"the model refused: {explanation or 'no explanation given'}"
     if body.stop_reason == "max_tokens":
         return "the output was cut off by the output token limit"
     if call is None:

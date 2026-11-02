@@ -1,0 +1,646 @@
+"""Per-role routing with budgets, rate limits, retries, and failover behind ``ModelClient``.
+
+Every HTTP attempt, whether a first try, a retry, or a re-prompt, goes through ``_MeteredAdapter``,
+which sits between ``StructuredClient`` and the real adapter. So each attempt is reserved before it
+is sent and settled after, and ``StructuredClient`` needs no knowledge of budgets.
+
+A refusal is the model's answer, not a provider fault. It is settled at what it cost and raised to
+the caller: never retried, never sent to another provider.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import logging
+import math
+import random
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum, auto
+from pathlib import Path
+from typing import Any, Protocol, Self
+
+import httpx
+import yaml
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from phalanx.config import Settings
+from phalanx.core.errors import (
+    DatabaseUnavailableError,
+    ModelRateLimitedError,
+    ModelRequestError,
+    ModelServerError,
+    ModelTimeoutError,
+    NotFoundError,
+    PermanentError,
+    ProvidersExhaustedError,
+    TransientError,
+)
+from phalanx.core.types import Frozen, Reservation
+from phalanx.llm.anthropic import AnthropicAdapter, AnthropicToolChoice
+from phalanx.llm.budget import to_ledger_usd
+from phalanx.llm.client import (
+    AdapterReply,
+    MalformedOutputExhaustedError,
+    ModelPrice,
+    ModelRefusedError,
+    ProviderAdapter,
+    StructuredClient,
+)
+from phalanx.llm.interface import (
+    BudgetLedger,
+    Message,
+    ModelRequest,
+    ModelResponse,
+    ModelRole,
+    Provider,
+    Usage,
+)
+from phalanx.llm.openai import OpenAIAdapter
+from phalanx.llm.ratelimit import TokenBucket
+
+_LOG = logging.getLogger(__name__)
+
+# What a retry or a failover can fix. Database errors are not here: another provider cannot help.
+_PROVIDER_FAILURES = (ModelTimeoutError, ModelRateLimitedError, ModelServerError)
+# The provider definitely turned these away, so they were not billed. A 5xx is not on this list: it
+# can arrive after the work was done, so it stays charged like any other unknown outcome.
+_NOT_BILLED = (ModelRateLimitedError, ModelRequestError)
+
+
+class RoutingConfigError(PermanentError):
+    """The routing file is missing, unreadable, or inconsistent."""
+
+
+class Route(Frozen):
+    provider: Provider
+    model: str = Field(min_length=1)
+
+
+class ModelSpec(ModelPrice):
+    """A model's price, and how to demand its output tool if it is an Anthropic model."""
+
+    tool_choice: AnthropicToolChoice | None = None
+
+
+class FailoverPair(Frozen):
+    primary: Route
+    fallback: Route
+
+
+class RateLimit(Frozen):
+    requests_per_second: float = Field(gt=0, allow_inf_nan=False)
+    burst: int = Field(ge=1)
+
+
+class CircuitBreakerConfig(Frozen):
+    failure_threshold: int = Field(ge=1)
+    cooldown_s: float = Field(gt=0, allow_inf_nan=False)
+
+
+class AccountingConfig(Frozen):
+    reservation_ttl_s: float = Field(gt=0, allow_inf_nan=False)
+    ledger_timeout_s: float = Field(gt=0, allow_inf_nan=False)
+    input_bytes_per_token: int = Field(ge=1)
+    request_overhead_tokens: int = Field(ge=0)
+
+
+class RoutingConfig(Frozen):
+    """The validated contents of ``config/routing.yaml``."""
+
+    models: dict[str, ModelSpec]
+    roles: dict[ModelRole, Route]
+    failover: tuple[FailoverPair, ...]
+    rate_limits: dict[Provider, RateLimit]
+    circuit_breaker: CircuitBreakerConfig
+    accounting: AccountingConfig
+
+    @model_validator(mode="after")
+    def _check_consistent(self) -> Self:
+        missing_roles = set(ModelRole) - set(self.roles)
+        if missing_roles:
+            raise ValueError(f"roles without a model: {sorted(missing_roles)}")
+        fallbacks = {pair.primary: pair.fallback for pair in self.failover}
+        if len(fallbacks) != len(self.failover):
+            raise ValueError("a primary is listed in failover more than once")
+        for pair in self.failover:
+            if pair.primary.provider is pair.fallback.provider:
+                raise ValueError(f"failover for {pair.primary.model} stays on the same provider")
+        for route in self.roles.values():
+            if route not in fallbacks:
+                raise ValueError(f"no failover declared for {route.model}")
+        self._check_routes((*self.roles.values(), *fallbacks, *fallbacks.values()))
+        return self
+
+    def _check_routes(self, routes: tuple[Route, ...]) -> None:
+        for route in routes:
+            spec = self.models.get(route.model)
+            if spec is None:
+                raise ValueError(f"no price for model {route.model}")
+            if route.provider is Provider.ANTHROPIC and spec.tool_choice is None:
+                raise ValueError(f"no tool_choice for Anthropic model {route.model}")
+            if route.provider not in self.rate_limits:
+                raise ValueError(f"no rate limit for provider {route.provider}")
+
+    def routes_for(self, role: ModelRole) -> tuple[Route, Route]:
+        """The role's primary, then the failover declared for it."""
+        primary = self.roles[role]
+        fallback = next(pair.fallback for pair in self.failover if pair.primary == primary)
+        return (primary, fallback)
+
+
+def load_routing_config(path: Path) -> RoutingConfig:
+    """Read and validate a routing file, raising ``RoutingConfigError`` with what is wrong."""
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return RoutingConfig.model_validate(raw)
+    except (OSError, yaml.YAMLError, ValidationError) as exc:
+        raise RoutingConfigError(f"invalid routing config {path}: {exc}") from exc
+
+
+class RetryPolicy(Frozen):
+    """Backoff and attempt limits. See ``from_settings`` for where each one comes from."""
+
+    max_retries: int = Field(ge=0)
+    backoff_base_s: float = Field(gt=0, allow_inf_nan=False)
+    backoff_max_s: float = Field(gt=0, allow_inf_nan=False)
+    max_reprompts: int = Field(ge=0)
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> RetryPolicy:
+        return cls(
+            max_retries=settings.llm_max_retries,
+            backoff_base_s=settings.llm_backoff_base_s,
+            backoff_max_s=settings.llm_backoff_max_s,
+            max_reprompts=settings.llm_malformed_output_retries,
+        )
+
+
+class Rng(Protocol):
+    def uniform(self, a: float, b: float) -> float:
+        """Return a random float between ``a`` and ``b``."""
+        ...
+
+
+class _BreakerState(Enum):
+    CLOSED = auto()
+    OPEN = auto()
+    PROBING = auto()
+
+
+@dataclass(frozen=True)
+class _Permit:
+    is_probe: bool
+
+
+class _CircuitBreaker:
+    """Consecutive failures shift traffic away. After a cooldown, one probe tests the way back.
+
+    Results from calls that began before the circuit opened cannot close it: only a probe can.
+    """
+
+    def __init__(self, config: CircuitBreakerConfig, clock: Callable[[], float]) -> None:
+        self._config = config
+        self._clock = clock
+        self._state = _BreakerState.CLOSED
+        self._failures = 0
+        self._open_until = 0.0
+        self._held_until = 0.0
+
+    def enter(self) -> _Permit | None:
+        """Ask to make one call. ``None`` means this provider should not be called now."""
+        now = self._clock()
+        if now < self._held_until:
+            return None
+        if self._state is _BreakerState.CLOSED:
+            return _Permit(is_probe=False)
+        if self._state is _BreakerState.OPEN and now >= self._open_until:
+            self._state = _BreakerState.PROBING
+            return _Permit(is_probe=True)
+        return None
+
+    def accepting(self) -> bool:
+        """Whether a normal call would be let through, without asking to make one."""
+        return self._state is _BreakerState.CLOSED and self._clock() >= self._held_until
+
+    def hold_for(self, seconds: float) -> None:
+        """Honor a provider's request to stay away, for every caller."""
+        self._held_until = max(self._held_until, self._clock() + seconds)
+
+    def succeeded(self, permit: _Permit) -> None:
+        if permit.is_probe or self._state is _BreakerState.CLOSED:
+            self._state = _BreakerState.CLOSED
+            self._failures = 0
+
+    def failed(self, permit: _Permit) -> None:
+        if permit.is_probe:
+            self._open()
+        elif self._state is _BreakerState.CLOSED:
+            self._failures += 1
+            if self._failures >= self._config.failure_threshold:
+                self._open()
+
+    def abandoned(self, permit: _Permit) -> None:
+        """The call says nothing about the provider's health. Let the next caller probe instead."""
+        if permit.is_probe:
+            self._state = _BreakerState.OPEN
+
+    def _open(self) -> None:
+        self._state = _BreakerState.OPEN
+        self._failures = 0
+        self._open_until = self._clock() + self._config.cooldown_s
+
+
+class _ProviderSkippedError(TransientError):
+    """The circuit is open or the provider asked us to wait, so no call was made."""
+
+
+class _Tally:
+    """Everything one ``complete`` call has been charged, across attempts and providers.
+
+    An attempt with an unknown outcome adds its full reservation to the cost and no tokens, so the
+    reported cost matches what the ledger charged.
+    """
+
+    def __init__(self) -> None:
+        self._charges: tuple[Usage, ...] = ()
+
+    def add(self, usage: Usage) -> None:
+        self._charges = (*self._charges, usage)
+
+    def total(self) -> Usage:
+        cost = sum((Decimal(str(u.cost_usd)) for u in self._charges), Decimal(0))
+        return Usage(
+            input_tokens=sum(u.input_tokens for u in self._charges),
+            output_tokens=sum(u.output_tokens for u in self._charges),
+            cost_usd=float(cost),
+        )
+
+
+@dataclass(frozen=True)
+class _Shared:
+    """What every call on one ``RoutedModelClient`` uses."""
+
+    ledger: BudgetLedger
+    retry: RetryPolicy
+    accounting: AccountingConfig
+    buckets: Mapping[Provider, TokenBucket]
+    breakers: Mapping[Provider, _CircuitBreaker]
+    sleep: Callable[[float], Awaitable[None]]
+    rng: Rng
+    new_id: Callable[[], str]
+
+
+class _MeteredAdapter:
+    """A ``ProviderAdapter`` that reserves, rate limits, retries, and settles each attempt."""
+
+    def __init__(
+        self,
+        shared: _Shared,
+        *,
+        adapter: ProviderAdapter,
+        price: ModelPrice,
+        request: ModelRequest,
+        tally: _Tally,
+    ) -> None:
+        self._shared = shared
+        self._adapter = adapter
+        self._price = price
+        self._request = request
+        self._tally = tally
+        self._breaker = shared.breakers[adapter.provider]
+
+    @property
+    def provider(self) -> Provider:
+        return self._adapter.provider
+
+    @property
+    def model(self) -> str:
+        return self._adapter.model
+
+    async def send(
+        self,
+        *,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> AdapterReply:
+        """One logical attempt: retries transient failures, each retry reserved afresh."""
+
+        async def call() -> AdapterReply:
+            return await self._adapter.send(
+                system=system,
+                messages=messages,
+                schema=schema,
+                max_output_tokens=max_output_tokens,
+            )
+
+        amount = self._worst_case(system, messages, schema, max_output_tokens)
+        for attempt in itertools.count():
+            try:
+                return await self._guarded(call, amount)
+            except _PROVIDER_FAILURES as exc:
+                delay = self._retry_delay(exc, attempt)
+                if delay is None:
+                    raise
+            await self._shared.sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _worst_case(
+        self,
+        system: str,
+        messages: tuple[Message, ...],
+        schema: Mapping[str, Any],
+        max_output_tokens: int,
+    ) -> Decimal:
+        accounting = self._shared.accounting
+        texts = (system, json.dumps(schema), *(message.content for message in messages))
+        prompt_bytes = sum(len(text.encode("utf-8")) for text in texts)
+        input_tokens = (
+            math.ceil(prompt_bytes / accounting.input_bytes_per_token)
+            + accounting.request_overhead_tokens
+        )
+        return to_ledger_usd(
+            self._price.cost_usd(input_tokens=input_tokens, output_tokens=max_output_tokens)
+        )
+
+    def _retry_delay(
+        self, exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError, attempt: int
+    ) -> float | None:
+        """How long to wait before retrying, or ``None`` to leave this provider."""
+        retry = self._shared.retry
+        retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
+        if retry_after is not None and retry_after > retry.backoff_max_s:
+            self._breaker.hold_for(retry_after)
+            return None
+        if attempt >= retry.max_retries or not self._breaker.accepting():
+            return None
+        ceiling = min(retry.backoff_max_s, retry.backoff_base_s * 2**attempt)
+        return max(self._shared.rng.uniform(0.0, ceiling), retry_after or 0.0)
+
+    async def _guarded(
+        self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal
+    ) -> AdapterReply:
+        """One HTTP attempt, reporting what it showed about the provider's health."""
+        permit = self._breaker.enter()
+        if permit is None:
+            raise _ProviderSkippedError(f"{self.provider} is not taking calls right now")
+        try:
+            reply = await self._metered(call, amount)
+        except _PROVIDER_FAILURES:
+            self._breaker.failed(permit)
+            raise
+        except BaseException:
+            self._breaker.abandoned(permit)
+            raise
+        self._breaker.succeeded(permit)
+        return reply
+
+    async def _metered(
+        self, call: Callable[[], Awaitable[AdapterReply]], amount: Decimal
+    ) -> AdapterReply:
+        """Expire, reserve, take a rate limit token, call, and settle, in that order."""
+        reservation = Reservation(
+            id=self._shared.new_id(),
+            run_id=self._request.run_id,
+            amount_usd=float(amount),
+            role=self._request.role.value,
+            provider=self.provider.value,
+            model=self.model,
+        )
+        await self._shared.ledger.expire(self._request.run_id)
+        await self._reserve(reservation)
+        try:
+            await self._shared.buckets[self.provider].acquire()
+        except BaseException:
+            await self._settle_quietly(reservation.id, Usage())  # nothing was sent
+            raise
+        try:
+            reply = await call()
+        except _NOT_BILLED:
+            await self._settle_quietly(reservation.id, Usage())
+            raise
+        except BaseException:
+            charged = Usage(cost_usd=reservation.amount_usd)
+            self._tally.add(charged)
+            await self._settle_quietly(reservation.id, charged)
+            raise
+        priced = self._priced(reply.usage)
+        self._tally.add(priced)
+        await self._shielded(lambda: self._shared.ledger.settle(reservation.id, usage=priced))
+        return reply
+
+    def _priced(self, usage: Usage) -> Usage:
+        cost = self._price.cost_usd(
+            input_tokens=usage.input_tokens, output_tokens=usage.output_tokens
+        )
+        return usage.model_copy(update={"cost_usd": float(cost)})
+
+    async def _reserve(self, reservation: Reservation) -> None:
+        ttl = self._shared.accounting.reservation_ttl_s
+        try:
+            await self._shielded(lambda: self._shared.ledger.reserve(reservation, expires_in_s=ttl))
+        except asyncio.CancelledError:
+            await self._settle_quietly(reservation.id, Usage())  # it may have landed; nothing sent
+            raise
+
+    async def _settle_quietly(self, reservation_id: str, usage: Usage) -> None:
+        """Settle on a path already raising something else, which must stay what is raised.
+
+        If this fails the reservation stays open, so ``expire`` charges it in full later. That
+        overstates spending rather than risking an overrun.
+        """
+        try:
+            await self._shielded(lambda: self._shared.ledger.settle(reservation_id, usage=usage))
+        except NotFoundError:
+            _LOG.debug("reservation %s never landed, so there is nothing to settle", reservation_id)
+        except TransientError:
+            _LOG.exception("could not settle reservation %s; it stays charged", reservation_id)
+
+    async def _shielded(self, operation: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Finish a ledger write even if the caller is cancelled, then let the cancellation out.
+
+        Only the deadline can abandon the write, so cancellation never loses accounting.
+        """
+        timeout_s = self._shared.accounting.ledger_timeout_s
+        task = asyncio.ensure_future(asyncio.wait_for(operation(), timeout_s))
+        cancellation: asyncio.CancelledError | None = None
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if cancellation is not None:
+            _log_abandoned_failure(task)
+            raise cancellation
+        try:
+            task.result()
+        except TimeoutError as exc:
+            raise DatabaseUnavailableError(f"ledger gave no answer in {timeout_s}s") from exc
+
+
+def _log_abandoned_failure(task: asyncio.Future[None]) -> None:
+    """A write that failed while its caller was being cancelled has nowhere else to report."""
+    failure = None if task.cancelled() else task.exception()
+    if failure is not None:
+        _LOG.error("ledger write failed during cancellation: %s", type(failure).__name__)
+
+
+class RoutedModelClient:
+    """A ``ModelClient`` that routes by role and shifts traffic away from a failing provider.
+
+    Raises ``ProvidersExhaustedError`` when every provider has failed or is being avoided,
+    ``BudgetExhaustedError`` when an attempt's worst case does not fit, ``ModelRefusedError`` on a
+    refusal, and ``DatabaseUnavailableError`` or ``SerializationConflictError`` when the ledger
+    cannot record an attempt. ``usage`` on a response or on an error is everything the call
+    was charged, including retries, re-prompts, and attempts on another provider.
+    """
+
+    def __init__(
+        self,
+        *,
+        config: RoutingConfig,
+        adapters: Mapping[Route, ProviderAdapter],
+        ledger: BudgetLedger,
+        retry: RetryPolicy,
+        clock: Callable[[], float],
+        sleep: Callable[[float], Awaitable[None]],
+        rng: Rng,
+        new_id: Callable[[], str],
+    ) -> None:
+        self._config = config
+        self._adapters = dict(adapters)
+        self._routes = {role: self._available_routes(role) for role in ModelRole}
+        self._shared = _Shared(
+            ledger=ledger,
+            retry=retry,
+            accounting=config.accounting,
+            buckets={
+                provider: TokenBucket(
+                    rate_per_s=limit.requests_per_second,
+                    burst=limit.burst,
+                    clock=clock,
+                    sleep=sleep,
+                )
+                for provider, limit in config.rate_limits.items()
+            },
+            breakers={
+                provider: _CircuitBreaker(config.circuit_breaker, clock)
+                for provider in config.rate_limits
+            },
+            sleep=sleep,
+            rng=rng,
+            new_id=new_id,
+        )
+
+    def _available_routes(self, role: ModelRole) -> tuple[Route, ...]:
+        routes = tuple(r for r in self._config.routes_for(role) if r in self._adapters)
+        if not routes:
+            raise RoutingConfigError(f"no adapter for any route of role {role.value}")
+        return routes
+
+    async def complete[T: BaseModel](
+        self, request: ModelRequest, schema: type[T]
+    ) -> ModelResponse[T]:
+        """See ``ModelClient.complete``."""
+        tally = _Tally()
+        last_failure: TransientError | None = None
+        for route in self._routes[request.role]:
+            try:
+                response = await self._client(route, request, tally).complete(request, schema)
+            except (*_PROVIDER_FAILURES, _ProviderSkippedError) as exc:
+                _LOG.warning("%s failed for %s: %s", route.provider, request.role.value, exc)
+                last_failure = exc
+                continue
+            except ModelRefusedError as exc:
+                raise exc.with_usage(tally.total()) from exc
+            except MalformedOutputExhaustedError as exc:
+                raise MalformedOutputExhaustedError(str(exc), usage=tally.total()) from exc
+            return ModelResponse[T](
+                output=response.output,
+                usage=tally.total(),
+                provider=response.provider,
+                model=response.model,
+            )
+        raise ProvidersExhaustedError(
+            f"every provider for role {request.role.value} failed; last: {last_failure}"
+        ) from last_failure
+
+    def _client(self, route: Route, request: ModelRequest, tally: _Tally) -> StructuredClient:
+        metered = _MeteredAdapter(
+            self._shared,
+            adapter=self._adapters[route],
+            price=self._config.models[route.model],
+            request=request,
+            tally=tally,
+        )
+        return StructuredClient(
+            metered,
+            prices=self._config.models,
+            max_reprompts=self._shared.retry.max_reprompts,
+        )
+
+
+def _build_adapter(
+    route: Route,
+    *,
+    settings: Settings,
+    config: RoutingConfig,
+    http_client: httpx.AsyncClient,
+    timeout: httpx.Timeout,
+) -> ProviderAdapter | None:
+    """The adapter for a route, or ``None`` if its provider has no API key."""
+    if route.provider is Provider.ANTHROPIC and settings.anthropic_api_key is not None:
+        return AnthropicAdapter(
+            client=http_client,
+            api_key=settings.anthropic_api_key,
+            model=route.model,
+            tool_choice=config.models[route.model].tool_choice or AnthropicToolChoice.AUTO,
+            timeout=timeout,
+        )
+    if route.provider is Provider.OPENAI and settings.openai_api_key is not None:
+        return OpenAIAdapter(
+            client=http_client,
+            api_key=settings.openai_api_key,
+            model=route.model,
+            timeout=timeout,
+        )
+    return None
+
+
+def build_routed_client(
+    *,
+    settings: Settings,
+    config: RoutingConfig,
+    ledger: BudgetLedger,
+    http_client: httpx.AsyncClient,
+) -> RoutedModelClient:
+    """Wire a router for a process entrypoint: real clock, real sleep, adapters for known keys."""
+    if config.accounting.reservation_ttl_s <= settings.llm_request_timeout_s:
+        raise RoutingConfigError("reservation_ttl_s must outlast llm_request_timeout_s")
+    if config.accounting.ledger_timeout_s <= settings.db_command_timeout_s:
+        raise RoutingConfigError("ledger_timeout_s must outlast db_command_timeout_s")
+    timeout = httpx.Timeout(settings.llm_request_timeout_s)
+    routes = {route for role in ModelRole for route in config.routes_for(role)}
+    built = {
+        route: _build_adapter(
+            route, settings=settings, config=config, http_client=http_client, timeout=timeout
+        )
+        for route in routes
+    }
+    return RoutedModelClient(
+        config=config,
+        adapters={route: adapter for route, adapter in built.items() if adapter is not None},
+        ledger=ledger,
+        retry=RetryPolicy.from_settings(settings),
+        clock=time.monotonic,
+        sleep=asyncio.sleep,
+        rng=random.SystemRandom(),
+        new_id=lambda: uuid.uuid4().hex,
+    )

@@ -20,6 +20,7 @@ from phalanx.llm.interface import Message, Provider, Usage
 DEFAULT_BASE_URL = "https://api.openai.com"
 COMPLETIONS_PATH = "/v1/chat/completions"
 OUTPUT_SCHEMA_NAME = "structured_output"
+CONTENT_FILTER_CATEGORY = "content_filter"
 
 
 class _Envelope(BaseModel):
@@ -121,16 +122,21 @@ def _to_reply(body: _CompletionBody) -> AdapterReply:
     choice = body.choices[0]
     usage = Usage(input_tokens=body.usage.prompt_tokens, output_tokens=body.usage.completion_tokens)
     text = choice.message.content or choice.message.refusal or ""
+    if choice.message.refusal:
+        return AdapterReply(text=text, usage=usage, refusal_reason=choice.message.refusal)
+    if choice.finish_reason == "content_filter":
+        return AdapterReply(
+            text=text,
+            usage=usage,
+            refusal_reason="the provider's content filter removed the output",
+            refusal_category=CONTENT_FILTER_CATEGORY,
+        )
     return AdapterReply(text=text, usage=usage, malformed_reason=_malformed_reason(choice))
 
 
 def _malformed_reason(choice: _Choice) -> str | None:
-    if choice.message.refusal:
-        return f"the model refused: {choice.message.refusal}"
     if choice.finish_reason == "length":
         return "the output was cut off by the output token limit"
-    if choice.finish_reason == "content_filter":
-        return "the output was removed by the provider's content filter"
     if not choice.message.content:
         return "the model returned no content"
     return None
