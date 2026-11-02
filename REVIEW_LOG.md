@@ -209,3 +209,12 @@ Reviewer: Codex. Findings: critical 0, major 2, minor 2.
 | Major | `api/launcher.py`: two requests can log one death twice | Fixed. The stop event is keyed by worker incarnation, independent of request. |
 | Minor | `ui/runs.js`: the button is disabled when a pending kill needs its retry | Fixed. The button stays enabled while a kill is pending, reusing its key. |
 | Minor | `orchestrator.py`: budget dedupe reads lag behind unrelated open transactions, so replay history can miss a brief change | Open, accepted. The live meter corrects itself on the next poll, and only the replayed meter history of a transient reservation is affected. Spending records are unaffected. |
+
+## Live UI round 3 (fix diff)
+
+Reviewer: Codex. Findings: critical 0, major 2, minor 0.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `api/launcher.py`: the last-worker check can go stale while the database is awaited | Fix dispatched: recheck immediately before the signal, with no await between. Residual, accepted: a worker dying on its own after that instant cannot be prevented by a check. This is a local demo control, and the run's deadline bounds the stall. |
+| Major | `ui/runs.js`: an older run's response clears another run's retry ID | Fix dispatched: pending requests are per run, and only the completed request is cleared. |
