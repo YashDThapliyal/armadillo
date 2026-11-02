@@ -1,0 +1,11 @@
+# Example script for ScriptedModelClient. Shape: role -> script_key -> ordered replies.
+# The reply used is chosen by how many assistant messages the request already holds.
+specialist:
+  probe-web:
+    - output: {summary: "found login page", confidence: 0.8}
+      usage: {input_tokens: 120, output_tokens: 40, cost_usd: 0.002}
+    - error: rate_limited
+    - output: {summary: "no further leads", confidence: 0.4}
+recon:
+  sweep-dmz:
+    - output: {summary: "3 hosts", confidence: 0.9}
