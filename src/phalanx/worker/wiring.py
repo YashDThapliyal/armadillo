@@ -24,8 +24,6 @@ from enum import StrEnum
 from pathlib import Path
 
 import httpx
-from pydantic import Field, PositiveInt
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from phalanx.agents.loop import AgentDeps, LoopConfig
 from phalanx.agents.roles import (
@@ -36,7 +34,7 @@ from phalanx.agents.roles import (
     ValidatorRole,
 )
 from phalanx.agents.types import Role
-from phalanx.config import Seconds, Settings
+from phalanx.config import Settings
 from phalanx.core.errors import PermanentError
 from phalanx.core.types import (
     Capability,
@@ -86,33 +84,6 @@ class WorkerMode(StrEnum):
     REAL = "real"
 
 
-class WorkerTuning(BaseSettings):
-    """The worker's own settings, read from ``PHALANX_WORKER_*``. Holds no secrets.
-
-    Separate from ``Settings`` only because ``config.py`` is outside this package's files. They
-    belong there, and moving them changes nothing else.
-
-    ``chain_max_hops`` counts findings. A finding becomes one hop per replay call, so
-    ``max_replay_calls_per_finding`` is what the step budget is sized against.
-    """
-
-    model_config = SettingsConfigDict(env_prefix="PHALANX_WORKER_", frozen=True, extra="ignore")
-
-    grace_s: float = Field(default=25.0, ge=0, allow_inf_nan=False)
-    poll_interval_s: Seconds = 0.5
-    poll_jitter_s: float = Field(default=0.25, ge=0, allow_inf_nan=False)
-    settle_timeout_s: Seconds = 5.0
-    retry_delay_s: float = Field(default=5.0, ge=0, allow_inf_nan=False)
-    max_finding_reprompts: int = Field(default=2, ge=0)
-    max_coalesce_attempts: PositiveInt = 3
-    event_stream_batch: PositiveInt = 100
-    agent_max_output_tokens: PositiveInt = 4096
-    judge_max_output_tokens: PositiveInt = 1024
-    chain_max_hops: PositiveInt = 6
-    max_replay_calls_per_finding: PositiveInt = 3
-    routing_path: Path = Path("config/routing.yaml")
-
-
 @dataclass(frozen=True)
 class WorkerOptions:
     """One process's command line. ``process_share`` counts the processes sharing rate limits."""
@@ -138,13 +109,16 @@ class _Stores:
 
 
 def build_role_resolver(
-    *, entry: frozenset[Capability], target: Capability, tuning: WorkerTuning
+    *, entry: frozenset[Capability], target: Capability, settings: Settings
 ) -> RoleResolver:
     """Which role runs a task, decided by its payload. Roles hold no state, so this is pure."""
-    tokens = tuning.agent_max_output_tokens
+    tokens = settings.worker_agent_max_output_tokens
     recon = ReconRole(max_output_tokens=tokens)
     chainer = ChainerRole(
-        entry=entry, target=target, max_hops=tuning.chain_max_hops, max_output_tokens=tokens
+        entry=entry,
+        target=target,
+        max_hops=settings.worker_chain_max_hops,
+        max_output_tokens=tokens,
     )
     validator = ValidatorRole(max_output_tokens=tokens)
 
@@ -184,7 +158,7 @@ def require_real_mode(settings: Settings, routing: RoutingConfig) -> None:
         raise WiringError(f"real mode needs these in the environment: {', '.join(missing)}")
 
 
-def require_chains_fit(settings: Settings, tuning: WorkerTuning, scenario: Scenario) -> None:
+def require_chains_fit(settings: Settings, scenario: Scenario) -> None:
     """A validator spends one step per hop, so the longest chain must fit its step budget.
 
     A chain that does not fit dead-letters its validation, which is safe but loses a real chain.
@@ -192,12 +166,12 @@ def require_chains_fit(settings: Settings, tuning: WorkerTuning, scenario: Scena
     that way. The search must also be able to reach every chain the scenario plants.
     """
     longest_planted = max((len(chain) for chain in scenario.planted_chains), default=0)
-    if longest_planted > tuning.chain_max_hops:
+    if longest_planted > settings.worker_chain_max_hops:
         raise WiringError(
             f"scenario {scenario.name} plants a chain of {longest_planted} steps, more than "
-            f"PHALANX_WORKER_CHAIN_MAX_HOPS={tuning.chain_max_hops}"
+            f"PHALANX_WORKER_CHAIN_MAX_HOPS={settings.worker_chain_max_hops}"
         )
-    needed = tuning.chain_max_hops * tuning.max_replay_calls_per_finding
+    needed = settings.worker_chain_max_hops * settings.worker_max_replay_calls_per_finding
     if settings.agent_step_limit < needed:
         raise WiringError(
             f"PHALANX_AGENT_STEP_LIMIT={settings.agent_step_limit} cannot replay a chain of "
@@ -216,14 +190,14 @@ def check_run(run: Run, scenario: Scenario, mode: WorkerMode) -> None:
         raise WiringError(f"real mode needs a positive budget, and run {run.id} has none")
 
 
-def loop_config(settings: Settings, tuning: WorkerTuning) -> LoopConfig:
+def loop_config(settings: Settings) -> LoopConfig:
     return LoopConfig(
         max_steps=settings.agent_step_limit,
-        max_finding_reprompts=tuning.max_finding_reprompts,
+        max_finding_reprompts=settings.worker_max_finding_reprompts,
         lease_duration_s=settings.lease_duration_s,
         heartbeat_interval_s=settings.heartbeat_interval_s,
-        retry_delay_s=tuning.retry_delay_s,
-        release_timeout_s=tuning.settle_timeout_s,
+        retry_delay_s=settings.worker_retry_delay_s,
+        release_timeout_s=settings.worker_settle_timeout_s,
         max_attempts=settings.max_task_attempts,
     )
 
@@ -250,20 +224,22 @@ def _retrier(settings: Settings) -> Retrier:
     )
 
 
-def _build_stores(db: Database, settings: Settings, tuning: WorkerTuning) -> _Stores:
+def _build_stores(db: Database, settings: Settings) -> _Stores:
     retrier = _retrier(settings)
     return _Stores(
         runs=PostgresRunStore(db, retrier=retrier),
         queue=PostgresTaskQueue(
             db, retrier=retrier, max_burials_per_claim=settings.queue_max_burials_per_claim
         ),
-        events=PostgresEventLog(db, retrier=retrier, stream_batch=tuning.event_stream_batch),
+        events=PostgresEventLog(
+            db, retrier=retrier, stream_batch=settings.worker_event_stream_batch
+        ),
         graph=PostgresGraphStore(db, retrier=retrier),
         evidence=PostgresEvidenceStore(db, retrier=retrier),
         executions=PostgresExecutionLog(db, retrier=retrier),
         verdicts=PostgresVerdictLog(db, retrier=retrier),
         uow=PostgresUnitOfWork(
-            db, retrier=retrier, max_coalesce_attempts=tuning.max_coalesce_attempts
+            db, retrier=retrier, max_coalesce_attempts=settings.worker_max_coalesce_attempts
         ),
     )
 
@@ -274,7 +250,6 @@ def _build_gate(
     stores: _Stores,
     model: ModelClient,
     settings: Settings,
-    tuning: WorkerTuning,
 ) -> SupervisedToolGate:
     """The simulator goes into the gate and nowhere else, so an agent cannot reach around it."""
     supervisor = TwoTierSupervisor(
@@ -283,7 +258,7 @@ def _build_gate(
             model,
             scenario.scope,
             timeout_s=settings.judge_timeout_s,
-            max_output_tokens=tuning.judge_max_output_tokens,
+            max_output_tokens=settings.worker_judge_max_output_tokens,
         ),
         verdicts=stores.verdicts,
         events=stores.events,
@@ -327,7 +302,6 @@ async def _open_model(
 def _build_worker(
     options: WorkerOptions,
     settings: Settings,
-    tuning: WorkerTuning,
     stores: _Stores,
     model: ModelClient,
     gate: SupervisedToolGate,
@@ -353,11 +327,12 @@ def _build_worker(
         run_id=options.run_id,
         worker_id=new_worker_id(),
         concurrency=options.concurrency,
-        poll_interval_s=tuning.poll_interval_s,
-        poll_jitter_s=tuning.poll_jitter_s,
-        grace_s=tuning.grace_s,
-        settle_timeout_s=tuning.settle_timeout_s,
-        loop=loop_config(settings, tuning),
+        poll_interval_s=settings.worker_poll_interval_s,
+        poll_jitter_s=settings.worker_poll_jitter_s,
+        grace_s=settings.worker_grace_s,
+        settle_timeout_s=settings.worker_settle_timeout_s,
+        loop=loop_config(settings),
+        stop_when_drained=settings.worker_stop_when_drained,
     )
     return Worker(deps, config)
 
@@ -367,7 +342,6 @@ async def open_worker(
     options: WorkerOptions,
     *,
     settings: Settings,
-    tuning: WorkerTuning,
     wrap_model: ModelWrapper = lambda model: model,
 ) -> AsyncIterator[Worker]:
     """A ready worker, with its pool and HTTP client closed on the way out.
@@ -377,24 +351,24 @@ async def open_worker(
     """
     routing = None
     if options.mode is WorkerMode.REAL:
-        routing = load_routing_config(tuning.routing_path)
+        routing = load_routing_config(settings.worker_routing_path)
         require_real_mode(settings, routing)
     scenario = load_scenario(options.scenario_path)
-    require_chains_fit(settings, tuning, scenario)
+    require_chains_fit(settings, scenario)
     db = await _open_pool(settings)
     try:
-        stores = _build_stores(db, settings, tuning)
+        stores = _build_stores(db, settings)
         run = await stores.runs.get(options.run_id)
         check_run(run, scenario, options.mode)
         simulator = ScenarioSimulator(scenario, run.seed)
         roles = build_role_resolver(
             entry=simulator.entry_state().capabilities,
             target=scenario.crown_jewel.capability,
-            tuning=tuning,
+            settings=settings,
         )
         async with _open_model(options, settings, routing, db) as opened:
             model = wrap_model(opened)
-            gate = _build_gate(scenario, simulator, stores, model, settings, tuning)
-            yield _build_worker(options, settings, tuning, stores, model, gate, roles)
+            gate = _build_gate(scenario, simulator, stores, model, settings)
+            yield _build_worker(options, settings, stores, model, gate, roles)
     finally:
         await db.close()

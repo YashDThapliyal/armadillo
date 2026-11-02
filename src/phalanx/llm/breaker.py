@@ -85,9 +85,15 @@ class CircuitBreaker:
         return self._next_block
 
     def hold_for(self, seconds: float) -> None:
-        """Honor a provider's request to stay away, for every caller."""
-        self._held_until = max(self._held_until, self._clock() + seconds)
-        self._announce_block()
+        """Honor a provider's request to stay away, for every caller.
+
+        Announces only a deadline still ahead. A hold that has already passed blocks nobody, and
+        announcing it would evict queued calls from a provider that still accepts them.
+        """
+        now = self._clock()
+        self._held_until = max(self._held_until, now + seconds)
+        if self._held_until > now:
+            self._announce_block()
 
     def succeeded(self, permit: Permit) -> None:
         if permit is self._probe or self._state is BreakerState.CLOSED:

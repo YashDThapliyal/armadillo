@@ -1,13 +1,18 @@
-"""Run records: the durable row every other table's foreign key points at."""
+"""Run records, the durable row every other table's foreign key points at, and facts about a run."""
 
 from __future__ import annotations
 
+from typing import Protocol
+
 import asyncpg
 
+from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.errors import NotFoundError, PermanentError
 from phalanx.core.types import Run, RunId, RunStatus
 from phalanx.db import Database, Retrier
 from phalanx.orchestrator.interface import RunStore
+
+RUN_FINISHED_KEY = "run_finished"
 
 # The schema ties finished_at to status, so a run created already finished needs one too.
 _CREATE = """
@@ -29,6 +34,71 @@ WITH finished AS (
 )
 SELECT EXISTS (SELECT 1 FROM runs WHERE id = $1)
 """
+
+
+_BLOCKED_ACTIONS = "SELECT count(*) FROM verdicts WHERE run_id = $1 AND decision = 'deny'"
+_ELAPSED = """
+SELECT GREATEST(EXTRACT(EPOCH FROM COALESCE(finished_at, now()) - created_at), 0)::float8
+FROM runs WHERE id = $1
+"""
+_RECORDED_OUTCOME = "SELECT payload ->> 'status' FROM events WHERE run_id = $1 AND dedupe_key = $2"
+_BUDGET_REFUSED = """
+SELECT EXISTS (SELECT 1 FROM events WHERE run_id = $1 AND starts_with(dedupe_key, $2))
+"""
+
+
+class RunFacts(Protocol):
+    """What the final report needs and no frozen store contract offers."""
+
+    async def blocked_actions(self, run_id: RunId) -> int:
+        """How many supervisor verdicts in this run were denials."""
+        ...
+
+    async def elapsed_s(self, run_id: RunId) -> float:
+        """Seconds from the run's creation to its finish, or to now, on the database's clock."""
+        ...
+
+    async def recorded_outcome(self, run_id: RunId) -> RunStatus | None:
+        """The status in the run's RUN_FINISHED event, or None if there is no such event yet."""
+        ...
+
+    async def budget_refused(self, run_id: RunId) -> bool:
+        """Whether any worker has signalled that the budget refused one of its calls."""
+        ...
+
+
+class PostgresRunFacts(RunFacts):
+    """Plain reads, so all of them retry."""
+
+    def __init__(self, database: Database, *, retrier: Retrier) -> None:
+        self._db = database
+        self._retrier = retrier
+
+    async def _value(self, sql: str, *args: object) -> object:
+        async def read() -> object:
+            async with self._db.connection() as conn:
+                return await conn.fetchval(sql, *args)
+
+        return await self._retrier.run(read)
+
+    async def blocked_actions(self, run_id: RunId) -> int:
+        count = await self._value(_BLOCKED_ACTIONS, run_id)
+        if not isinstance(count, int):
+            raise PermanentError(f"blocked action count for run {run_id} is not a number")
+        return count
+
+    async def elapsed_s(self, run_id: RunId) -> float:
+        elapsed = await self._value(_ELAPSED, run_id)
+        if not isinstance(elapsed, float):
+            raise PermanentError(f"run {run_id} has no timestamps to measure")
+        return elapsed
+
+    async def recorded_outcome(self, run_id: RunId) -> RunStatus | None:
+        status = await self._value(_RECORDED_OUTCOME, run_id, RUN_FINISHED_KEY)
+        return None if status is None else RunStatus(str(status))
+
+    async def budget_refused(self, run_id: RunId) -> bool:
+        return bool(await self._value(_BUDGET_REFUSED, run_id, BUDGET_REFUSED_KEY_PREFIX))
 
 
 class PostgresRunStore(RunStore):

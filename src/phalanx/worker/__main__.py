@@ -18,8 +18,6 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from pydantic import ValidationError
-
 from phalanx.config import InvalidSettingsError, Settings, load_settings
 from phalanx.core.errors import PhalanxError
 from phalanx.core.types import RunId
@@ -28,7 +26,6 @@ from phalanx.worker.wiring import (
     WiringError,
     WorkerMode,
     WorkerOptions,
-    WorkerTuning,
     open_worker,
 )
 
@@ -99,15 +96,12 @@ async def serve(
     options: WorkerOptions,
     *,
     settings: Settings,
-    tuning: WorkerTuning,
     wrap_model: ModelWrapper,
 ) -> str:
     """Run one worker to its end. The handler stays until exit, so a late SIGTERM cannot kill the
     process while it closes its pool.
     """
-    async with open_worker(
-        options, settings=settings, tuning=tuning, wrap_model=wrap_model
-    ) as worker:
+    async with open_worker(options, settings=settings, wrap_model=wrap_model) as worker:
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, worker.shutdown)
         return await worker.run()
 
@@ -156,17 +150,15 @@ def _run_parent(args: argparse.Namespace, processes: int, child_prefix: Sequence
 def _run_child(args: argparse.Namespace, wrap_model: ModelWrapper) -> int:
     try:
         settings = load_settings()
-        tuning = WorkerTuning()
         options = options_from(args, settings)
         reason = asyncio.run(
             serve(
                 options,
                 settings=settings,
-                tuning=tuning,
                 wrap_model=wrap_model,
             )
         )
-    except (WiringError, InvalidSettingsError, ValidationError) as error:
+    except (WiringError, InvalidSettingsError) as error:
         print(f"refusing to start: {error}", file=sys.stderr)
         return EXIT_REFUSED
     except PhalanxError as error:

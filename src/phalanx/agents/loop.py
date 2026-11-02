@@ -13,6 +13,9 @@ committing partial findings. Findings exist only in a final answer, so there is 
 keep. And a commit marks the task completed, which would make unfinished work look finished. The
 model gets one last turn with no tools left, so a dead letter means it could not conclude at all.
 
+A budget refusal says nothing about the task, so it is not the task's failure: the task goes back
+with its attempt refunded, and the caller decides what running out of money means for the run.
+
 Heartbeat and attempt are two tasks in one ``TaskGroup``. A lost lease cancels the attempt from the
 heartbeat. Expected errors come back from the attempt as values, so only a bug or an unexpected
 store error reaches the group, and it surfaces as an ``ExceptionGroup``.
@@ -35,6 +38,7 @@ from phalanx.agents.types import (
     TaskOutcome,
 )
 from phalanx.core.errors import (
+    BudgetExhaustedError,
     EvidenceNotFoundError,
     FindingRejectedError,
     LeaseLostError,
@@ -216,6 +220,8 @@ async def _settle(
         return _outcome(claimed, OutcomeStatus.COMMITTED).model_copy(update=settled.model_dump())
     if isinstance(settled, LeaseLostError):
         return _outcome(claimed, OutcomeStatus.LEASE_LOST, _reason(settled))
+    if isinstance(settled, BudgetExhaustedError):
+        return await _hand_back_unpaid(queue, claimed, settled)
     retryable = isinstance(settled, TransientError)
     reason = _reason(settled)
     try:
@@ -229,6 +235,16 @@ async def _settle(
     refused = isinstance(settled, ModelRefusedError)
     status = OutcomeStatus.REFUSED if refused else OutcomeStatus.DEAD_LETTERED
     return _outcome(claimed, status, reason)
+
+
+async def _hand_back_unpaid(
+    queue: TaskQueue, claimed: ClaimedTask, refusal: BudgetExhaustedError
+) -> TaskOutcome:
+    try:
+        await queue.release(claimed.lease)
+    except LeaseLostError as error:
+        return _outcome(claimed, OutcomeStatus.LEASE_LOST, _reason(error))
+    return _outcome(claimed, OutcomeStatus.BUDGET_EXHAUSTED, _reason(refusal))
 
 
 def _outcome(claimed: ClaimedTask, status: OutcomeStatus, reason: str = "") -> TaskOutcome:

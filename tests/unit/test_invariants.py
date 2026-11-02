@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from phalanx.core.ids import evidence_id, finding_id
 from phalanx.core.invariants import (
     CitationRow,
@@ -235,3 +237,11 @@ def test_ungranted_capability_is_caught() -> None:
 def test_entry_capability_must_be_declared() -> None:
     undeclared = {v.invariant for v in check_invariants(clean(), ())}
     assert undeclared == {InvariantName.CAPABILITY_WAS_GRANTED}
+
+
+@pytest.mark.parametrize("status", [RunStatus.BUDGET_EXHAUSTED, RunStatus.FAILED])
+def test_a_run_that_stopped_early_may_leave_tasks_in_place(status: RunStatus) -> None:
+    base = clean()
+    left = TaskRow(id="t3", type=TaskType.PROBE, status=TaskStatus.PENDING)
+    snap = base.model_copy(update={"tasks": (*base.tasks, left), "run_status": status})
+    assert check_invariants(snap, ENTRY) == ()

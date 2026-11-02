@@ -49,9 +49,8 @@ from phalanx.orchestrator.orchestrator import (
     Orchestrator,
     OrchestratorConfig,
     OrchestratorStores,
-    PostgresRunFacts,
 )
-from phalanx.orchestrator.postgres import PostgresRunStore
+from phalanx.orchestrator.postgres import PostgresRunFacts, PostgresRunStore
 from phalanx.queue.postgres import PostgresTaskQueue
 from phalanx.sim.loader import load_scenario
 from phalanx.supervisor.postgres import PostgresVerdictLog

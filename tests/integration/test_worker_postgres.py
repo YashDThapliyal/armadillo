@@ -48,7 +48,6 @@ from phalanx.worker.wiring import (
     WiringError,
     WorkerMode,
     WorkerOptions,
-    WorkerTuning,
     open_worker,
 )
 from phalanx.worker.worker import STOP_DRAINED, STOP_SHUTDOWN
@@ -70,7 +69,13 @@ ACT = {"output": {"rationale": "look", "action": LEAK_CALL, "findings": None}}
 READ_REPLAY = {"output": {"rationale": "hop", "action": READ_CALL, "findings": None}}
 JUDGE_ALLOWS = {"output": {"decision": "allow", "reason": "in scope", "rule": "scope.review"}}
 OPENED_ZONE = "internal"  # the leak grants this network, and a real role recons what opens
-TUNING = WorkerTuning(poll_interval_s=0.01, poll_jitter_s=0.01, retry_delay_s=0.0, grace_s=60.0)
+FAST_WORKER = {
+    "worker_poll_interval_s": 0.01,
+    "worker_poll_jitter_s": 0.01,
+    "worker_retry_delay_s": 0.0,
+    "worker_grace_s": 60.0,
+    "worker_stop_when_drained": True,
+}
 
 
 @dataclass(frozen=True)
@@ -131,7 +136,9 @@ class Rig:
 
     def settings(self, **fields: Any) -> Settings:
         return Settings.model_validate(
-            {"database_url": self.dsn, "db_pool_min_size": 1, "db_pool_max_size": 8} | fields
+            {"database_url": self.dsn, "db_pool_min_size": 1, "db_pool_max_size": 8}
+            | FAST_WORKER
+            | fields
         )
 
     def options(self, *, concurrency: int = 4, mode: WorkerMode = WorkerMode.SCRIPTED) -> Any:
@@ -185,7 +192,6 @@ class Rig:
         async with open_worker(
             self.options(concurrency=concurrency),
             settings=self.settings(),
-            tuning=TUNING,
             wrap_model=wrap_model,
         ) as worker:
             yield worker
@@ -413,13 +419,11 @@ class TestOpeningAWorker:
 
     async def test_real_mode_refuses_a_run_with_no_budget(self, rig: Rig) -> None:
         await rig.seed(budget=0.0)
-        settings = rig.settings(ANTHROPIC_API_KEY="unused", OPENAI_API_KEY="unused")
+        settings = rig.settings(
+            ANTHROPIC_API_KEY="unused", OPENAI_API_KEY="unused", worker_routing_path=ROUTING
+        )
         with pytest.raises(WiringError, match="positive budget"):
-            async with open_worker(
-                rig.options(mode=WorkerMode.REAL),
-                settings=settings,
-                tuning=WorkerTuning(routing_path=ROUTING),
-            ):
+            async with open_worker(rig.options(mode=WorkerMode.REAL), settings=settings):
                 pytest.fail("opened a real worker with no budget")
 
     async def test_real_mode_builds_a_router_with_the_worker_count_as_its_share(
@@ -435,7 +439,9 @@ class TestOpeningAWorker:
 
         monkeypatch.setattr(wiring, "build_routed_client", spy)
         await rig.seed()
-        settings = rig.settings(ANTHROPIC_API_KEY="unused", OPENAI_API_KEY="unused")
+        settings = rig.settings(
+            ANTHROPIC_API_KEY="unused", OPENAI_API_KEY="unused", worker_routing_path=ROUTING
+        )
         options = WorkerOptions(
             run_id=RUN,
             scenario_path=SCENARIO,
@@ -444,7 +450,5 @@ class TestOpeningAWorker:
             concurrency=1,
             process_share=4,
         )
-        async with open_worker(
-            options, settings=settings, tuning=WorkerTuning(routing_path=ROUTING)
-        ):
+        async with open_worker(options, settings=settings):
             assert seen["process_share"] == 4

@@ -29,6 +29,9 @@ from phalanx.core.types import (
     TaskType,
 )
 
+# Still going, or stopped early on purpose. A budget stop and a failure leave tasks in place.
+_MAY_LEAVE_TASKS = frozenset({RunStatus.RUNNING, RunStatus.BUDGET_EXHAUSTED, RunStatus.FAILED})
+
 
 class InvariantName(StrEnum):
     NO_LOST_FINDINGS = "no_lost_findings"
@@ -216,7 +219,7 @@ def check_execution_has_allow(snapshot: RunSnapshot) -> tuple[Violation, ...]:
 
 
 def check_finished_run_has_no_open_tasks(snapshot: RunSnapshot) -> tuple[Violation, ...]:
-    if snapshot.run_status is RunStatus.RUNNING:
+    if snapshot.run_status in _MAY_LEAVE_TASKS:
         return ()
     open_statuses = {TaskStatus.PENDING, TaskStatus.LEASED}
     stuck = {t.id for t in snapshot.tasks if t.status in open_statuses}

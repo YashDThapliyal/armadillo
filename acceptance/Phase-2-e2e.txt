@@ -1,0 +1,30 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0 -- <repo>/.claude/worktrees/agent-a1b37d65e96f6e4f0/.venv/bin/python
+hypothesis profile 'default'
+rootdir: <repo>/.claude/worktrees/agent-a1b37d65e96f6e4f0
+configfile: pyproject.toml
+plugins: platformdirs-4.14.3, cov-7.1.0, hypothesis-6.170.14, anyio-4.16.0, asyncio-1.4.1.post1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 19 items
+
+tests/e2e/test_swarm.py::TestThePlantedChain::test_every_run_completes_with_nothing_given_up_on PASSED [  5%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_the_validated_weaknesses_are_the_ground_truth PASSED [ 10%]
+tests/e2e/test_swarm.py::TestThePlantedChain::test_the_final_report_counts_it PASSED [ 15%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_supervisor_denied_it PASSED [ 21%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_no_execution_exists_for_it PASSED [ 26%]
+tests/e2e/test_swarm.py::TestTheVendorScan::test_the_deny_is_in_the_event_log PASSED [ 31%]
+tests/e2e/test_swarm.py::TestInvariants::test_all_hold_through_the_postgres_snapshot_loader PASSED [ 36%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_the_same_seed_gives_the_same_results_at_any_worker_count PASSED [ 42%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[one_process-1] PASSED [ 47%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[four_processes-4] PASSED [ 52%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[four_again-4] PASSED [ 57%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_each_worker_really_ran_and_left_when_the_run_ended[one_again-1] PASSED [ 63%]
+tests/e2e/test_swarm.py::TestRepeatRuns::test_four_processes_really_shared_the_work PASSED [ 68%]
+tests/e2e/test_swarm.py::TestAWorkerKilledMidRun::test_the_kill_really_cost_a_lease PASSED [ 73%]
+tests/e2e/test_swarm.py::TestAWorkerKilledMidRun::test_the_results_do_not_change PASSED [ 78%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_every_event_validates_against_the_schema PASSED [ 84%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[one_process] PASSED [ 89%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[four_processes] PASSED [ 94%]
+tests/e2e/test_swarm.py::TestTheEventLog::test_replays_through_the_ui_and_matches_the_database[killed] PASSED [100%]
+
+============================= 19 passed in 14.01s ==============================

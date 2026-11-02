@@ -21,7 +21,7 @@ from pydantic import BaseModel, ValidationError
 from phalanx.agents import loop as loop_module
 from phalanx.agents.loop import AgentDeps, LoopConfig, run_task
 from phalanx.agents.types import AgentStep, CommitContext, CommitPlan, OutcomeStatus, TaskContext
-from phalanx.core.errors import DatabaseUnavailableError
+from phalanx.core.errors import BudgetExhaustedError, DatabaseUnavailableError
 from phalanx.core.ids import (
     evidence_id,
     finding_id,
@@ -691,6 +691,31 @@ async def test_a_refusal_dead_letters_at_once_and_says_so() -> None:
     assert letter.reason == outcome.reason
     assert letter.attempts == 1, "attempts remained and none were used"
     assert await rig.queue.claim(RUN, WORKER_2, lease_duration_s=LEASE_S) is None
+
+
+class BrokeModel:
+    async def complete[T: BaseModel](
+        self, request: ModelRequest, schema: type[T]
+    ) -> ModelResponse[T]:
+        raise BudgetExhaustedError("run cannot cover $1")
+
+
+async def test_an_exhausted_budget_returns_the_task_without_penalty() -> None:
+    rig, claimed = await rigged()
+    outcome = await run_clean(rig.deps(BrokeModel()), claimed)
+    assert outcome.status is OutcomeStatus.BUDGET_EXHAUSTED
+    assert "BudgetExhaustedError" in outcome.reason
+    task = rig.task(claimed)
+    assert task.status is TaskStatus.PENDING
+    assert task.attempts == 0, "the attempt must be refunded"
+    assert rig.state.dead_letters == {}
+
+
+async def test_an_exhausted_budget_on_a_lost_lease_reports_the_lost_lease() -> None:
+    rig, claimed = await rigged()
+    await rig.queue.release(claimed.lease)
+    outcome = await run_clean(rig.deps(BrokeModel()), claimed)
+    assert outcome.status is OutcomeStatus.LEASE_LOST
 
 
 # Cancellation
