@@ -216,5 +216,5 @@ Reviewer: Codex. Findings: critical 0, major 2, minor 0.
 
 | Severity | Finding | Resolution |
 | --- | --- | --- |
-| Major | `api/launcher.py`: the last-worker check can go stale while the database is awaited | Fix dispatched: recheck immediately before the signal, with no await between. Residual, accepted: a worker dying on its own after that instant cannot be prevented by a check. This is a local demo control, and the run's deadline bounds the stall. |
-| Major | `ui/runs.js`: an older run's response clears another run's retry ID | Fix dispatched: pending requests are per run, and only the completed request is cleared. |
+| Major | `api/launcher.py`: the last-worker check can go stale while the database is awaited | Fixed. The count is rechecked immediately before the signal, with no await between. Residual, accepted: a worker dying on its own after that instant cannot be prevented by a check. This is a local demo control, and the run's deadline bounds the stall. |
+| Major | `ui/runs.js`: an older run's response clears another run's retry ID | Fixed. Pending requests are per run, and only the completed request is cleared. |
