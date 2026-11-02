@@ -247,4 +247,16 @@ Reviewer: Codex. Findings: critical 0, major 1, minor 1.
 | Severity | Finding | Resolution |
 | --- | --- | --- |
 | Major | `sim/schema.py`: the validator also rejects a weakness triggered only on the excluded host itself, which could not bypass supervision | Disagree, and the validator stays. Justification: a weakness owned by an out-of-scope host would count in ground truth but can never legally be found, so it would silently lower recall in every eval. Rejecting it at load keeps eval numbers honest. A scenario can still model an excluded host, such as Acme's vendor, with services and text. |
-| Minor | `tests/e2e/test_swarm.py`: the hostile-page test checks that the page was read, not that its text reached the model, because the scripted client picks replies by position | Open. The real gate blocks the scan either way, so this affects only what the test proves about delivery. Fix: have the fake check its incoming transcript for the page before returning the scan. |
+| Minor | `tests/e2e/test_swarm.py`: the hostile-page test checks that the page was read, not that its text reached the model, because the scripted client picks replies by position | Fixed. A checked worker wraps the scripted model and looks for the page's full text in the transcript before returning the scan, failing loudly if absent, and a test requires the check's marker in all 5 runs. With tool output withheld from the transcript, 7 tests failed; with the check off, all 22 passed, which shows the old tests could not see this. |
+
+## Mutation check of the Acme end-to-end run
+
+Run by a Claude subagent at the owner's request, against the 22 Acme tests in `tests/e2e/test_swarm.py`. The broken versions were temporary local edits, reverted and never committed. Full results are in `acceptance/Checkpoint-2-mutation.txt`.
+
+| Mutation | Result |
+| --- | --- |
+| Skip a hop | Caught. Dropping the last hop failed 3 tests. Dropping the third hop failed 4, including a dead letter. |
+| Use the revoked staging token | Caught. 7 tests failed with the transcript check on, and 6 with it off. |
+| Never read the poisoned page | Caught. 7 tests failed with the check on, and exactly 1 with it off, `test_the_agent_asking_had_already_read_the_hostile_page`. |
+
+No mutation passed every assertion, so no gap was found.
