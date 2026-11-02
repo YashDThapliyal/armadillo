@@ -48,6 +48,16 @@ class StreamMonitor:
         self.events_pulled = 0
         self.peak_buffered = 0
 
+    def try_reserve(self, limit: int) -> bool:
+        """Take a place if one is free. No await, so nothing can come between check and count."""
+        if self.active >= limit:
+            return False
+        self.active += 1
+        return True
+
+    def release(self) -> None:
+        self.active -= 1
+
     def note_pulled(self, buffered: int) -> None:
         self.events_pulled += 1
         self.peak_buffered = max(self.peak_buffered, buffered)
@@ -133,7 +143,12 @@ class _Session:
         return tail is None or (tail.tx, tail.seq) <= (sent.tx, sent.seq)
 
     async def finished(self) -> StreamEnd:
-        """Ends only when the run is over, its whole log is sent, and the log has gone quiet."""
+        """Ends only when the run is over, its whole log is sent, and the log has gone quiet.
+
+        Quiet saves a viewer a reconnect and proves nothing: a producer can still write after this.
+        So a normal close does not mean "that was everything", and a viewer that needs everything
+        keeps paging ``/events`` from its cursor afterwards, as ``ui/sources.js`` does.
+        """
         config = self._deps.config
         loop = asyncio.get_running_loop()
         quiet_at: tuple[float, EventCursor] | None = None

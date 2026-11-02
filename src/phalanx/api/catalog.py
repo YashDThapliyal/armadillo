@@ -29,6 +29,9 @@ _LEASE_OWNERS = "SELECT DISTINCT lease_owner FROM tasks WHERE run_id = $1 AND st
 _WORKER_IDS = """
 SELECT DISTINCT payload ->> 'worker_id' AS worker_id FROM events WHERE run_id = $1 AND type = $2
 """
+_CHAOS_TARGET = """
+SELECT payload ->> 'target' AS target FROM events WHERE run_id = $1 AND dedupe_key = $2
+"""
 # A worker ID is ``host-pid-uuid``, and the host may hold dashes of its own.
 _PID_FROM_END = 2
 
@@ -71,6 +74,10 @@ class RunCatalog(Protocol):
         """Every worker that has announced itself in this run's log."""
         ...
 
+    async def recorded_chaos_target(self, run_id: RunId, dedupe_key: str) -> str | None:
+        """What the injection logged under this key was aimed at, or ``None`` if there is none."""
+        ...
+
 
 def _summary(row: asyncpg.Record) -> RunSummary:
     return RunSummary.model_validate(dict(row))
@@ -108,3 +115,7 @@ class PostgresRunCatalog(RunCatalog):
     async def worker_ids(self, run_id: RunId) -> tuple[WorkerId, ...]:
         rows = await self._fetch(_WORKER_IDS, run_id, EventType.WORKER_STARTED.value)
         return tuple(WorkerId(row["worker_id"]) for row in rows)
+
+    async def recorded_chaos_target(self, run_id: RunId, dedupe_key: str) -> str | None:
+        rows = await self._fetch(_CHAOS_TARGET, run_id, dedupe_key)
+        return rows[0]["target"] if rows else None

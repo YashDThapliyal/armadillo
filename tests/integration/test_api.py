@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -14,6 +14,8 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 
 from integration.test_api_support import (
+    FAST_STREAM,
+    UI,
     WAIT_S,
     LiveServer,
     append_chaos,
@@ -25,7 +27,8 @@ from integration.test_api_support import (
     until,
     until_readable,
 )
-from phalanx.api.catalog import RunSummary
+from phalanx.api.catalog import RunCatalog, RunSummary
+from phalanx.api.config import ApiConfig
 from phalanx.core.types import EventCursor, RunId, RunStatus, WorkerId
 from phalanx.db import Database
 from phalanx.events.postgres import PostgresEventLog
@@ -195,7 +198,6 @@ class _HangingCatalog:
 async def test_a_database_that_never_answers_times_out_in_the_envelope(migrated_dsn: str) -> None:
     from dataclasses import replace
 
-    from phalanx.api.config import ApiConfig
     from phalanx.api.routes import ApiDeps
 
     async with database(migrated_dsn) as db:
@@ -328,3 +330,92 @@ async def test_server_shutdown_closes_open_streams_promptly(migrated_dsn: str) -
         code = await _close_code(socket)
         assert code in (1001, 1012)
         assert server.monitor.active == 0
+
+
+class _SlowToAnswer:
+    """A real catalog behind a database slow enough for every handshake to overlap."""
+
+    def __init__(self, inner: RunCatalog, delay_s: float) -> None:
+        self._inner = inner
+        self._delay_s = delay_s
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def get_run(self, run_id: RunId) -> RunSummary:
+        await asyncio.sleep(self._delay_s)
+        return await self._inner.get_run(run_id)
+
+
+async def _admitted_or_close_code(url: str) -> tuple[ClientConnection | None, int | None]:
+    """An open, streaming socket if this viewer got in, or the code it was turned away with."""
+    socket = await websockets.connect(url)
+    try:
+        async with asyncio.timeout(RECEIVE_S):
+            await socket.recv()
+    except websockets.ConnectionClosed:
+        return None, socket.close_code
+    return socket, None
+
+
+class TestStreamCapacity:
+    LIMIT = 3
+    HANDSHAKES = 24
+
+    @pytest.fixture
+    async def limited(self, migrated_dsn: str) -> AsyncIterator[Rig]:
+        async with database(migrated_dsn) as db:
+            deps = default_deps(
+                db,
+                catalog=_SlowToAnswer(default_deps(db).catalog, 0.3),
+                config=ApiConfig(ui_dir=UI, stream=replace(FAST_STREAM, max_streams=self.LIMIT)),
+            )
+            async with (
+                live_server(deps) as server,
+                httpx.AsyncClient(base_url=server.http, timeout=WAIT_S) as client,
+            ):
+                yield Rig(db=db, log=event_log(db), server=server, client=client)
+
+    async def test_concurrent_handshakes_cannot_pass_the_limit(self, limited: Rig) -> None:
+        run_id = await seed_run(limited.db, "run-busy")
+        await append_chaos(limited.log, run_id, 1)
+        await until_readable(limited.log, run_id, 1)
+        url = _stream_url(limited, run_id)
+        outcomes = await asyncio.gather(
+            *(_admitted_or_close_code(url) for _ in range(self.HANDSHAKES))
+        )
+        admitted = [socket for socket, _ in outcomes if socket is not None]
+        refused = [code for socket, code in outcomes if socket is None]
+        try:
+            assert len(admitted) == self.LIMIT
+            assert refused == [1013] * (self.HANDSHAKES - self.LIMIT)
+            assert limited.server.monitor.active == self.LIMIT
+        finally:
+            await asyncio.gather(*(socket.close() for socket in admitted))
+        await _until_streams(limited.server, 0)
+
+    @pytest.mark.parametrize(
+        ("path", "code"),
+        [
+            ("run-missing/stream", 4404),
+            ("run-busy/stream?cursor=nonsense", 4400),
+        ],
+    )
+    async def test_every_refusal_gives_its_reservation_back(
+        self, limited: Rig, path: str, code: int
+    ) -> None:
+        await seed_run(limited.db, "run-busy")
+        url = f"{limited.server.ws}/api/runs/{path}"
+        for _ in range(self.LIMIT + 1):
+            async with websockets.connect(url) as socket:
+                assert await _close_code(socket) == code
+        await _until_streams(limited.server, 0)
+
+    async def test_a_viewer_who_leaves_during_the_opening_gives_its_reservation_back(
+        self, limited: Rig
+    ) -> None:
+        run_id = await seed_run(limited.db, "run-busy")
+        for _ in range(self.HANDSHAKES):
+            socket = await websockets.connect(_stream_url(limited, run_id))
+            await socket.close()
+        await _until_streams(limited.server, 0)

@@ -22,7 +22,13 @@ from phalanx.api.stream import (
     ViewerSocket,
     run_stream,
 )
-from phalanx.api.wire import format_cursor, parse_cursor, parse_run_id, wire_event
+from phalanx.api.wire import (
+    format_cursor,
+    parse_cursor,
+    parse_request_id,
+    parse_run_id,
+    wire_event,
+)
 from phalanx.core.errors import NotFoundError, PhalanxError
 from phalanx.core.types import EventCursor, RunId
 from phalanx.events.interface import EventLog
@@ -37,6 +43,7 @@ CLOSE_BUSY = 1013
 CLOSE_INVALID = 4400
 CLOSE_NOT_FOUND = 4404
 CLOSE_SLOW_CLIENT = 4408
+REQUEST_ID_HEADER = "idempotency-key"
 _CLOSE_FOR = {
     StreamEnd.RUN_FINISHED: (CLOSE_RUN_FINISHED, "run finished"),
     StreamEnd.SLOW_CLIENT: (CLOSE_SLOW_CLIENT, "too slow, reconnect with your cursor"),
@@ -132,12 +139,16 @@ def chaos_routes(deps: ApiDeps) -> APIRouter:
 
     @router.post("/runs/{run_id}/chaos/kill-worker")
     async def kill_worker(run_id: str, request: Request) -> dict[str, Any]:
-        """Takes no arguments on purpose. Which process dies is never the client's to say."""
+        """Takes no arguments on purpose. Which process dies is never the client's to say.
+
+        An ``Idempotency-Key`` header says only that a retry is the same request as the first.
+        """
         launcher = _require_launcher(deps)
         checked = parse_run_id(run_id)
         if request.query_params or await request.body():
             raise ApiError(HTTP_UNPROCESSABLE, "invalid_request", "This takes no arguments.")
-        report = await launcher.kill_worker(checked)
+        request_id = parse_request_id(request.headers.get(REQUEST_ID_HEADER))
+        report = await launcher.kill_worker(checked, request_id)
         return ok(asdict(report))
 
     return router
@@ -198,28 +209,35 @@ def stream_routes(deps: ApiDeps, stream: StreamDeps) -> APIRouter:
     config = deps.config.stream
 
     async def serve(websocket: WebSocket, request: StreamRequest) -> None:
-        stream.monitor.active += 1
-        try:
-            end = await run_stream(request, stream, _viewer_socket(websocket))
-        finally:
-            stream.monitor.active -= 1
+        end = await run_stream(request, stream, _viewer_socket(websocket))
         if end is not StreamEnd.CLIENT_GONE:
             code, reason = _CLOSE_FOR[end]
             await _close(websocket, code, reason, config.close_timeout_s)
 
-    @router.websocket("/runs/{run_id}/stream")
-    async def stream_events(websocket: WebSocket, run_id: str) -> None:
-        """Accepted before refusing: a browser sees nothing of a refused handshake but a failure,
-        and the close code is what tells it not to retry.
-        """
-        await websocket.accept()
-        if stream.monitor.active >= config.max_streams:
-            await _close(websocket, CLOSE_BUSY, "too many streams", config.close_timeout_s)
-            return
+    async def admitted(websocket: WebSocket, run_id: str) -> None:
         opening = await _opening_refusal(deps, run_id, websocket.query_params.get("cursor"))
         if isinstance(opening, StreamRequest):
             await serve(websocket, opening)
         else:
             await _close(websocket, *opening, config.close_timeout_s)
+
+    @router.websocket("/runs/{run_id}/stream")
+    async def stream_events(websocket: WebSocket, run_id: str) -> None:
+        """Accepted before refusing: a browser sees nothing of a refused handshake but a failure,
+        and the close code is what tells it not to retry.
+
+        The place is taken before the first await, so handshakes arriving together cannot all see
+        room for one more. It covers the opening too, since that is what a slow database prolongs.
+        """
+        reserved = stream.monitor.try_reserve(config.max_streams)
+        try:
+            await websocket.accept()
+            if reserved:
+                await admitted(websocket, run_id)
+            else:
+                await _close(websocket, CLOSE_BUSY, "too many streams", config.close_timeout_s)
+        finally:
+            if reserved:
+                stream.monitor.release()
 
     return router

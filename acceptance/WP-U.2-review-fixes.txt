@@ -1,0 +1,52 @@
+WP-U.2 review fixes
+
+Gates, from the worktree:
+  ruff check: all checks passed. ruff format --check: 192 files formatted.
+  mypy --strict src: no issues in 97 files.
+  lint-imports: 2 kept, 0 broken.
+  pytest -q: 2784 passed, 1 skipped in 277.94s. The skip is tests/e2e/test_live_ui.py, because
+  Playwright is deliberately not a project dependency. It was run separately, below.
+  node --test ui/state.test.js: 51 pass, 0 fail (includes ui/sources.test.js).
+
+Browser: tests/e2e/test_live_ui.py, 9 passed in 49.07s. Chromium headless, Playwright installed in a
+temp directory outside the project, real API, Postgres, orchestrator and worker processes.
+
+Each new test was seen failing before its fix: the Python tests in one run (18 failed, 4 passed), the
+node tests in one (15 failed), the browser tests in one (5 failed). Tests of a kill's order called a
+new signature, so they failed on that; test_a_retried_kill_kills_and_logs_once covers it by behavior.
+Two browser tests failed for the wrong reason at first and were corrected: a seeded update broke a
+check constraint, and a click came before the workers had announced themselves.
+
+1. A failed start leaves nothing. tests/integration/test_api_launcher.py: database failures, an
+   unexpected failure, cancellation, a second cancellation during cleanup, and a child that could
+   not be recorded. The active-run limit is free afterwards.
+2. Capacity is reserved before the first await. tests/integration/test_api.py, TestStreamCapacity:
+   24 concurrent handshakes at a limit of 3 give exactly 3 streams and 21 closes with 1013, over a
+   slowed catalog. Refusals and viewers who leave give their place back.
+3. A kill is logged before it lands. test_api_launcher.py: only CHAOS_INJECTED is logged when the
+   signal goes, no event means no kill, a retry neither logs nor kills again, a lost WORKER_STOPPED
+   is written by the retry, a crash before the signal is finished on the recorded worker only, and
+   a restarted API touches nothing. Browser: a click after a lost answer reuses its request ID and
+   kills one worker, and a recorded kill that never landed reads as "Kills not confirmed".
+4. Nothing is lost after a normal close. ui/sources.test.js and the browser test
+   test_an_event_written_after_the_close_still_reaches_the_viewer: the source pages from its cursor,
+   says "end" at the tail, and keeps polling (2s doubling to 30s) until it is closed.
+5. A run outside the list opens by name, and stays chosen across a refresh. A missing run shows an
+   error and opens no other. Two browser tests, with 200 newer runs seeded for the first.
+6. The budget meter logs each change, keyed by its place in the log, and unchanged polls stay quiet.
+   tests/integration/test_api_budget_meter.py: returns to an earlier value, a new instance, and four
+   instances polling together.
+7. Backoff resets only on a message. ui/sources.test.js drives open then 1011 or 1013 and measures
+   the delays: 500, 1000, 2000, 4000, 8000, 8000 ms. The close codes themselves are real in item 2's
+   test. No browser test drives the sequence.
+8. test_a_kill_is_real_logged_and_recovered_from also asserts a validated chain, invariants through
+   PostgresSnapshotLoader on both runs, and findings equal to a clean run with the same seed.
+
+Known limits:
+- A worker killed before it announces itself gets no WORKER_STOPPED, as no worker ID is known. The
+  kill is real and the report shows it as not confirmed.
+- HistorySource reads to the tail once. A run opened just after it finished, with a producer still
+  writing, shows those late events only on reload.
+- A page left open on a finished live run polls every 30 seconds until it is closed.
+- Backoff never resets on a connection that stays open with nothing to send, so its next drop retries
+  at the delay reached. "live" still shows, after 1.5 seconds.

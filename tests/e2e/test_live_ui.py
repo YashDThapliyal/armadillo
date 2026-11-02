@@ -41,6 +41,9 @@ ENABLE = "--enable-chaos"
 START_S = 30.0
 UI_WAIT_MS = 60_000
 PACE_S = 0.6
+# One past the API's limit on the list of runs, and just past the UI's refresh of it.
+RUN_LIST_LIMIT = 200
+REFRESH_S = 3.5
 VIEWPORT = {"width": 1440, "height": 900}
 HOSTILE = '<img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script>'
 
@@ -378,6 +381,164 @@ async def test_hostile_tool_output_stays_text(browser: Any, dsn: str) -> None:
         assert HOSTILE in await page.text(".ev-out")
         assert await page.page.locator("#feed-list img, #evidence-body img").count() == 0
         assert await page.page.evaluate("() => window.__pwned") is None
+        assert page.errors == []
+    finally:
+        await api.stop()
+
+
+async def test_an_event_written_after_the_close_still_reaches_the_viewer(
+    browser: Any, dsn: str
+) -> None:
+    conn = await _connect(dsn)
+    await _seed_run(conn, "run-closing", finished=False)
+    api = Api(dsn, _free_port(), ())
+    await api.start()
+    try:
+        page = await _open(browser, api.url)
+        await page.wait_for_feed("Run started: minimal")
+        await conn.execute(
+            "UPDATE runs SET status = 'completed', finished_at = now() WHERE id = 'run-closing'"
+        )
+        await page.until("() => document.getElementById('conn').textContent === 'run over'")
+        await _insert(conn, "run-closing", "chaos_injected", {"kind": "test", "target": "too late"})
+        await page.wait_for_feed("too late")
+        assert await page.text("#pos-label") == "2 / 2", "a gap or a duplicate"
+        assert page.errors == []
+    finally:
+        await api.stop()
+        await conn.close(timeout=5.0)
+
+
+async def _seed_runs_newer_than(conn: asyncpg.Connection, count: int) -> None:
+    await conn.execute(
+        "INSERT INTO runs (id, scenario, seed, budget_usd, status, finished_at, created_at) "
+        "SELECT 'run-newer-' || i, 'minimal', 7, 5, 'completed', now(), "
+        "now() + i * interval '1 second' FROM generate_series(1, $1) AS i",
+        count,
+    )
+
+
+async def test_a_run_past_the_latest_list_opens_itself_and_stays_chosen(
+    browser: Any, dsn: str
+) -> None:
+    conn = await _connect(dsn)
+    try:
+        await _seed_run(conn, "run-oldest", finished=True)
+        await _seed_runs_newer_than(conn, RUN_LIST_LIMIT)
+    finally:
+        await conn.close(timeout=5.0)
+    api = Api(dsn, _free_port(), ())
+    await api.start()
+    try:
+        page = await _open(browser, f"{api.url}/?run=run-oldest&autoplay=0&at=end")
+        await page.wait_for_feed("Run started: minimal")
+        assert "run=run-oldest" in page.page.url
+        # Across a refresh of the list, which does not hold it, it stays the one chosen.
+        await asyncio.sleep(REFRESH_S)
+        chosen = "() => document.getElementById('run-picker').value"
+        assert await page.page.evaluate(chosen) == "run-oldest"
+        assert page.errors == []
+    finally:
+        await api.stop()
+
+
+async def test_a_run_that_does_not_exist_is_an_error_and_opens_no_other(
+    browser: Any, dsn: str
+) -> None:
+    conn = await _connect(dsn)
+    try:
+        await _seed_run(conn, "run-real", finished=True)
+    finally:
+        await conn.close(timeout=5.0)
+    api = Api(dsn, _free_port(), ())
+    await api.start()
+    try:
+        page = await _open(browser, f"{api.url}/?run=run-missing&autoplay=0&at=end")
+        await page.until("() => !document.getElementById('error-banner').hidden")
+        assert "run-missing" in await page.text("#error-banner")
+        assert "No such run" in await page.text("#error-banner")
+        await asyncio.sleep(REFRESH_S)
+        assert "run=run-missing" in page.page.url
+        assert await page.text("#conn") == "idle"
+        assert await page.page.locator(".feed-item").count() == 0
+        assert not await page.page.locator("#error-banner").is_hidden()
+        # The real run can still be chosen from the list, with nothing shown as chosen until then.
+        await page.page.select_option("#run-picker", "run-real")
+        await page.wait_for_feed("Run started: minimal")
+        # The browser logs the refused request itself. Nothing else may be logged.
+        unexpected = [e for e in page.errors if "404" not in e]
+        assert unexpected == []
+    finally:
+        await api.stop()
+
+
+async def test_a_chaos_click_retried_after_a_lost_answer_kills_one_worker(
+    browser: Any, dsn: str
+) -> None:
+    api = Api(dsn, _free_port(), (ENABLE,))
+    await api.start()
+    try:
+        page = await _open(browser, api.url)
+        await page.until("() => !document.getElementById('new-run').hidden")
+        await page.page.click("#new-run")
+        await page.until("() => document.getElementById('c-agents').textContent === '3'")
+        await page.until("() => !document.getElementById('chaos').disabled")
+        keys: list[str] = []
+
+        async def lose_the_first_answer(route: Any) -> None:
+            keys.append(route.request.headers["idempotency-key"])
+            answer = await route.fetch()
+            if len(keys) == 1:
+                await route.abort()
+            else:
+                await route.fulfill(response=answer)
+
+        await page.page.route("**/chaos/kill-worker", lose_the_first_answer)
+        await page.page.click("#chaos")
+        await page.until("() => !document.getElementById('error-banner').hidden")
+        await page.until("() => !document.getElementById('chaos').disabled")
+        await page.page.click("#chaos")
+        await page.until("() => document.getElementById('error-banner').hidden")
+        assert len(keys) == 2
+        assert keys[0] == keys[1]
+        await page.wait_for_feed("stopped (killed)")
+        run_id = page.page.url.split("run=")[1]
+        conn = await _connect(dsn)
+        try:
+            killed = await conn.fetchval(
+                "SELECT count(*) FROM events WHERE run_id = $1 AND type = 'worker_stopped' "
+                "AND payload ->> 'reason' = 'killed'",
+                run_id,
+            )
+        finally:
+            await conn.close(timeout=5.0)
+        assert killed == 1
+    finally:
+        await api.stop()
+
+
+async def test_a_recorded_kill_that_never_landed_reads_as_unconfirmed(
+    browser: Any, dsn: str
+) -> None:
+    conn = await _connect(dsn)
+    try:
+        await _seed_run(conn, "run-missed", finished=True)
+        await _insert(
+            conn, "run-missed", "worker_started", {"worker_id": "host-7-0123456789abcdef"}
+        )
+        await _insert(
+            conn, "run-missed", "chaos_injected", {"kind": "kill_worker", "target": "worker pid=7"}
+        )
+    finally:
+        await conn.close(timeout=5.0)
+    api = Api(dsn, _free_port(), ())
+    await api.start()
+    try:
+        page = await _open(browser, f"{api.url}/?autoplay=0&at=end")
+        await page.until("() => document.getElementById('conn').textContent === 'replay'")
+        assert await page.text("#c-agents") == "1"
+        report = (await page.page.locator("#report-body").inner_text()).lower()
+        assert report.count("kills not confirmed") == 1
         assert page.errors == []
     finally:
         await api.stop()
