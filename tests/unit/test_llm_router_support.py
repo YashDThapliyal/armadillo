@@ -16,7 +16,7 @@ from phalanx.core.errors import (
 from phalanx.core.types import BudgetSnapshot, Reservation, RunId
 from phalanx.llm.anthropic import AnthropicToolChoice
 from phalanx.llm.budget import MemoryBudgetLedger
-from phalanx.llm.client import AdapterReply
+from phalanx.llm.client import AdapterReply, strict_schema
 from phalanx.llm.interface import (
     BudgetLedger,
     Message,
@@ -110,11 +110,16 @@ class FakeProvider:
 
 
 def routing_config(
-    *, burst: int = 1000, threshold: int = THRESHOLD, ledger_timeout_s: float = 1.0
+    *,
+    rate: float = 1000.0,
+    burst: int = 1000,
+    threshold: int = THRESHOLD,
+    ledger_timeout_s: float = 1.0,
+    message_overhead_tokens: int = 0,
 ) -> RoutingConfig:
     price = ModelSpec(input_usd_per_mtok=1.0, output_usd_per_mtok=1.0)
     anthropic_price = price.model_copy(update={"tool_choice": AnthropicToolChoice.FORCED})
-    limit = RateLimit(requests_per_second=1000.0, burst=burst)
+    limit = RateLimit(requests_per_second=rate, burst=burst)
     return RoutingConfig(
         models={CHEAP.model: anthropic_price, BACKUP.model: price},
         roles=dict.fromkeys(ModelRole, CHEAP),
@@ -129,6 +134,7 @@ def routing_config(
             ledger_timeout_s=ledger_timeout_s,
             input_bytes_per_token=1,
             request_overhead_tokens=0,
+            message_overhead_tokens=message_overhead_tokens,
         ),
     )
 
@@ -147,6 +153,7 @@ class Rig:
         ledger: BudgetLedger | None = None,
         wrap_ledger: Callable[[BudgetLedger], BudgetLedger] | None = None,
         ledger_timeout_s: float = 1.0,
+        message_overhead_tokens: int = 0,
     ) -> None:
         self.time = FakeTime()
         self.primary = primary or FakeProvider(CHEAP)
@@ -159,7 +166,10 @@ class Rig:
         self._ids = iter(range(1_000_000))
         self.client = RoutedModelClient(
             config=routing_config(
-                threshold=threshold, burst=burst, ledger_timeout_s=ledger_timeout_s
+                threshold=threshold,
+                burst=burst,
+                ledger_timeout_s=ledger_timeout_s,
+                message_overhead_tokens=message_overhead_tokens,
             ),
             adapters={CHEAP: self.primary, BACKUP: self.backup},
             ledger=self.ledger,
@@ -173,6 +183,7 @@ class Rig:
             sleep=self._sleep,
             rng=random.Random(7),  # noqa: S311  # a seeded RNG is the point: tests are deterministic
             new_id=lambda: f"res-{next(self._ids)}",
+            process_share=1,
         )
 
     async def _sleep(self, seconds: float) -> None:
@@ -199,7 +210,8 @@ def request(content: str = "scan", *, max_output_tokens: int = 1000) -> ModelReq
 
 def worst_case_usd(content: str = "scan", *, max_output_tokens: int = 1000) -> float:
     """Tokens at $1 per million: one input token per byte, plus the output limit."""
-    prompt = len(content.encode()) + len(json.dumps(Host.model_json_schema()).encode())
+    schema = json.dumps(strict_schema(Host.model_json_schema()))
+    prompt = len(content.encode()) + len(schema.encode())
     return (prompt + max_output_tokens) / 1_000_000
 
 

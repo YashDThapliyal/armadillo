@@ -6,6 +6,7 @@ transient errors and failing over belong to the router, so transient errors pass
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
@@ -164,7 +165,8 @@ class ProviderAdapter(Protocol):
         """Make one attempt, forcing output into ``schema``.
 
         Raises ``ModelTimeoutError``, ``ModelRateLimitedError``, ``ModelServerError``, or
-        ``ModelRequestError``. Never puts the API key in an error or a log.
+        ``ModelRequestError``. Never puts the API key in an error or a log. The attempt as a whole
+        has a deadline, which a server that keeps sending cannot extend.
         """
         ...
 
@@ -315,6 +317,13 @@ def checked_api_key(api_key: SecretStr) -> SecretStr:
     return api_key
 
 
+def checked_deadline(deadline_s: float) -> float:
+    """Reject a deadline that would fire at once or never."""
+    if not (math.isfinite(deadline_s) and deadline_s > 0):
+        raise ValueError(f"deadline_s must be positive and finite, got {deadline_s}")
+    return deadline_s
+
+
 async def post_json(
     client: httpx.AsyncClient,
     *,
@@ -323,14 +332,25 @@ async def post_json(
     headers: Mapping[str, str],
     body: Mapping[str, Any],
     http_timeout: httpx.Timeout,
+    deadline_s: float,
     api_key: SecretStr,
 ) -> httpx.Response:
     """Make one POST, returning a 2xx response or raising the matching typed error.
 
+    ``http_timeout`` limits silence, so a server sending slow fragments never trips it. Only
+    ``deadline_s`` limits the whole attempt. When it expires ``asyncio.timeout`` raises
+    ``TimeoutError``. Cancellation from outside, even a caller's own ``asyncio.timeout``, leaves
+    this block as ``CancelledError``, so it is never mistaken for a provider that was too slow.
+
     The httpx exception is dropped from the chain because its request carries the key's header.
     """
     try:
-        response = await client.post(url, headers=dict(headers), json=body, timeout=http_timeout)
+        async with asyncio.timeout(deadline_s):
+            response = await client.post(
+                url, headers=dict(headers), json=body, timeout=http_timeout
+            )
+    except TimeoutError:
+        raise ModelTimeoutError(f"{provider} did not finish within {deadline_s}s") from None
     except httpx.TimeoutException:
         raise ModelTimeoutError(f"{provider} did not answer within the deadline") from None
     except httpx.RequestError as exc:

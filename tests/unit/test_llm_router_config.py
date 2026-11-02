@@ -38,6 +38,13 @@ def test_shipped_routing_file_is_valid_and_covers_every_role() -> None:
     assert set(config.roles) == set(ModelRole)
 
 
+def test_shipped_accounting_reserves_an_upper_bound() -> None:
+    accounting = load_routing_config(ROUTING_YAML).accounting
+
+    assert accounting.input_bytes_per_token == 1
+    assert accounting.message_overhead_tokens > 0
+
+
 def test_shipped_routes_send_cheap_and_strong_roles_to_matching_models_on_both_providers() -> None:
     config = load_routing_config(ROUTING_YAML)
     rate = {role: config.models[r.model].output_usd_per_mtok for role, r in config.roles.items()}
@@ -98,6 +105,16 @@ def test_shipped_prices_and_tool_choices_match_the_docs_they_came_from() -> None
             id="no-tool-choice",
         ),
         pytest.param(lambda c: c.update(unexpected=1), "Extra inputs", id="unknown-key"),
+        pytest.param(
+            lambda c: c["accounting"].update(input_bytes_per_token=2),
+            "input_bytes_per_token",
+            id="under-reserving-bytes-per-token",
+        ),
+        pytest.param(
+            lambda c: c["accounting"].pop("message_overhead_tokens"),
+            "message_overhead_tokens",
+            id="no-message-overhead",
+        ),
     ],
 )
 def test_inconsistent_routing_is_refused(
@@ -131,6 +148,7 @@ def test_router_without_any_adapter_for_a_role_is_refused() -> None:
             sleep=time.sleep,
             rng=random.Random(1),  # noqa: S311
             new_id=lambda: "x",
+            process_share=1,
         )
 
 

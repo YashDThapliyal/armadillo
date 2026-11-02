@@ -20,7 +20,7 @@ from typing import Any
 import asyncpg
 import pytest
 
-from contracts.events_contract import EventLogContract
+from contracts.events_contract import EventLogContract, _visible
 from contracts.helpers import READ_ALL, make_event
 from integration.conftest import connect
 from integration.test_uow_postgres import PostgresBackend, make_retrier
@@ -261,21 +261,36 @@ class TestDurabilityAndRetry(EventBackend):
     def _log(self, database: Any) -> PostgresEventLog:
         return PostgresEventLog(database, retrier=make_retrier(), stream_batch=4)
 
+    async def _assert_logged_once(
+        self, events: PostgresEventLog, conn: asyncpg.Connection, run_id: RunId
+    ) -> None:
+        """Once through the reader, once in the table, which an open transaction cannot hide."""
+        assert len(await _visible(events, run_id, 1)) == 1
+        assert await conn.fetchval("SELECT count(*) FROM events WHERE run_id = $1", run_id) == 1
+
     async def test_a_keyed_append_retries_and_lands_once(
-        self, events: PostgresEventLog, database: Database, run_id: RunId
+        self,
+        events: PostgresEventLog,
+        database: Database,
+        conn: asyncpg.Connection,
+        run_id: RunId,
     ) -> None:
         faulty = self._LoseAck(database, lose=1)
         await self._log(faulty).append(make_event(run_id, dedupe_key="k"))
         assert faulty.lose == 0
-        assert len(await events.read_after(run_id, EventCursor(), limit=READ_ALL)) == 1
+        await self._assert_logged_once(events, conn, run_id)
 
     async def test_an_unkeyed_append_is_not_retried_since_that_could_log_it_twice(
-        self, events: PostgresEventLog, database: Database, run_id: RunId
+        self,
+        events: PostgresEventLog,
+        database: Database,
+        conn: asyncpg.Connection,
+        run_id: RunId,
     ) -> None:
         faulty = self._LoseAck(database, lose=1)
         with pytest.raises(DatabaseUnavailableError):
             await self._log(faulty).append(make_event(run_id))
-        assert len(await events.read_after(run_id, EventCursor(), limit=READ_ALL)) == 1
+        await self._assert_logged_once(events, conn, run_id)
 
 
 class TestInputs(EventBackend):

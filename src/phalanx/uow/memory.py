@@ -114,11 +114,18 @@ def require_task_in_run(state: MemoryState, run_id: RunId, task_id: TaskId) -> N
 def _require_unique(
     existing: Iterable[tuple[Hashable, str]], incoming: Iterable[tuple[Hashable, str]]
 ) -> None:
-    """A schema unique key: one natural identity may not be held by two different IDs."""
+    """An ID and a natural identity belong to each other, in both directions.
+
+    One identity may not be held by two IDs, which is the schema's unique key. One ID may not name
+    two identities, which is the check Postgres makes after its insert hits a conflict.
+    """
     owners = dict(existing)
+    identities = {row_id: key for key, row_id in owners.items()}
     for key, row_id in incoming:
         if owners.setdefault(key, row_id) != row_id:
             raise PermanentError(f"{key} already exists under ID {owners[key]}, not {row_id}")
+        if identities.setdefault(row_id, key) != key:
+            raise PermanentError(f"ID {row_id} already names {identities[row_id]}, not {key}")
 
 
 # Tasks

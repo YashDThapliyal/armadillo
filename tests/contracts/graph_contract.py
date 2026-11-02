@@ -110,6 +110,39 @@ class GraphStoreContract(RunFixtures):
             await graph.upsert_nodes([make_node(run_id, "fresh"), impostor])
         assert (await graph.read_slice(run_id)).nodes == (node,)
 
+    async def test_one_id_for_a_second_identity_is_refused_atomically(
+        self, graph: GraphStore, run_id: RunId
+    ) -> None:
+        node = make_node(run_id)
+        await graph.upsert_nodes([node])
+        relabeled = node.model_copy(update={"label": "another-label"})
+        with pytest.raises(PermanentError) as refused:
+            await graph.upsert_nodes([make_node(run_id, "fresh"), relabeled])
+        assert refused.type is PermanentError
+        assert (await graph.read_slice(run_id)).nodes == (node,)
+
+    async def test_one_batch_may_not_give_one_id_two_identities(
+        self, graph: GraphStore, run_id: RunId
+    ) -> None:
+        node = make_node(run_id)
+        relabeled = node.model_copy(update={"label": "another-label"})
+        with pytest.raises(PermanentError) as refused:
+            await graph.upsert_nodes([node, relabeled])
+        assert refused.type is PermanentError
+        assert (await graph.read_slice(run_id)).nodes == ()
+
+    async def test_a_node_id_held_by_another_run_is_refused(
+        self, graph: GraphStore, run_id: RunId, other_run_id: RunId
+    ) -> None:
+        theirs = make_node(other_run_id)
+        await graph.upsert_nodes([theirs])
+        forged = theirs.model_copy(update={"run_id": run_id})
+        with pytest.raises(PermanentError) as refused:
+            await graph.upsert_nodes([forged])
+        assert refused.type is PermanentError
+        assert (await graph.read_slice(run_id)).nodes == ()
+        assert (await graph.read_slice(other_run_id)).nodes == (theirs,)
+
     async def test_nodes_for_an_unknown_run_are_refused(self, graph: GraphStore) -> None:
         with pytest.raises(NotFoundError):
             await graph.upsert_nodes([make_node(RunId("no-such-run"))])
@@ -122,6 +155,31 @@ class GraphStoreContract(RunFixtures):
         await graph.upsert_edges([edge, edge])
         await graph.upsert_edges([edge])
         assert (await graph.read_slice(run_id)).edges == (edge,)
+
+    async def test_one_edge_id_for_a_second_identity_is_refused_atomically(
+        self, graph: GraphStore, run_id: RunId
+    ) -> None:
+        src, dst, third = make_node(run_id, "a"), make_node(run_id, "b"), make_node(run_id, "c")
+        await graph.upsert_nodes([src, dst, third])
+        edge = make_edge(run_id, src, dst)
+        await graph.upsert_edges([edge])
+        moved = edge.model_copy(update={"dst": third.id})
+        with pytest.raises(PermanentError) as refused:
+            await graph.upsert_edges([make_edge(run_id, dst, third), moved])
+        assert refused.type is PermanentError
+        assert (await graph.read_slice(run_id)).edges == (edge,)
+
+    async def test_one_batch_may_not_give_one_edge_id_two_identities(
+        self, graph: GraphStore, run_id: RunId
+    ) -> None:
+        src, dst, third = make_node(run_id, "a"), make_node(run_id, "b"), make_node(run_id, "c")
+        await graph.upsert_nodes([src, dst, third])
+        edge = make_edge(run_id, src, dst)
+        moved = edge.model_copy(update={"dst": third.id})
+        with pytest.raises(PermanentError) as refused:
+            await graph.upsert_edges([edge, moved])
+        assert refused.type is PermanentError
+        assert (await graph.read_slice(run_id)).edges == ()
 
     async def test_missing_endpoint_raises_and_writes_nothing(
         self, graph: GraphStore, run_id: RunId

@@ -51,6 +51,7 @@ from phalanx.llm.client import (
     ModelRefusedError,
     ProviderAdapter,
     StructuredClient,
+    strict_schema,
 )
 from phalanx.llm.interface import (
     BudgetLedger,
@@ -94,8 +95,25 @@ class FailoverPair(Frozen):
 
 
 class RateLimit(Frozen):
+    """What the provider allows the whole account, however many processes share it."""
+
     requests_per_second: float = Field(gt=0, allow_inf_nan=False)
     burst: int = Field(ge=1)
+
+    def for_process_share(self, process_share: int) -> RateLimit:
+        """One process's part. Together, ``process_share`` processes stay within this limit.
+
+        Burst rounds down, and a share too small to hold one token is refused rather than rounded
+        up, because rounding up would let the processes exceed the limit together.
+        """
+        if process_share < 1:
+            raise RoutingConfigError(f"process_share must be at least 1, got {process_share}")
+        burst = self.burst // process_share
+        if burst < 1:
+            raise RoutingConfigError(
+                f"burst {self.burst} cannot give each of {process_share} processes one token"
+            )
+        return RateLimit(requests_per_second=self.requests_per_second / process_share, burst=burst)
 
 
 class CircuitBreakerConfig(Frozen):
@@ -106,8 +124,11 @@ class CircuitBreakerConfig(Frozen):
 class AccountingConfig(Frozen):
     reservation_ttl_s: float = Field(gt=0, allow_inf_nan=False)
     ledger_timeout_s: float = Field(gt=0, allow_inf_nan=False)
-    input_bytes_per_token: int = Field(ge=1)
+    # One byte per token is the only figure that bounds what a byte-based tokenizer can produce.
+    # Anything above 1 would under-reserve some prompts, so a config cannot ask for it.
+    input_bytes_per_token: int = Field(ge=1, le=1)
     request_overhead_tokens: int = Field(ge=0)
+    message_overhead_tokens: int = Field(ge=0)
 
 
 class RoutingConfig(Frozen):
@@ -359,12 +380,19 @@ class _MeteredAdapter:
         schema: Mapping[str, Any],
         max_output_tokens: int,
     ) -> Decimal:
+        """An upper bound on one attempt's cost, as long as the configured overheads cover the
+        provider's framing: every byte of the prompt as sent, the framing around each turn, and
+        the framing around the request. The system prompt is one more turn, and it is counted even
+        when empty because an adapter can add instructions to it.
+        """
         accounting = self._shared.accounting
-        texts = (system, json.dumps(schema), *(message.content for message in messages))
+        wire_schema = json.dumps(strict_schema(schema))
+        texts = (system, wire_schema, *(message.content for message in messages))
         prompt_bytes = sum(len(text.encode("utf-8")) for text in texts)
         input_tokens = (
             math.ceil(prompt_bytes / accounting.input_bytes_per_token)
             + accounting.request_overhead_tokens
+            + accounting.message_overhead_tokens * (len(messages) + 1)
         )
         return to_ledger_usd(
             self._price.cost_usd(input_tokens=input_tokens, output_tokens=max_output_tokens)
@@ -500,6 +528,9 @@ class RoutedModelClient:
     refusal, and ``DatabaseUnavailableError`` or ``SerializationConflictError`` when the ledger
     cannot record an attempt. ``usage`` on a response or on an error is everything the call
     was charged, including retries, re-prompts, and attempts on another provider.
+
+    ``process_share`` is how many worker processes share the provider limits in ``config``. Each
+    client takes its part, so together they stay within those limits.
     """
 
     def __init__(
@@ -513,23 +544,31 @@ class RoutedModelClient:
         sleep: Callable[[float], Awaitable[None]],
         rng: Rng,
         new_id: Callable[[], str],
+        process_share: int,
     ) -> None:
         self._config = config
         self._adapters = dict(adapters)
         self._routes = {role: self._available_routes(role) for role in ModelRole}
+        shares = {
+            provider: limit.for_process_share(process_share)
+            for provider, limit in config.rate_limits.items()
+        }
         self._shared = _Shared(
             ledger=ledger,
             retry=retry,
             accounting=config.accounting,
             buckets={
                 provider: TokenBucket(
-                    rate_per_s=limit.requests_per_second,
-                    burst=limit.burst,
+                    rate_per_s=share.requests_per_second,
+                    burst=share.burst,
                     clock=clock,
                     sleep=sleep,
                 )
-                for provider, limit in config.rate_limits.items()
+                for provider, share in shares.items()
             },
+            # Breakers stay per process on purpose. A limit is a promise to the provider, so it is
+            # divided. A breaker is only this process's own evidence: each process learns of an
+            # outage from its own calls, at the cost of up to one probe per process after cooldown.
             breakers={
                 provider: _CircuitBreaker(config.circuit_breaker, clock)
                 for provider in config.rate_limits
@@ -603,6 +642,7 @@ def _build_adapter(
             model=route.model,
             tool_choice=config.models[route.model].tool_choice or AnthropicToolChoice.AUTO,
             timeout=timeout,
+            deadline_s=settings.llm_request_timeout_s,
         )
     if route.provider is Provider.OPENAI and settings.openai_api_key is not None:
         return OpenAIAdapter(
@@ -610,6 +650,7 @@ def _build_adapter(
             api_key=settings.openai_api_key,
             model=route.model,
             timeout=timeout,
+            deadline_s=settings.llm_request_timeout_s,
         )
     return None
 
@@ -620,8 +661,13 @@ def build_routed_client(
     config: RoutingConfig,
     ledger: BudgetLedger,
     http_client: httpx.AsyncClient,
+    process_share: int,
 ) -> RoutedModelClient:
-    """Wire a router for a process entrypoint: real clock, real sleep, adapters for known keys."""
+    """Wire a router for a process entrypoint: real clock, real sleep, adapters for known keys.
+
+    ``llm_request_timeout_s`` bounds each attempt twice: as httpx's inactivity timeout, and as the
+    total deadline that a server sending slow fragments cannot extend.
+    """
     if config.accounting.reservation_ttl_s <= settings.llm_request_timeout_s:
         raise RoutingConfigError("reservation_ttl_s must outlast llm_request_timeout_s")
     if config.accounting.ledger_timeout_s <= settings.db_command_timeout_s:
@@ -643,4 +689,5 @@ def build_routed_client(
         sleep=asyncio.sleep,
         rng=random.SystemRandom(),
         new_id=lambda: uuid.uuid4().hex,
+        process_share=process_share,
     )

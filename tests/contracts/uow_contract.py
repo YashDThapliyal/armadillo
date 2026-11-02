@@ -372,6 +372,34 @@ class UnitOfWorkContract(RunFixtures):
             stores, TaskCommit(lease=second.lease, findings=(impostor,)), PermanentError
         )
 
+    async def test_one_finding_id_for_a_second_identity_is_refused(self, stores: Stores) -> None:
+        first, second = await stores.claim("a"), await stores.claim("b")
+        one = await stores.finding(first)
+        await stores.commit(TaskCommit(lease=first.lease, findings=(one,)))
+        rekeyed = one.model_copy(update={"key": "another-key"})
+        await _assert_refused_and_unwritten(
+            stores, TaskCommit(lease=second.lease, findings=(rekeyed,)), PermanentError
+        )
+
+    async def test_one_node_id_for_a_second_identity_is_refused(self, stores: Stores) -> None:
+        first, second = await stores.claim("a"), await stores.claim("b")
+        node = make_node(stores.run)
+        await stores.commit(TaskCommit(lease=first.lease, nodes=(node,)))
+        relabeled = node.model_copy(update={"label": "another-label"})
+        await _assert_refused_and_unwritten(
+            stores, TaskCommit(lease=second.lease, nodes=(relabeled,)), PermanentError
+        )
+
+    async def test_one_edge_id_for_a_second_identity_is_refused(self, stores: Stores) -> None:
+        first, second = await stores.claim("a"), await stores.claim("b")
+        src, dst, third = (make_node(stores.run, label) for label in ("a", "b", "c"))
+        edge = make_edge(stores.run, src, dst)
+        await stores.commit(TaskCommit(lease=first.lease, nodes=(src, dst, third), edges=(edge,)))
+        moved = edge.model_copy(update={"dst": third.id})
+        await _assert_refused_and_unwritten(
+            stores, TaskCommit(lease=second.lease, edges=(moved,)), PermanentError
+        )
+
     # The evidence rule
     async def test_missing_evidence_raises_and_writes_nothing(self, stores: Stores) -> None:
         claimed = await stores.claim()

@@ -124,6 +124,7 @@ async def test_the_long_prompt_rate_applies_to_the_reservation() -> None:
         sleep=time.sleep,
         rng=random.Random(1),  # noqa: S311
         new_id=lambda: "only",
+        process_share=1,
     )
 
     with pytest.raises(BudgetExhaustedError):

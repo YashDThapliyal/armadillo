@@ -36,6 +36,7 @@ FAKE_KEY = "sk-ant-test-NOT-A-REAL-KEY-0123456789"
 MODEL = "claude-test-model"
 PRICES = {MODEL: ModelPrice(input_usd_per_mtok=4.0, output_usd_per_mtok=20.0)}
 TIMEOUT = httpx.Timeout(7.0)
+DEADLINE_S = 30.0
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -131,6 +132,7 @@ async def complete(
             model=MODEL,
             tool_choice=choice,
             timeout=TIMEOUT,
+            deadline_s=DEADLINE_S,
         )
         structured = StructuredClient(adapter, prices=PRICES, max_reprompts=max_reprompts)
         return await structured.complete(request(system), Host)
