@@ -32,6 +32,7 @@ _SERIALIZATION_ERRORS = (asyncpg.SerializationError, asyncpg.DeadlockDetectedErr
 _UNAVAILABLE_ERRORS = (
     asyncpg.PostgresConnectionError,
     asyncpg.InterfaceError,
+    asyncpg.InternalClientError,  # raised when a connection is dropped mid-protocol
     asyncpg.InsufficientResourcesError,
     asyncpg.OperatorInterventionError,
     OSError,

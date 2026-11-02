@@ -322,3 +322,9 @@ class TestRetrier:
                 sleep=RecordingSleep(),
                 **settings,  # type: ignore[arg-type]
             )
+
+
+def test_asyncpg_internal_state_error_after_a_dropped_connection_is_transient() -> None:
+    """Found by chaos: this class derives directly from Exception, so it is easy to miss."""
+    typed = to_typed_error(asyncpg.InternalClientError("cannot switch to state 12"))
+    assert isinstance(typed, DatabaseUnavailableError)

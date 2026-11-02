@@ -38,6 +38,8 @@ _UNAVAILABLE: tuple[type[Exception], ...] = (
     TimeoutError,
     asyncpg.PostgresConnectionError,
     asyncpg.InterfaceError,
+    # Raised when a connection is dropped mid-protocol. It derives directly from Exception.
+    asyncpg.InternalClientError,
     asyncpg.OperatorInterventionError,
     asyncpg.LockNotAvailableError,
     asyncpg.TooManyConnectionsError,
@@ -47,6 +49,7 @@ _CONFLICT: tuple[type[Exception], ...] = (asyncpg.SerializationError, asyncpg.De
 _DATABASE_ERRORS: tuple[type[Exception], ...] = (
     asyncpg.PostgresError,
     asyncpg.InterfaceError,
+    asyncpg.InternalClientError,
     OSError,
     TimeoutError,
 )
