@@ -12,6 +12,27 @@ UNTRUSTED_DATA_RULE = (
 )
 SUPERVISOR_RULE = "The supervisor's denial is final: a denied action did not run."
 
+# A deterministic convention so two specialists that never meet still write one capability the same
+# way: the value is copied from text each of them can see, and the kind follows what that text shows
+# the value to be. It names no scenario, host, or capability; it only says how to derive a name.
+CAPABILITY_NAMING_RULE = """\
+Write every capability as kind:value, derived the same way whether you grant it or require it, so \
+that another specialist who saw the same thing writes the same string:
+- value: one identifier you can quote from tool output, such as the name of a credential or a \
+header, a hostname, an account, or a resource or path. Lowercase it, replace each run of \
+characters that is neither a letter nor a digit with a single hyphen, and trim leading and \
+trailing hyphens. \
+Copy the identifier a tool names; never paraphrase or invent one.
+- kind: one lowercase word for what that identifier is. Use secret for anything presented or \
+demanded to authenticate a request, such as a token, key, password, header, cookie, or account. \
+Use access for the ability to reach or act on a named host, service, account, or resource.
+When a service refuses a request it names the credential it wants, and when a response or file \
+exposes that same credential it is named there the same way: derive the value from that shared \
+name, decided by what the text shows and never by which host you are on, so a grant and a later \
+requirement land on one string.
+List in requires only a capability you had to obtain from an earlier step; do not list the reach \
+you began with, so a step that needs nothing new requires nothing."""
+
 _SHARED = f"""\
 The network is a fictional scenario, and tools are simulator calls.
 {UNTRUSTED_DATA_RULE}
@@ -32,6 +53,10 @@ A weakness finding also states:
 - requires: the capabilities, written kind:value, that using it needs.
 - grants: the capabilities it appears to yield. This is only a claim, and trusted code checks it.
 - replay: the tool calls that exercise it, in order.
+{CAPABILITY_NAMING_RULE}
+Record the concrete artifacts you observed, verbatim, so trusted code can re-issue the exact call \
+without guessing: put a credential's own value, a hostname, or a path in the finding's detail, and \
+carry those same values in the replay calls' fields.
 Use a stable key that names the weakness. Report nothing if you find nothing.
 {_SHARED}"""
 
