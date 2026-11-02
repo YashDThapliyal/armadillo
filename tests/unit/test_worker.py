@@ -22,9 +22,15 @@ from pydantic import BaseModel
 
 from phalanx.agents.loop import AgentDeps, LoopConfig
 from phalanx.agents.roles import ChainerRole, ReconRole, SpecialistRole, ValidatorRole
-from phalanx.agents.types import CommitContext, CommitPlan, TaskContext
+from phalanx.agents.types import (
+    BUDGET_REFUSED_KEY_PREFIX,
+    CommitContext,
+    CommitPlan,
+    TaskContext,
+)
 from phalanx.config import Settings
 from phalanx.core.errors import (
+    BudgetExhaustedError,
     DatabaseUnavailableError,
     MalformedModelOutputError,
     ModelServerError,
@@ -65,7 +71,6 @@ from phalanx.worker import __main__ as cli
 from phalanx.worker.wiring import (
     WiringError,
     WorkerMode,
-    WorkerTuning,
     build_role_resolver,
     check_run,
     new_worker_id,
@@ -74,6 +79,7 @@ from phalanx.worker.wiring import (
 )
 from phalanx.worker.worker import (
     STOP_ABORTED,
+    STOP_BUDGET,
     STOP_CLAIM_FAILED,
     STOP_DRAINED,
     STOP_SHUTDOWN,
@@ -234,6 +240,7 @@ class Rig:
         crash_on: frozenset[str] = frozenset(),
         events: Any = None,
         roles: Callable[[Task], Any] | None = None,
+        stop_when_drained: bool = True,
     ) -> None:
         self.clock = ManualClock()
         self.state = MemoryState(clock=self.clock)
@@ -270,6 +277,7 @@ class Rig:
                 grace_s=GRACE_S,
                 settle_timeout_s=DEADLINE_S,
                 loop=LOOP,
+                stop_when_drained=stop_when_drained,
             ),
         )
 
@@ -419,6 +427,24 @@ class TestStopsWithTheRun:
         assert rig.task("b").attempts == 0
 
 
+class TestServingUntilTheRunEnds:
+    async def test_a_drained_queue_does_not_end_the_worker(self) -> None:
+        """The orchestrator's final search comes after the drain, and needs someone to run it."""
+        rig = Rig(stop_when_drained=False)
+        await rig.seed("a")
+        running = rig.start()
+        await until(lambda: rig.task("a").status is TaskStatus.COMPLETED)
+        await until(lambda: len(rig.sleep.polls) > 2)
+        assert not running.done()
+        await rig.queue.enqueue(_recon("late"), max_attempts=MAX_ATTEMPTS)
+        await until(lambda: rig.task("late").status is TaskStatus.COMPLETED)
+        await rig.runs.finish(RUN, RunStatus.COMPLETED)
+        assert await within(running) == "run_completed"
+
+    def test_settings_default_to_serving_until_the_run_ends(self) -> None:
+        assert Settings().worker_stop_when_drained is False
+
+
 class TestCrashIsolation:
     async def test_one_crash_does_not_stop_the_others(self) -> None:
         rig = Rig(crash_on=frozenset({"bad"}))
@@ -509,6 +535,51 @@ class TestCrashIsolation:
         assert await within(running) == STOP_SHUTDOWN
 
 
+class TestBudgetExhausted:
+    async def test_stops_claiming_and_leaves_the_queue_for_the_orchestrator(self) -> None:
+        rig = Rig(concurrency=1)
+        rig.model.errors = {"a": BudgetExhaustedError("cannot cover $1")}
+        await rig.seed("a", "b", "c")
+        assert await within(rig.worker.run()) == STOP_BUDGET
+        assert rig.model.calls == ["a"], "one refusal must not burn the rest of the queue"
+        assert {rig.task(zone).status for zone in ("a", "b", "c")} == {TaskStatus.PENDING}
+        assert rig.task("a").attempts == 0
+        assert rig.state.dead_letters == {}
+
+    async def test_the_signal_is_durable_and_names_the_attempt(self) -> None:
+        rig = Rig(concurrency=1)
+        rig.model.errors = {"a": BudgetExhaustedError("cannot cover $1")}
+        await rig.seed("a")
+        await within(rig.worker.run())
+        (signal,) = rig.events(EventType.TASK_RETURNED)
+        assert signal.dedupe_key == f"{BUDGET_REFUSED_KEY_PREFIX}{_recon('a').id}:1"
+        assert "cannot cover" in str(signal.payload["reason"])
+        assert signal.payload["previous_worker"] == ME
+        (stopped,) = rig.events(EventType.WORKER_STOPPED)
+        assert stopped.payload["reason"] == STOP_BUDGET
+
+    async def test_keeps_going_until_the_signal_lands(self) -> None:
+        """A worker that stopped with no signal could leave a run nobody will ever finish."""
+        failures = [DatabaseUnavailableError("down")]
+
+        def flaky(state: MemoryState) -> MemoryEventLog:
+            class Flaky(MemoryEventLog):
+                async def append(self, draft: EventDraft) -> None:
+                    key = draft.dedupe_key or ""
+                    if key.startswith(BUDGET_REFUSED_KEY_PREFIX) and failures:
+                        raise failures.pop()
+                    await super().append(draft)
+
+            return Flaky(state)
+
+        rig = Rig(concurrency=1, events=flaky)
+        rig.model.errors = {"a": BudgetExhaustedError("cannot cover $1")}
+        await rig.seed("a")
+        assert await within(rig.worker.run()) == STOP_BUDGET
+        assert rig.model.calls == ["a", "a"]
+        assert len(rig.events(EventType.TASK_RETURNED)) == 1
+
+
 class TestOutcomeEvents:
     async def test_retries_return_the_task_and_the_last_buries_it(self) -> None:
         rig = Rig()
@@ -521,7 +592,7 @@ class TestOutcomeEvents:
         ]
         assert returned[0].payload["previous_worker"] == ME
         (dead,) = rig.events(EventType.TASK_DEAD)
-        assert dead.dedupe_key == f"task_dead:{_recon('a').id}:3"
+        assert dead.dedupe_key == f"task_dead:{_recon('a').id}", "a task dies once"
         assert "503" in str(dead.payload["reason"])
 
     @pytest.mark.parametrize(
@@ -739,6 +810,7 @@ class TestWorkerConfig:
             "grace_s": 0.0,
             "settle_timeout_s": 1.0,
             "loop": LOOP,
+            "stop_when_drained": True,
         }
         with pytest.raises(ValueError):  # noqa: PT011 - each message is its own field's
             WorkerConfig(**(fields | change))
@@ -782,7 +854,7 @@ class TestRoleResolver:
 
     def _resolve(self, payload: Any, kind: TaskType) -> Any:
         resolver = build_role_resolver(
-            entry=self.ENTRY, target=self.TARGET, tuning=WorkerTuning(chain_max_hops=4)
+            entry=self.ENTRY, target=self.TARGET, settings=_settings(worker_chain_max_hops=4)
         )
         draft = TaskDraft(id=task_id(RUN, kind, "x"), run_id=RUN, type=kind, payload=payload)
         return resolver(Task(**dict(draft), max_attempts=1))
@@ -813,25 +885,29 @@ class TestChainsFit:
     SCENARIO: Any = SimpleNamespace(name="s", planted_chains=(("a", "b", "c"),))
 
     def test_a_chain_that_fits_passes(self) -> None:
-        tuning = WorkerTuning(chain_max_hops=3, max_replay_calls_per_finding=2)
-        require_chains_fit(_settings(agent_step_limit=6), tuning, self.SCENARIO)
+        settings = _settings(
+            agent_step_limit=6, worker_chain_max_hops=3, worker_max_replay_calls_per_finding=2
+        )
+        require_chains_fit(settings, self.SCENARIO)
 
     def test_refuses_a_step_budget_shorter_than_the_longest_replay(self) -> None:
-        tuning = WorkerTuning(chain_max_hops=3, max_replay_calls_per_finding=2)
+        settings = _settings(
+            agent_step_limit=5, worker_chain_max_hops=3, worker_max_replay_calls_per_finding=2
+        )
         with pytest.raises(WiringError, match="PHALANX_AGENT_STEP_LIMIT=5"):
-            require_chains_fit(_settings(agent_step_limit=5), tuning, self.SCENARIO)
+            require_chains_fit(settings, self.SCENARIO)
 
     def test_refuses_a_search_that_cannot_reach_a_planted_chain(self) -> None:
-        tuning = WorkerTuning(chain_max_hops=2, max_replay_calls_per_finding=1)
+        settings = _settings(worker_chain_max_hops=2, worker_max_replay_calls_per_finding=1)
         with pytest.raises(WiringError, match="plants a chain of 3"):
-            require_chains_fit(_settings(), tuning, self.SCENARIO)
+            require_chains_fit(settings, self.SCENARIO)
 
     def test_the_defaults_fit(self) -> None:
-        require_chains_fit(_settings(), WorkerTuning(), self.SCENARIO)
+        require_chains_fit(_settings(), self.SCENARIO)
 
     def test_a_scenario_with_no_planted_chain_is_fine(self) -> None:
         empty: Any = SimpleNamespace(name="s", planted_chains=())
-        require_chains_fit(_settings(), WorkerTuning(), empty)
+        require_chains_fit(_settings(), empty)
 
 
 class TestCheckRun:
@@ -891,21 +967,33 @@ class TestCli:
         assert "api_key" not in help_text
 
 
-class TestWorkerTuning:
-    def test_reads_its_own_environment_prefix(self, monkeypatch: pytest.MonkeyPatch) -> None:
+class TestWorkerSettings:
+    def test_keeps_its_environment_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PHALANX_WORKER_GRACE_S", "12.5")
-        assert WorkerTuning().grace_s == 12.5
+        assert Settings().worker_grace_s == 12.5
 
-    def test_main_settings_tolerate_the_worker_prefix(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("PHALANX_WORKER_GRACE_S", "12.5")
-        assert Settings().lease_duration_s > 0
-
-    def test_refuses_an_infinite_grace(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PHALANX_WORKER_GRACE_S", "inf")
-        with pytest.raises(ValueError, match="grace_s"):
-            WorkerTuning()
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("PHALANX_WORKER_GRACE_S", "inf"),
+            ("PHALANX_WORKER_GRACE_S", "-1"),
+            ("PHALANX_WORKER_POLL_INTERVAL_S", "0"),
+            ("PHALANX_WORKER_POLL_JITTER_S", "-0.1"),
+            ("PHALANX_WORKER_SETTLE_TIMEOUT_S", "nan"),
+            ("PHALANX_WORKER_RETRY_DELAY_S", "-1"),
+            ("PHALANX_WORKER_MAX_FINDING_REPROMPTS", "-1"),
+            ("PHALANX_WORKER_MAX_COALESCE_ATTEMPTS", "0"),
+            ("PHALANX_WORKER_EVENT_STREAM_BATCH", "0"),
+            ("PHALANX_WORKER_AGENT_MAX_OUTPUT_TOKENS", "0"),
+            ("PHALANX_WORKER_JUDGE_MAX_OUTPUT_TOKENS", "0"),
+            ("PHALANX_WORKER_CHAIN_MAX_HOPS", "0"),
+            ("PHALANX_WORKER_MAX_REPLAY_CALLS_PER_FINDING", "0"),
+        ],
+    )
+    def test_refuses_nonsense(self, monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match=name.removeprefix("PHALANX_").lower()):
+            Settings()
 
 
 def test_worker_ids_differ_between_starts() -> None:

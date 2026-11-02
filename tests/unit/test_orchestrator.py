@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from phalanx.agents.roles import recon_draft
+from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
 from phalanx.core.chains import find_chains
 from phalanx.core.errors import DatabaseUnavailableError, NotFoundError, PermanentError
 from phalanx.core.ids import chain_id, finding_id, node_id, task_id, tool_call_fingerprint
@@ -50,23 +51,30 @@ from phalanx.core.types import (
     ToolCall,
     ToolName,
     Verdict,
+    WeaknessId,
     WorkerId,
 )
 from phalanx.events.memory import MemoryEventLog
-from phalanx.events.schema import RunFinished, RunStarted, TaskDead, parse_payload
+from phalanx.events.schema import (
+    BudgetUpdated,
+    RunFinished,
+    RunStarted,
+    TaskDead,
+    TaskReturned,
+    parse_payload,
+)
 from phalanx.evidence.memory import MemoryEvidenceStore
 from phalanx.graph.memory import MemoryGraphStore
 from phalanx.llm.budget import MemoryBudgetLedger
 from phalanx.llm.interface import Usage
 from phalanx.orchestrator.memory import MemoryRunStore
 from phalanx.orchestrator.orchestrator import (
-    RUN_FINISHED_KEY,
     Orchestrator,
     OrchestratorConfig,
     OrchestratorStores,
-    RunFacts,
     planted_chain_total,
 )
+from phalanx.orchestrator.postgres import RUN_FINISHED_KEY, RunFacts
 from phalanx.queue.interface import QueueStats
 from phalanx.queue.memory import MemoryTaskQueue
 from phalanx.sim.loader import load_scenario
@@ -128,6 +136,12 @@ def make_chain(findings: tuple[FindingId, ...], status: ChainStatus) -> Chain:
     return Chain(id=chain_id(RUN, hops), run_id=RUN, target=target, hops=hops, status=status)
 
 
+def make_validated(hop_findings: tuple[FindingId, ...], weaknesses: tuple[str, ...]) -> Chain:
+    return make_chain(hop_findings, ChainStatus.VALIDATED).model_copy(
+        update={"weaknesses": tuple(WeaknessId(name) for name in weaknesses)}
+    )
+
+
 def make_verdict(decision: Decision) -> Verdict:
     return Verdict(
         decision=decision,
@@ -169,6 +183,14 @@ class MemoryFacts(RunFacts):
             if event.run_id == run_id and event.dedupe_key == RUN_FINISHED_KEY:
                 return RunStatus(str(event.payload["status"]))
         return None
+
+    async def budget_refused(self, run_id: RunId) -> bool:
+        return any(
+            event.run_id == run_id
+            and event.dedupe_key is not None
+            and event.dedupe_key.startswith(BUDGET_REFUSED_KEY_PREFIX)
+            for event in self._state.events
+        )
 
 
 class Polls:
@@ -831,3 +853,121 @@ class TestFailures:
         good: dict[str, float | int] = {"poll_interval_s": 1.0, "max_task_attempts": 1}
         with pytest.raises(ValueError, match="must"):
             OrchestratorConfig(**{**good, **bad})  # type: ignore[arg-type]
+
+
+class TestBudgetMeter:
+    async def _meter(self, world: World) -> list[BudgetUpdated]:
+        events = await world.all_events(EventType.BUDGET_UPDATED)
+        return [BudgetUpdated.model_validate(event.payload) for event in events]
+
+    async def test_the_first_poll_reports_the_budget(self, world: World) -> None:
+        orchestrator = await world.seeded(Polls([world.complete_all, world.complete_all]))
+        await orchestrator.supervise(RUN)
+        assert await self._meter(world) == [
+            BudgetUpdated(budget_usd=BUDGET_USD, reserved_usd=0.0, spent_usd=0.0)
+        ]
+
+    async def test_each_change_is_reported_once_and_in_order(self, world: World) -> None:
+        polls = Polls([world.spend(1.0), world.complete_all, world.complete_all])
+        orchestrator = await world.seeded(polls)
+        await orchestrator.supervise(RUN)
+        assert [meter.spent_usd for meter in await self._meter(world)] == [0.0, 1.0]
+
+    async def test_a_new_instance_does_not_repeat_what_was_reported(self, world: World) -> None:
+        """No memory of the last value: the snapshot itself is the event's identity."""
+        polls = Polls([world.complete_one])
+        running = world.orchestrator(polls)
+        await running.seed_run(RUN, seed=SEED, budget_usd=BUDGET_USD)
+        task = asyncio.create_task(running.supervise(RUN))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        resumed = world.orchestrator(Polls([world.complete_all, world.complete_all]))
+        await resumed.supervise(RUN)
+        assert len(await self._meter(world)) == 1
+
+
+class TestChainsFound:
+    async def _finish_with(self, world: World, chains: tuple[Chain, ...]) -> RunFinished:
+        await world.seeded()
+        claimed = await world.claim()
+        stored = await world.evidence.put(RUN, EVIDENCE_TEXT)
+        findings = (make_finding(claimed.task.id, stored, "only"),)
+        commit = TaskCommit(lease=claimed.lease, findings=findings, chains=chains)
+        await world.uow.commit(commit, max_attempts=MAX_ATTEMPTS)
+        orchestrator = world.orchestrator(Polls([world.complete_all, world.complete_all]))
+        await orchestrator.supervise(RUN)
+        return await world.finished_payload()
+
+    async def test_two_orderings_of_one_weakness_set_count_once(self, world: World) -> None:
+        found = make_finding(recon_draft(RUN, "dmz").id, EvidenceId("e"), "only").id
+        chains = (
+            make_validated((found,), ("leak-token", "read-db")),
+            make_validated((found, found), ("read-db", "leak-token")),
+        )
+        assert (await self._finish_with(world, chains)).chains_found == 1
+
+    async def test_different_weakness_sets_count_separately(self, world: World) -> None:
+        found = make_finding(recon_draft(RUN, "dmz").id, EvidenceId("e"), "only").id
+        chains = (
+            make_validated((found,), ("leak-token", "read-db")),
+            make_validated((found, found), ("leak-token",)),
+        )
+        assert (await self._finish_with(world, chains)).chains_found == 2
+
+
+async def _idle() -> None:
+    await asyncio.sleep(0)
+
+
+class TestDeadLettersMidRun:
+    async def test_a_poll_reports_a_task_buried_inside_claim(self, world: World) -> None:
+        """Nobody but the orchestrator knows: the claim that buried it simply returned nothing."""
+        seen: list[int] = []
+
+        async def look() -> None:
+            seen.append(len(await world.all_events(EventType.TASK_DEAD)))
+            assert not await world.all_events(EventType.RUN_FINISHED)
+            await world.complete_all()
+
+        orchestrator = await world.seeded(Polls([world.bury_one, look, world.complete_all]))
+        await orchestrator.supervise(RUN)
+        assert seen == [1]
+
+    async def test_a_dead_task_is_reported_once_however_many_polls(self, world: World) -> None:
+        polls = Polls([world.bury_one, _idle, _idle, world.complete_all, world.complete_all])
+        orchestrator = await world.seeded(polls)
+        await orchestrator.supervise(RUN)
+        (dead,) = await world.all_events(EventType.TASK_DEAD)
+        assert dead.dedupe_key == f"task_dead:{dead.payload['task_id']}"
+
+
+class TestBudgetRefusalSignal:
+    async def _refuse(self, world: World) -> None:
+        claimed = await world.claim()
+        await world.queue.release(claimed.lease)
+        payload = TaskReturned(task_id=claimed.task.id, reason="BudgetExhaustedError: no")
+        await world.events.append(
+            EventDraft(
+                run_id=RUN,
+                type=EventType.TASK_RETURNED,
+                payload=payload.model_dump(mode="json"),
+                dedupe_key=f"{BUDGET_REFUSED_KEY_PREFIX}{claimed.task.id}:1",
+            )
+        )
+
+    async def test_the_signal_ends_the_run_and_leaves_the_task(self, world: World) -> None:
+        orchestrator = await world.seeded(Polls([lambda: self._refuse(world)]))
+        assert await orchestrator.supervise(RUN) is RunStatus.BUDGET_EXHAUSTED
+        assert (await world.finished_payload()).status is RunStatus.BUDGET_EXHAUSTED
+        assert (await world.queue.stats(RUN)).pending == 1
+        assert await world.queue.dead_letters(RUN) == ()
+
+    async def test_an_ordinary_return_is_not_the_signal(self, world: World) -> None:
+        async def give_back() -> None:
+            await world.queue.release((await world.claim()).lease)
+
+        polls = Polls([give_back, world.complete_all, world.complete_all])
+        orchestrator = await world.seeded(polls)
+        assert await orchestrator.supervise(RUN) is RunStatus.COMPLETED

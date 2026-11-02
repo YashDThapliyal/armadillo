@@ -9,11 +9,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import Field, PositiveInt, SecretStr, ValidationError, model_validator
+from pydantic import (
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # allow_inf_nan=False matters: an "inf" timeout or budget would silently remove the limit.
 Seconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+SecondsOrZero = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Dollars = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
@@ -50,6 +58,24 @@ class Settings(BaseSettings):
     agent_step_limit: PositiveInt = 20
     max_concurrent_agents: PositiveInt = 100
     run_budget_usd: Dollars = 5.0
+
+    # Worker processes. ``worker_chain_max_hops`` counts findings, and a finding is one hop per
+    # replay call, so ``worker_max_replay_calls_per_finding`` sizes the step budget.
+    worker_grace_s: SecondsOrZero = 25.0
+    worker_poll_interval_s: Seconds = 0.5
+    worker_poll_jitter_s: SecondsOrZero = 0.25
+    worker_settle_timeout_s: Seconds = 5.0
+    worker_retry_delay_s: SecondsOrZero = 5.0
+    worker_max_finding_reprompts: NonNegativeInt = 2
+    worker_max_coalesce_attempts: PositiveInt = 3
+    worker_event_stream_batch: PositiveInt = 100
+    worker_agent_max_output_tokens: PositiveInt = 4096
+    worker_judge_max_output_tokens: PositiveInt = 1024
+    worker_chain_max_hops: PositiveInt = 6
+    worker_max_replay_calls_per_finding: PositiveInt = 3
+    worker_routing_path: Path = Path("config/routing.yaml")
+    # Off under an orchestrator, which adds the final chain search once the queue has drained.
+    worker_stop_when_drained: bool = False
 
     # Model calls. Keys are unprefixed because that is what the provider SDKs and users expect.
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")

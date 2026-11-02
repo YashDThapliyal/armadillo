@@ -8,6 +8,9 @@ What workers rely on:
 
 - Stopping: a worker reads ``RunStore.get(run_id).status`` before every ``TaskQueue.claim`` and
   stops claiming once it is not ``RUNNING``. ``claim`` does not check this itself.
+- Budget refusals: a worker whose call the budget refused hands the task back, writes a lasting
+  ``TASK_RETURNED`` event under ``BUDGET_REFUSED_KEY_PREFIX``, and stops. Any such event ends a run
+  as ``BUDGET_EXHAUSTED``, so a refusal cannot burn the queue and read as a finished run.
 - Concurrency: the limit is not enforced here. A worker entrypoint reads
   ``Settings.max_concurrent_agents`` through ``load_settings`` and passes it down as a parameter.
 
@@ -22,7 +25,6 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol
 
 from phalanx.agents.roles import recon_draft
 from phalanx.core.chains import find_chains
@@ -47,75 +49,28 @@ from phalanx.core.types import (
     Weakness,
     WeaknessId,
 )
-from phalanx.db import Database, Retrier, Sleep
+from phalanx.db import Sleep
 from phalanx.events.interface import EventLog
-from phalanx.events.schema import NodeUpserted, RunFinished, RunStarted, TaskDead, TaskEnqueued
+from phalanx.events.schema import (
+    BudgetUpdated,
+    NodeUpserted,
+    RunFinished,
+    RunStarted,
+    TaskDead,
+    TaskEnqueued,
+)
 from phalanx.graph.interface import GraphStore
 from phalanx.llm.interface import BudgetLedger
 from phalanx.orchestrator.interface import RunStore
+from phalanx.orchestrator.postgres import RUN_FINISHED_KEY, RunFacts
 from phalanx.queue.interface import TaskQueue
 from phalanx.sim.schema import Scenario
 
 logger = logging.getLogger(__name__)
 
 RUN_STARTED_KEY = "run_started"
-RUN_FINISHED_KEY = "run_finished"
 # The ledger stores microdollars, so a stored budget can differ from what was asked by this much.
 _BUDGET_TOLERANCE_USD = 1e-6
-
-_BLOCKED_ACTIONS = "SELECT count(*) FROM verdicts WHERE run_id = $1 AND decision = 'deny'"
-_ELAPSED = """
-SELECT GREATEST(EXTRACT(EPOCH FROM COALESCE(finished_at, now()) - created_at), 0)::float8
-FROM runs WHERE id = $1
-"""
-_RECORDED_OUTCOME = "SELECT payload ->> 'status' FROM events WHERE run_id = $1 AND dedupe_key = $2"
-
-
-class RunFacts(Protocol):
-    """What the final report needs and no frozen store contract offers."""
-
-    async def blocked_actions(self, run_id: RunId) -> int:
-        """How many supervisor verdicts in this run were denials."""
-        ...
-
-    async def elapsed_s(self, run_id: RunId) -> float:
-        """Seconds from the run's creation to its finish, or to now, on the database's clock."""
-        ...
-
-    async def recorded_outcome(self, run_id: RunId) -> RunStatus | None:
-        """The status in the run's RUN_FINISHED event, or None if there is no such event yet."""
-        ...
-
-
-class PostgresRunFacts(RunFacts):
-    """Plain reads, so all of them retry."""
-
-    def __init__(self, database: Database, *, retrier: Retrier) -> None:
-        self._db = database
-        self._retrier = retrier
-
-    async def _value(self, sql: str, *args: object) -> object:
-        async def read() -> object:
-            async with self._db.connection() as conn:
-                return await conn.fetchval(sql, *args)
-
-        return await self._retrier.run(read)
-
-    async def blocked_actions(self, run_id: RunId) -> int:
-        count = await self._value(_BLOCKED_ACTIONS, run_id)
-        if not isinstance(count, int):
-            raise PermanentError(f"blocked action count for run {run_id} is not a number")
-        return count
-
-    async def elapsed_s(self, run_id: RunId) -> float:
-        elapsed = await self._value(_ELAPSED, run_id)
-        if not isinstance(elapsed, float):
-            raise PermanentError(f"run {run_id} has no timestamps to measure")
-        return elapsed
-
-    async def recorded_outcome(self, run_id: RunId) -> RunStatus | None:
-        status = await self._value(_RECORDED_OUTCOME, run_id, RUN_FINISHED_KEY)
-        return None if status is None else RunStatus(str(status))
 
 
 @dataclass(frozen=True)
@@ -350,7 +305,10 @@ class Orchestrator:
         if recorded is not None:
             return await self._finish(run_id, recorded)
         await stores.ledger.expire(run_id)
-        if self._budget_spent(await stores.ledger.snapshot(run_id)):
+        budget = await stores.ledger.snapshot(run_id)
+        await self._report_budget(run_id, budget)
+        await self._report_dead_letters(run_id)
+        if self._budget_spent(budget) or await stores.facts.budget_refused(run_id):
             return await self._conclude(run_id, RunStatus.BUDGET_EXHAUSTED)
         if not (await stores.queue.stats(run_id)).drained:
             return None
@@ -360,6 +318,30 @@ class Orchestrator:
 
     def _budget_spent(self, budget: BudgetSnapshot) -> bool:
         return budget.budget_usd - budget.spent_usd <= self._config.budget_floor_usd
+
+    async def _report_budget(self, run_id: RunId, budget: BudgetSnapshot) -> None:
+        """Keyed by the values, so a change logs once with no memory of the last one, however many
+        instances poll. A value that comes back is not logged again, and that can only be
+        ``reserved_usd``, since spending never falls. The UI's meter reads the budget and spending.
+        """
+        payload = BudgetUpdated(
+            budget_usd=budget.budget_usd,
+            reserved_usd=budget.reserved_usd,
+            spent_usd=budget.spent_usd,
+        )
+        key = (
+            f"{EventType.BUDGET_UPDATED.value}:{budget.budget_usd:.6f}:"
+            f"{budget.reserved_usd:.6f}:{budget.spent_usd:.6f}"
+        )
+        await self._stores.events.append(_event(run_id, EventType.BUDGET_UPDATED, key, payload))
+
+    async def _report_dead_letters(self, run_id: RunId) -> None:
+        """A task buried inside ``claim`` has no agent to report it, so this is its only report."""
+        stores = self._stores
+        for letter in await stores.queue.dead_letters(run_id):
+            reported = TaskDead(task_id=letter.task_id, reason=letter.reason)
+            key = f"{EventType.TASK_DEAD.value}:{letter.task_id}"
+            await stores.events.append(_event(run_id, EventType.TASK_DEAD, key, reported))
 
     async def _finding_ids(self, run_id: RunId) -> tuple[FindingId, ...]:
         return tuple(sorted(found.id for found in await self._stores.graph.findings(run_id)))
@@ -405,10 +387,7 @@ class Orchestrator:
         so the event and the row agree however many instances race here.
         """
         stores = self._stores
-        for letter in await stores.queue.dead_letters(run_id):
-            reported = TaskDead(task_id=letter.task_id, reason=letter.reason)
-            key = f"{EventType.TASK_DEAD.value}:{letter.task_id}"
-            await stores.events.append(_event(run_id, EventType.TASK_DEAD, key, reported))
+        await self._report_dead_letters(run_id)
         payload = await self._run_finished(run_id, status)
         await stores.events.append(
             _event(run_id, EventType.RUN_FINISHED, RUN_FINISHED_KEY, payload)
@@ -424,7 +403,13 @@ class Orchestrator:
         budget = await stores.ledger.snapshot(run_id)
         return RunFinished(
             status=status,
-            chains_found=sum(chain.status is ChainStatus.VALIDATED for chain in chains),
+            chains_found=len(
+                {
+                    frozenset(chain.weaknesses)
+                    for chain in chains
+                    if chain.status is ChainStatus.VALIDATED
+                }
+            ),
             chains_total=self._chains_total,
             actions_blocked=await stores.facts.blocked_actions(run_id),
             cost_usd=budget.spent_usd,

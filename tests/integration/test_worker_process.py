@@ -204,6 +204,7 @@ class Rig:
                     BARRIER_ENV: str(self.directory),
                     "PHALANX_WORKER_POLL_INTERVAL_S": "0.02",
                     "PHALANX_WORKER_POLL_JITTER_S": "0.01",
+                    "PHALANX_WORKER_STOP_WHEN_DRAINED": "true",  # no orchestrator in these tests
                 }
                 | dict(env or {}),
                 stdout=out,

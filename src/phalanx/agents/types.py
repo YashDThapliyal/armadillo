@@ -30,6 +30,9 @@ from phalanx.core.types import (
 from phalanx.llm.interface import ModelRole
 
 MAX_RATIONALE_CHARS = 500
+# Workers and the orchestrator share only Postgres, so the signal that a run's budget refused a call
+# is a durable event. A dedupe key, not its text, marks it: a model's words cannot reach a key.
+BUDGET_REFUSED_KEY_PREFIX = "budget_refused:"
 
 
 class AgentStep(Frozen):
@@ -127,6 +130,8 @@ class OutcomeStatus(StrEnum):
     RETRY = "retry"
     DEAD_LETTERED = "dead_lettered"
     REFUSED = "refused"
+    # The run's budget cannot cover this task's next call. Handed back with its attempt refunded.
+    BUDGET_EXHAUSTED = "budget_exhausted"
 
 
 class TaskOutcome(Frozen):

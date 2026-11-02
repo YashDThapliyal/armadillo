@@ -53,6 +53,19 @@ function bump(state, key) {
   return { ...state, counts: { ...state.counts, [key]: state.counts[key] + 1 } };
 }
 
+// A run holds one pending chain search, and one announced while another is pending never gets a
+// row. A search being claimed covers whatever was announced before it. If one of these really was
+// queued, its own claim sets it right.
+function foldQueuedSearches(state) {
+  const tasks = Object.fromEntries(
+    Object.entries(state.tasks).map(([id, t]) => [
+      id,
+      t.type === "chain_search" && t.status === "queued" ? { ...t, status: "coalesced" } : t,
+    ]),
+  );
+  return { ...state, tasks };
+}
+
 // Each handler takes (state, payload, event) and returns a new state.
 const HANDLERS = {
   run_started(s, p, e) {
@@ -92,11 +105,16 @@ const HANDLERS = {
     return withFeed(s, e, "chaos", "CHAOS", `Chaos injected: ${p.kind} -> ${p.target}`);
   },
   task_enqueued(s, p, e) {
+    // An ID the queue already holds is a no-op there, whatever its state, and the event is written
+    // before the commit learns that. So a known task keeps its state: a later search proposing a
+    // decided chain announces its finished validation again, and a claim can log first.
+    if (s.tasks[p.task_id]) return setTask(s, p.task_id, { type: p.task_type, subject: p.subject });
     const next = setTask(s, p.task_id, { type: p.task_type, subject: p.subject, status: "queued", worker: null });
     return withFeed(next, e, "task", "QUEUE", `${p.task_type} queued${p.subject ? `: ${p.subject}` : ""}`);
   },
   task_claimed(s, p, e) {
-    const next = setTask(s, p.task_id, { type: p.task_type, status: "inflight", worker: p.worker_id, attempt: p.attempt });
+    const settled = p.task_type === "chain_search" ? foldQueuedSearches(s) : s;
+    const next = setTask(settled, p.task_id, { type: p.task_type, status: "inflight", worker: p.worker_id, attempt: p.attempt });
     const retry = p.attempt > 1 ? ` (attempt ${p.attempt}, lease v${p.lease_version})` : "";
     return withFeed(next, e, "task", "CLAIM", `${p.worker_id} claimed ${p.task_type} ${shortId(p.task_id)}${retry}`);
   },
@@ -160,7 +178,10 @@ const HANDLERS = {
     return withFeed(next, e, "finding", "FINDING", `${p.kind}: ${p.title}`, { evidenceId: p.evidence_ids[0] });
   },
   chain_proposed(s, p, e) {
-    const chain = { id: p.chain_id, status: "proposed", hops: p.hops, weaknesses: [], reason: null };
+    // Every later search proposes the chain again, and a chain's first decision is final.
+    const prior = s.chains[p.chain_id];
+    const decided = prior && prior.status !== "proposed";
+    const chain = decided ? prior : { id: p.chain_id, status: "proposed", hops: p.hops, weaknesses: [], reason: null };
     const next = { ...s, chains: { ...s.chains, [p.chain_id]: chain } };
     return withFeed(next, e, "chain", "CHAIN", `Chain ${shortId(p.chain_id)} proposed (${p.hops.length} hops)`);
   },
@@ -215,7 +236,7 @@ export function counters(state) {
     activeAgents: Object.values(state.workers).filter((w) => w.running).length,
     queued: tasks.filter((t) => t.status === "queued").length,
     inFlight: tasks.filter((t) => t.status === "inflight").length,
-    chainsFound: validatedChains(state).length,
+    chainsFound: distinctChainsFound(state),
     chainsTotal: state.chainsTotal,
     blocked: state.counts.blocked,
     spentUsd: state.spentUsd,
@@ -225,6 +246,12 @@ export function counters(state) {
 
 export function validatedChains(state) {
   return Object.values(state.chains).filter((c) => c.status === "validated");
+}
+
+// Two orderings of one set of weaknesses are one chain, as RUN_FINISHED counts them.
+function distinctChainsFound(state) {
+  const sets = validatedChains(state).map((c) => JSON.stringify([...c.weaknesses].sort()));
+  return new Set(sets).size;
 }
 
 // Evidence ids that back a node: its findings, plus any tool run aimed at its host.
@@ -301,7 +328,7 @@ export function reportStats(state) {
     durationS: f ? f.duration_s : null,
     costUsd: state.spentUsd,
     budgetUsd: state.budgetUsd,
-    chainsFound: f ? f.chains_found : validatedChains(state).length,
+    chainsFound: f ? f.chains_found : distinctChainsFound(state),
     chainsTotal: state.chainsTotal,
     blocked: f ? f.actions_blocked : state.counts.blocked,
     toolCalls: state.counts.toolCalls,

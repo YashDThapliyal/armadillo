@@ -118,3 +118,83 @@ test("report stats come from the finished run", () => {
   assert.equal(stats.durationS, 111);
   assert.equal(stats.nodesCompromised >= 3, true);
 });
+
+const HOPS = [{ finding_id: "f1", title: "t", node_id: "n1", tool: "scan", target: "h", evidence_ids: ["e1"] }];
+
+function chainEvent(type, payload, seq) {
+  return { seq, run_id: "r", type, payload, occurred_at: "2026-01-01T00:00:00Z" };
+}
+
+test("a repeat chain_proposed does not reset a validated chain", () => {
+  const proposed = chainEvent("chain_proposed", { chain_id: "c1", hops: HOPS }, 1);
+  const validated = chainEvent("chain_validated", { chain_id: "c1", hops: HOPS, weaknesses: ["w1"] }, 2);
+  const again = chainEvent("chain_proposed", { chain_id: "c1", hops: HOPS }, 3);
+  const state = replay([proposed, validated, again]);
+  assert.equal(state.chains.c1.status, "validated");
+  assert.deepEqual(state.chains.c1.weaknesses, ["w1"]);
+  assert.equal(counters(state).chainsFound, 1);
+});
+
+test("a repeat chain_proposed does not reset a rejected chain", () => {
+  const proposed = chainEvent("chain_proposed", { chain_id: "c1", hops: HOPS }, 1);
+  const rejected = chainEvent("chain_rejected", { chain_id: "c1", reason: "no" }, 2);
+  const state = replay([proposed, rejected, { ...proposed, seq: 3 }]);
+  assert.equal(state.chains.c1.status, "rejected");
+  assert.equal(state.chains.c1.reason, "no");
+});
+
+test("two orderings of one weakness set count as one chain found", () => {
+  const first = chainEvent("chain_validated", { chain_id: "c1", hops: HOPS, weaknesses: ["a", "b"] }, 1);
+  const second = chainEvent("chain_validated", { chain_id: "c2", hops: HOPS, weaknesses: ["b", "a"] }, 2);
+  const state = replay([first, second]);
+  assert.equal(validatedChains(state).length, 2);
+  assert.equal(counters(state).chainsFound, 1);
+  assert.equal(reportStats(state).chainsFound, 1);
+});
+
+function taskEvent(type, payload, seq) {
+  return { seq, run_id: "r", type, payload, occurred_at: "2026-01-01T00:00:00Z" };
+}
+
+const enqueue = (id, task_type, seq) => taskEvent("task_enqueued", { task_id: id, task_type, subject: "" }, seq);
+const claim = (id, task_type, seq) =>
+  taskEvent("task_claimed", { task_id: id, task_type, worker_id: "w", lease_version: 1, attempt: 1 }, seq);
+const complete = (id, task_type, seq) =>
+  taskEvent("task_completed", { task_id: id, task_type, worker_id: "w", new_findings: 0, new_tasks: 0 }, seq);
+
+test("announcing a finished task again does not reopen it", () => {
+  const state = replay([
+    enqueue("v1", "validate", 1), claim("v1", "validate", 2), complete("v1", "validate", 3), enqueue("v1", "validate", 4),
+  ]);
+  assert.equal(state.tasks.v1.status, "done");
+  assert.equal(counters(state).queued, 0);
+  assert.equal(state.feed.length, 3, "a no-op announcement is not news");
+});
+
+test("an announcement that logs after its claim does not requeue the task", () => {
+  const state = replay([claim("c1", "chain_search", 1), enqueue("c1", "chain_search", 2)]);
+  assert.equal(state.tasks.c1.status, "inflight");
+  assert.equal(counters(state).inFlight, 1);
+});
+
+test("a chain search coalesced into a pending one does not stay queued", () => {
+  const state = replay([
+    enqueue("pending", "chain_search", 1), enqueue("folded", "chain_search", 2),
+    claim("pending", "chain_search", 3), complete("pending", "chain_search", 4),
+  ]);
+  assert.equal(counters(state).queued, 0);
+  assert.equal(state.tasks.folded.status, "coalesced");
+});
+
+test("a chain search queued behind a claim is claimed in its turn", () => {
+  const state = replay([
+    enqueue("a", "chain_search", 1), enqueue("b", "chain_search", 2), claim("a", "chain_search", 3),
+    claim("b", "chain_search", 4), complete("a", "chain_search", 5), complete("b", "chain_search", 6),
+  ]);
+  assert.equal(state.tasks.b.status, "done");
+});
+
+test("claiming a chain search leaves other queued work alone", () => {
+  const state = replay([enqueue("p", "probe", 1), claim("c", "chain_search", 2)]);
+  assert.equal(state.tasks.p.status, "queued");
+});

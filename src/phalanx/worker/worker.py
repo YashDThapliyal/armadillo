@@ -18,6 +18,11 @@ blocks the action. Blocking is safe because nothing has happened yet. An event h
 state that is already durable in the tasks table. Failing on it would turn a logging outage into a
 queue outage and leave a claimed task unworked, while the record it would have added can still be
 read from the table. So this event failure is logged and work continues.
+
+A budget refusal stops this worker's claiming, since every further task would be refused too, and
+the signal it writes is how the orchestrator learns to finish the run. Without the signal nobody
+would ever finish it, so the worker stops only once the signal has landed. Until then it keeps
+claiming: a refused task costs nothing, and the next refusal tries the signal again.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from phalanx.agents.loop import MAX_REASON_CHARS, AgentDeps, LoopConfig, run_task
-from phalanx.agents.types import OutcomeStatus, Role, TaskOutcome
+from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX, OutcomeStatus, Role, TaskOutcome
 from phalanx.core.errors import LeaseLostError, PermanentError, PhalanxError, TransientError
 from phalanx.core.types import (
     ClaimedTask,
@@ -58,6 +63,7 @@ type Sleep = Callable[[float], Awaitable[None]]
 
 STOP_SHUTDOWN = "shutdown"
 STOP_DRAINED = "queue_drained"
+STOP_BUDGET = "budget_exhausted"
 STOP_CLAIM_FAILED = "claim_failed"
 STOP_ABORTED = "aborted"
 STOP_RUN_PREFIX = "run_"
@@ -70,7 +76,11 @@ class AgentCrashError(PermanentError):
 
 @dataclass(frozen=True)
 class WorkerConfig:
-    """``settle_timeout_s`` bounds each report to the queue or event log made outside an attempt."""
+    """``settle_timeout_s`` bounds each report to the queue or event log made outside an attempt.
+
+    ``stop_when_drained`` is for a queue nobody else adds to. An orchestrator needs it off: a
+    drained queue is when the orchestrator enqueues the final chain search, which needs a worker.
+    """
 
     run_id: RunId
     worker_id: WorkerId
@@ -80,6 +90,7 @@ class WorkerConfig:
     grace_s: float
     settle_timeout_s: float
     loop: LoopConfig
+    stop_when_drained: bool
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -169,8 +180,21 @@ def _handback_event(claimed: ClaimedTask, status: TaskStatus, reason: str) -> Ev
 
 
 def _dead_event(claimed: ClaimedTask, reason: str) -> EventDraft:
-    payload = TaskDead(task_id=claimed.lease.task_id, reason=reason)
-    return _task_event(claimed, EventType.TASK_DEAD, payload)
+    """Keyed by task alone, as the orchestrator keys it: a task dies once, whoever reports it."""
+    task = claimed.lease.task_id
+    payload = TaskDead(task_id=task, reason=reason)
+    return _task_event(claimed, EventType.TASK_DEAD, payload).model_copy(
+        update={"dedupe_key": f"{EventType.TASK_DEAD.value}:{task}"}
+    )
+
+
+def _budget_refused_event(claimed: ClaimedTask, reason: str) -> EventDraft:
+    """The task did go back, so a viewer sees a return. The key is what makes it the signal."""
+    lease = claimed.lease
+    payload = TaskReturned(task_id=lease.task_id, reason=reason, previous_worker=lease.worker_id)
+    return _task_event(claimed, EventType.TASK_RETURNED, payload).model_copy(
+        update={"dedupe_key": f"{BUDGET_REFUSED_KEY_PREFIX}{lease.task_id}:{lease.lease_version}"}
+    )
 
 
 def _claimed_event(claimed: ClaimedTask) -> EventDraft:
@@ -206,6 +230,7 @@ class Worker:
         self._stop = asyncio.Event()
         self._force = asyncio.Event()
         self._slot_changed = asyncio.Event()
+        self._budget_refused = asyncio.Event()
 
     def shutdown(self) -> None:
         """Begin stopping, or if already stopping, end the grace period. Safe from a signal."""
@@ -295,9 +320,11 @@ class Worker:
         """A claim, a reason to stop, or None to poll again.
 
         None from ``claim`` does not mean no work: every eligible row may be locked by another
-        claimer, or a lease may not have expired yet. Only ``drained`` means nothing can come, since
-        a commit writes follow-ups with the completion that would have made the queue drained.
+        claimer, or a lease may not have expired yet. Only ``drained`` means no agent can add more,
+        since a commit writes follow-ups with the completion that would have made the queue drained.
         """
+        if self._budget_refused.is_set():
+            return _Stop(STOP_BUDGET)
         run = await self._deps.runs.get(self._config.run_id)
         if run.status is not RunStatus.RUNNING:
             return _Stop(f"{STOP_RUN_PREFIX}{run.status.value}")
@@ -308,7 +335,7 @@ class Worker:
         if claimed is not None:
             return claimed
         stats = await queue.stats(self._config.run_id)
-        return _Stop(STOP_DRAINED) if stats.drained else None
+        return _Stop(STOP_DRAINED) if stats.drained and self._config.stop_when_drained else None
 
     async def _slot_free(self) -> None:
         while len(self._agents) >= self._config.concurrency and not self._stop.is_set():
@@ -375,6 +402,13 @@ class Worker:
                 await self._emit(_dead_event(claimed, reason))
             case OutcomeStatus.RETRY | OutcomeStatus.LEASE_LOST:
                 await self._report_handback(claimed, reason)
+            case OutcomeStatus.BUDGET_EXHAUSTED:
+                await self._signal_budget_refused(claimed, reason)
+
+    async def _signal_budget_refused(self, claimed: ClaimedTask, reason: str) -> None:
+        async with self._contained(f"signalling budget refusal on {claimed.lease.task_id}"):
+            await self._deps.events.append(_budget_refused_event(claimed, reason))
+            self._budget_refused.set()
 
     def _log_crash(self, claimed: ClaimedTask) -> None:
         lease = claimed.lease

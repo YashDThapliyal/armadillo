@@ -24,13 +24,8 @@ from phalanx.db import Database, Retrier, open_database
 from phalanx.events.postgres import PostgresEventLog
 from phalanx.graph.postgres import PostgresGraphStore
 from phalanx.llm.budget import PostgresBudgetLedger
-from phalanx.orchestrator.orchestrator import (
-    Orchestrator,
-    OrchestratorConfig,
-    OrchestratorStores,
-    PostgresRunFacts,
-)
-from phalanx.orchestrator.postgres import PostgresRunStore
+from phalanx.orchestrator.orchestrator import Orchestrator, OrchestratorConfig, OrchestratorStores
+from phalanx.orchestrator.postgres import PostgresRunFacts, PostgresRunStore
 from phalanx.queue.postgres import PostgresTaskQueue
 from phalanx.sim.loader import load_scenario
 
