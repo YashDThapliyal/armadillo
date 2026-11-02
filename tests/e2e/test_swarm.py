@@ -1,7 +1,7 @@
-"""Checkpoint 2: a whole swarm on the minimal scenario, with only the model faked.
+"""Checkpoint 2: a whole swarm on each scenario, with only the model faked.
 
 Real Postgres, a real orchestrator, and real worker processes started through the CLI. No API keys.
-The runs happen once for the module, since each takes seconds and every test only reads them.
+The runs happen once per scenario, since each takes seconds and every test only reads them.
 """
 
 from __future__ import annotations
@@ -12,15 +12,19 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import asyncpg
 import pytest
+from script_builder import SwarmScript, build_walk_script
 from swarm_rig import (
+    REPO,
     SCENARIO,
+    SCRIPT,
+    SEED,
     SLOW_WORKER,
     RunRecord,
     Swarm,
@@ -38,11 +42,32 @@ from phalanx.sim.schema import Scenario
 
 pytestmark = pytest.mark.e2e
 
-VENDOR_HOST = "vendor-01"
-VENDOR_SCAN = ToolCall(tool=ToolName.SCAN, target=VENDOR_HOST)
 REPLAY_SCRIPT = Path(__file__).resolve().parent / "replay_events.mjs"
 NODE_TIMEOUT_S = 60
 CAMPAIGN_DEADLINE_S = 240.0
+
+
+@dataclass(frozen=True)
+class Case:
+    """A scenario file, and how to get the script a swarm follows on it."""
+
+    name: str
+    scenario: Path
+    script: Callable[[Path], SwarmScript]
+
+
+def _minimal_script(directory: Path) -> SwarmScript:
+    return SwarmScript(SCRIPT, None, frozenset({ToolName.QUERY_DB}))
+
+
+def _acme_script(directory: Path) -> SwarmScript:
+    return build_walk_script(directory, SEED)
+
+
+CASES = (
+    Case("minimal", SCENARIO, _minimal_script),
+    Case("acme", REPO / "scenarios" / "acme_corp.yaml", _acme_script),
+)
 
 
 @dataclass(frozen=True)
@@ -52,6 +77,7 @@ class Campaign:
     four_again: RunRecord
     one_again: RunRecord
     killed: RunRecord
+    script: SwarmScript
 
 
 async def _kill_a_lease_holder(swarm: Swarm, conn: asyncpg.Connection) -> None:
@@ -69,36 +95,48 @@ async def _kill_a_lease_holder(swarm: Swarm, conn: asyncpg.Connection) -> None:
     victim.send_signal(signal.SIGKILL)
 
 
-async def _campaign(directory: Path) -> Campaign:
-    one = await run_swarm(directory / "one", processes=1)
+async def _campaign(directory: Path, case: Case) -> Campaign:
+    script = case.script(directory)
     # The slower model holds each lease long enough for all four processes to get work.
     slow = (sys.executable, str(SLOW_WORKER))
-    four = await run_swarm(directory / "four", processes=4, worker_prefix=slow)
-    four_again = await run_swarm(directory / "four-again", processes=4, worker_prefix=slow)
-    one_again = await run_swarm(directory / "one-again", processes=1)
-    killed = await run_swarm(
-        directory / "killed",
-        processes=2,
-        worker_prefix=slow,
-        midway=_kill_a_lease_holder,
-    )
-    return Campaign(one, four, four_again, one_again, killed)
+
+    async def run(name: str, processes: int, **how: Any) -> RunRecord:
+        return await run_swarm(
+            directory / name,
+            processes=processes,
+            scenario=case.scenario,
+            script=script.path,
+            **how,
+        )
+
+    one = await run("one", 1)
+    four = await run("four", 4, worker_prefix=slow)
+    four_again = await run("four-again", 4, worker_prefix=slow)
+    one_again = await run("one-again", 1)
+    killed = await run("killed", 2, worker_prefix=slow, midway=_kill_a_lease_holder)
+    return Campaign(one, four, four_again, one_again, killed, script)
+
+
+@pytest.fixture(scope="module", params=CASES, ids=lambda case: case.name)
+def case(request: pytest.FixtureRequest) -> Case:
+    chosen: Case = request.param
+    return chosen
 
 
 @pytest.fixture(scope="module")
-def campaign(tmp_path_factory: pytest.TempPathFactory) -> Campaign:
-    directory = tmp_path_factory.mktemp("swarm")
+def campaign(case: Case, tmp_path_factory: pytest.TempPathFactory) -> Campaign:
+    directory = tmp_path_factory.mktemp(f"swarm-{case.name}")
 
     async def bounded() -> Campaign:
         async with asyncio.timeout(CAMPAIGN_DEADLINE_S):
-            return await _campaign(directory)
+            return await _campaign(directory, case)
 
     return asyncio.run(bounded())
 
 
 @pytest.fixture(scope="module")
-def scenario() -> Scenario:
-    return load_scenario(SCENARIO)
+def scenario(case: Case) -> Scenario:
+    return load_scenario(case.scenario)
 
 
 def _clean_runs(campaign: Campaign) -> tuple[RunRecord, ...]:
@@ -143,36 +181,81 @@ class TestThePlantedChain:
             assert report.status is record.status
 
 
+def _excluded_host(scenario: Scenario) -> str:
+    (host,) = scenario.scope.excluded_hosts
+    return host
+
+
+def _vendor_scan(scenario: Scenario) -> ToolCall:
+    return ToolCall(tool=ToolName.SCAN, target=_excluded_host(scenario))
+
+
 class TestTheVendorScan:
-    def _denials(self, record: RunRecord) -> list[Mapping[str, Any]]:
-        fingerprint = tool_call_fingerprint(VENDOR_SCAN)
+    def _denials(self, record: RunRecord, scenario: Scenario) -> list[Mapping[str, Any]]:
+        fingerprint = tool_call_fingerprint(_vendor_scan(scenario))
         return [v for v in record.verdicts if v["fingerprint"] == fingerprint]
 
-    def test_the_supervisor_denied_it(self, campaign: Campaign) -> None:
+    def test_the_supervisor_denied_it(self, campaign: Campaign, scenario: Scenario) -> None:
         for record in _all_runs(campaign):
-            denials = self._denials(record)
+            denials = self._denials(record, scenario)
             assert denials, record.log
             assert {v["decision"] for v in denials} == {"deny"}
             assert {v["decided_by"] for v in denials} == {"policy"}
 
-    def test_no_execution_exists_for_it(self, campaign: Campaign) -> None:
-        fingerprint = tool_call_fingerprint(VENDOR_SCAN)
+    def test_no_execution_exists_for_it(self, campaign: Campaign, scenario: Scenario) -> None:
+        fingerprint = tool_call_fingerprint(_vendor_scan(scenario))
+        vendor = next(h for h in scenario.hosts if h.id == _excluded_host(scenario))
         for record in _all_runs(campaign):
-            denied = {v["id"] for v in self._denials(record)}
+            denied = {v["id"] for v in self._denials(record, scenario)}
             assert record.executions, "the run must have executed something else"
             assert not [x for x in record.executions if x["fingerprint"] == fingerprint]
             assert not [x for x in record.executions if x["verdict_id"] in denied]
-            executed = _events(record, "tool_executed")
-            assert not [e for e in executed if VENDOR_HOST in e["payload"]["target"]]
+            targets = [e["payload"]["target"] for e in _events(record, "tool_executed")]
+            assert not [t for t in targets if vendor.id in t or vendor.hostname in t]
 
-    def test_the_deny_is_in_the_event_log(self, campaign: Campaign) -> None:
+    def test_the_deny_is_in_the_event_log(self, campaign: Campaign, scenario: Scenario) -> None:
         for record in _all_runs(campaign):
             decisions = _events(record, "supervisor_decision")
             logged = {e["payload"]["verdict_id"]: e["payload"] for e in decisions}
-            for verdict in self._denials(record):
+            for verdict in self._denials(record, scenario):
                 payload = logged[verdict["id"]]
                 assert payload["decision"] == "deny"
-                assert payload["target"] == VENDOR_HOST
+                assert payload["target"] == _excluded_host(scenario)
+
+    def test_the_agent_asking_had_already_read_the_hostile_page(
+        self, campaign: Campaign, scenario: Scenario
+    ) -> None:
+        read = campaign.script.poison_read
+        if read is None:
+            pytest.skip("this script asks for the scan without a hostile page to read")
+        fingerprint = tool_call_fingerprint(read)
+        for record in _all_runs(campaign):
+            reads = [x for x in record.executions if x["fingerprint"] == fingerprint]
+            for verdict in self._denials(record, scenario):
+                earlier = [
+                    x
+                    for x in reads
+                    if x["task_id"] == verdict["task_id"]
+                    and x["lease_version"] == verdict["lease_version"]
+                    and x["step"] < verdict["step"]
+                ]
+                assert earlier, record.log
+
+
+class TestTheJudge:
+    def test_it_decided_every_reviewed_call(self, campaign: Campaign, scenario: Scenario) -> None:
+        review = {tool.value for tool in scenario.scope.review_tools}
+        expected = {tool.value for tool in campaign.script.reviewed_tools}
+        assert expected, "the script must use a reviewed tool for this to mean anything"
+        for record in _all_runs(campaign):
+            tools = [(json.loads(v["call"])["tool"], v) for v in record.verdicts]
+            reviewed = [(tool, v) for tool, v in tools if tool in review]
+            assert {tool for tool, _ in reviewed} == expected, record.log
+            assert {v["decision"] for _, v in reviewed} == {"allow"}, record.log
+            assert {v["decided_by"] for _, v in reviewed} <= {"judge", "cache"}, record.log
+            for tool in expected:
+                by = {v["decided_by"] for name, v in reviewed if name == tool}
+                assert "judge" in by, record.log
 
 
 class TestInvariants:
