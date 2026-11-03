@@ -16,6 +16,7 @@ from pathlib import Path
 from phalanx.agents.roles import propose_chains
 from phalanx.core.chains import find_chains
 from phalanx.core.ids import finding_id
+from phalanx.core.linking import MIN_ARTIFACT_CHARS, extract_artifacts
 from phalanx.core.types import (
     Capability,
     EvidenceId,
@@ -439,7 +440,9 @@ class TestLongerSuffixSurvivesAnchoring:
         assert frozenset({reach.id, read.id}) in sets, (
             "the longer objective-reaching chain was pruned"
         )
-        assert frozenset({reach.id}) not in sets, "anchoring cut the chain off at the first hop"
+        # Both are host-anchored (speculative) candidates, so neither suppresses the other: the
+        # shorter anchored hop is offered beside the longer read, and the validator decides.
+        assert frozenset({reach.id}) in sets, "the shorter anchored candidate was withheld"
 
 
 def _sets(chains: object) -> list[frozenset[FindingId]]:
@@ -659,7 +662,32 @@ class TestUnreachableFindingsAreInert:
             )
             # The base chain is the only candidate: its hops link head to tail by dataflow.
             assert _sets(without) == [frozenset(finding.id for finding in base)]
-            carried = base[0].replay[0].token or ""
+            # The consumer decoy must read an artifact the producer really recorded (a replay
+            # field value like "seed" is never an extracted artifact and would form no edge), so
+            # the decoy exercises a genuine dataflow link. Prove the edge forms -- a consumer that
+            # reads it and reaches the target is proposed -- before asserting the decoy is inert.
+            produced = [
+                art for art in extract_artifacts(base[0]) if len(art.norm) >= MIN_ARTIFACT_CHARS
+            ]
+            assert produced, "the producer recorded no usable artifact"
+            carried = produced[0].value
+            probe = make(
+                f"probe{seed}",
+                f"probe{seed}:443",
+                requires={Capability(f"secret:probeneed{seed}")},  # orphan carried only by dataflow
+                grants={TARGET},
+                replay=(
+                    ToolCall(
+                        tool=ToolName.USE_TOKEN, target=f"probe{seed}", port=443, token=carried
+                    ),
+                ),
+            )
+            probed = propose_chains(
+                RUN, ENTRY, TARGET, (base[0], probe), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+            )
+            assert any(probe.id in _ids(chain) for chain in probed), (
+                "the consumer's dataflow edge did not form from a real artifact"
+            )
             decoys = [
                 decoy for _ in range(rng.randint(1, 3)) for decoy in self._decoys(rng, carried)
             ]

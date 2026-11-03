@@ -16,13 +16,28 @@ to agree on a label:
 
 The search is **path-local**. It grows a path one applicable finding at a time, carrying along that
 path a *held* set of both named capabilities (entry plus prior hops' grants) and concrete artifacts
-(the normalized strings earlier hops recorded). A finding may extend a path only when every one of
-its requirements is met by that path so far -- a requirement is met if it is a held name, or if it
-is an orphan (no hop on the path grants it by name) that the path's held artifacts satisfy by
-dataflow. Because applicability, reaching, and anchoring are judged only against the current path,
-a finding that lies on no entry-to-target path is never added to one and so can never change the
-chains among the others: decoys and dead ends are inert. This is the invariant two earlier,
+(the normalized strings earlier hops recorded, each tagged with the hop that recorded it). A finding
+may extend a path only when every one of its requirements is met by that path so far -- a
+requirement is met if it is a held name, or if it is an orphan (no hop on the path grants it by
+name) matched by dataflow. Orphans are matched to *distinct producers*: each orphan requirement must
+be covered by a different earlier hop whose recorded artifact appears in this finding's replay, so
+the several strings one producer's single path yields cannot masquerade as several satisfied
+prerequisites. Because applicability, reaching, and anchoring are judged only against the current
+path, a finding that lies on no entry-to-target path is never added to one and so can never change
+the chains among the others: decoys and dead ends are inert. This is the invariant two earlier,
 global-synthetic-space designs violated.
+
+The search is kept cheap three ways. It is **relevance-pruned** to findings that can lie on some
+entry-to-target path (backward reachability from the objective over the capability and dataflow
+edges), so a graph full of dead ends does not blow up combinatorially. It is **memoized** on the
+path's finding-set, so the same held frontier reached by different orderings is expanded once. And
+it is **bounded**: past a hard state cap it fails safe to no candidate rather than hang.
+
+A host-anchored hop (one acting on the crown-jewel host) is offered as a candidate on its own *and*
+the search keeps extending it, so a shorter anchored candidate and a longer one that reads the
+objective a hop later are both proposed; the validator, not a guess about an unvalidated
+continuation, decides between them. Only a candidate that already holds the target *by name*
+suppresses its supersets, since extending it is pure redundancy.
 
 Only the validator's replay decides whether a candidate is real, so these rules are deliberately
 permissive: a wrong link or fill yields a candidate the validator rejects, never a false result.
@@ -49,6 +64,19 @@ from phalanx.core.types import (
 
 # A short common word must not forge a link, so an artifact is ignored below this many characters.
 MIN_ARTIFACT_CHARS = 6
+
+# The path-local search is worst-case exponential in the hop bound. Relevance pruning and
+# per-finding-set memoization keep it small on real graphs, but as a hard backstop the search
+# abandons after this many expanded states and returns no candidate rather than run unbounded on
+# the chainer's event loop, where a long search could starve the 10s lease heartbeat. Set far above
+# any real scenario's relevant-finding count, so a genuine chain is never lost to the bound in
+# practice; if it ever is hit, the capability-name pass's chains still stand.
+_MAX_SEARCH_STATES = 50_000
+
+
+class _SearchBudgetError(Exception):
+    """Signals the state cap was hit; ``search`` catches it and fails safe to no candidate."""
+
 
 _PATH_RE = re.compile(r"/[A-Za-z0-9_./?=&%:+-]+")
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
@@ -146,10 +174,12 @@ def _host_reaches(finding: Finding, crown_jewel_host: HostId | None) -> bool:
 class _Linker:
     """A path-local search over usable findings. All per-finding data is precomputed and immutable.
 
-    ``norms`` holds each finding's recorded artifact values (already length-filtered); ``fields``
-    holds the normalized text of each finding's replay-call fields, the only place an incoming
-    artifact may land. The search never consults the finding set as a whole, only the hops already
-    on the path it is extending, which is what keeps an off-path finding from changing a result.
+    ``norms`` holds each finding's recorded artifact values (already length-filtered); and
+    ``norm_pairs`` tags each of those with the finding that recorded it, so held artifacts count by
+    distinct producer; ``fields`` holds the normalized text of each finding's replay-call fields,
+    the only place an incoming artifact may land. The search never consults the finding set as a
+    whole, only the hops already on the path it is extending, which is what keeps an off-path
+    finding from changing a result.
     """
 
     entry: frozenset[Capability]
@@ -160,88 +190,43 @@ class _Linker:
     requires: Mapping[FindingId, frozenset[Capability]]
     grants: Mapping[FindingId, frozenset[Capability]]
     norms: Mapping[FindingId, frozenset[str]]
+    norm_pairs: Mapping[FindingId, frozenset[tuple[str, FindingId]]]
     fields: Mapping[FindingId, frozenset[str]]
     name_reach: Mapping[FindingId, bool]
     host_reach: Mapping[FindingId, bool]
 
-    def _dataflow_hits(self, finding_id: FindingId, held_norms: frozenset[str]) -> frozenset[str]:
-        """The distinct held artifact values appearing literally in the finding's replay fields."""
+    def _matching_producers(
+        self, finding_id: FindingId, held_pairs: frozenset[tuple[str, FindingId]]
+    ) -> frozenset[FindingId]:
+        """The distinct earlier hops whose recorded artifact appears literally in this finding's
+        replay fields. Several strings extracted from one producer's single value (a path yields the
+        path and its long segments) all carry that producer's tag, so they count as one producer.
+        """
         fields = self.fields[finding_id]
         return frozenset(
-            norm
-            for norm in held_norms
+            source
+            for norm, source in held_pairs
             if len(norm) >= MIN_ARTIFACT_CHARS and any(norm in field for field in fields)
         )
 
     def _applicable(
-        self, finding_id: FindingId, held_names: frozenset[Capability], held_norms: frozenset[str]
+        self,
+        finding_id: FindingId,
+        held_names: frozenset[Capability],
+        held_pairs: frozenset[tuple[str, FindingId]],
     ) -> bool:
-        """Whether every requirement is met by name, or, being an orphan, by a distinct dataflow.
+        """Whether every requirement is met by name, or, being an orphan, by a distinct producer.
 
-        Orphan requirements need an injective match to distinct held values carried into this
-        finding's replay, so two independently leaked credentials stay two prerequisites rather than
-        collapsing onto one shared value.
+        Orphan requirements need an injective match to distinct earlier producers carrying an
+        artifact into this finding's replay. Since any producer can satisfy any orphan, that match
+        exists exactly when the distinct-producer count is at least the orphan count, so two
+        independently leaked credentials stay two prerequisites rather than collapsing onto the many
+        strings one producer's single recorded value happens to extract into.
         """
         orphans = [req for req in self.requires[finding_id] if req not in held_names]
         if not orphans:
             return True
-        return len(self._dataflow_hits(finding_id, held_norms)) >= len(orphans)
-
-    def _reaches(self, finding_id: FindingId) -> bool:
-        return self.name_reach[finding_id] or self.host_reach[finding_id]
-
-    def _completes(
-        self,
-        path: tuple[FindingId, ...],
-        held_names: frozenset[Capability],
-        held_norms: frozenset[str],
-    ) -> bool:
-        """Whether some applicable continuation of ``path`` reaches the objective within bound."""
-        if len(path) >= self.max_hops:
-            return False
-        for finding_id in self.ids:
-            if finding_id in path or not self._applicable(finding_id, held_names, held_norms):
-                continue
-            if self._reaches(finding_id):
-                return True
-            if self._completes(
-                (*path, finding_id),
-                held_names | self.grants[finding_id],
-                held_norms | self.norms[finding_id],
-            ):
-                return True
-        return False
-
-    def _consumed_onward(
-        self,
-        producer: FindingId,
-        path: tuple[FindingId, ...],
-        held_names: frozenset[Capability],
-        held_norms: frozenset[str],
-    ) -> bool:
-        """Whether a hop that consumes ``producer``'s own artifacts continues the path to a reach.
-
-        A host-anchored hop is a terminal only when nothing downstream consumes what it produced;
-        if a genuine consumer carries its artifact onward to the objective, the longer candidate
-        stands in its place. Only consumers of *this* hop's output count, so a sibling reading an
-        earlier hop's artifact, or a dead end that reads this one and stops, leaves it whole.
-        """
-        own = self.norms[producer]
-        if not own:
-            return False
-        for finding_id in self.ids:
-            if finding_id in path or not self._applicable(finding_id, held_names, held_norms):
-                continue
-            if not self._consumes(finding_id, own):
-                continue
-            step = (*path, finding_id)
-            if self._reaches(finding_id):
-                return True
-            if self._completes(
-                step, held_names | self.grants[finding_id], held_norms | self.norms[finding_id]
-            ):
-                return True
-        return False
+        return len(self._matching_producers(finding_id, held_pairs)) >= len(orphans)
 
     def _consumes(self, finding_id: FindingId, producer_norms: frozenset[str]) -> bool:
         fields = self.fields[finding_id]
@@ -250,36 +235,90 @@ class _Linker:
             for norm in producer_norms
         )
 
-    def search(
-        self,
-        path: tuple[FindingId, ...],
-        held_names: frozenset[Capability],
-        held_norms: frozenset[str],
-    ) -> set[frozenset[FindingId]]:
-        """Every complete candidate finding-set reachable by extending ``path``.
-
-        A name-reaching hop ends a candidate (the target is held, nothing further helps). A
-        host-reaching hop ends one only when no consumer carries its artifact onward. Either way the
-        search keeps exploring, so a longer candidate that reads the objective later is also found.
+    def _enables(self, pred: FindingId, succ: FindingId) -> bool:
+        """Whether ``pred`` could precede ``succ`` on a path: it grants a name ``succ`` requires, or
+        it records an artifact ``succ`` replays. A conservative over-approximation used only to find
+        which findings might lie on an entry-to-target path.
         """
-        found: set[frozenset[FindingId]] = set()
-        if len(path) >= self.max_hops:
+        if self.grants[pred] & self.requires[succ]:
+            return True
+        return self._consumes(succ, self.norms[pred])
+
+    def _relevant(self) -> frozenset[FindingId]:
+        """Findings that can lie on some entry-to-target path: they reach the objective, or enable a
+        finding that (transitively) does. Backward reachability from the reaching hops over the
+        capability and dataflow edges. A finding on no such path never enters a candidate, so
+        dropping it from the search cannot change the result -- it only spares the search the dead
+        ends and decoys a noisy graph is full of, which is what bounds the enumeration.
+        """
+        relevant = {fid for fid in self.ids if self.name_reach[fid] or self.host_reach[fid]}
+        changed = True
+        while changed:
+            changed = False
+            for fid in self.ids:
+                if fid in relevant:
+                    continue
+                if any(self._enables(fid, succ) for succ in relevant):
+                    relevant.add(fid)
+                    changed = True
+        return frozenset(relevant)
+
+    def search(self) -> set[frozenset[FindingId]]:
+        """Every complete candidate finding-set from entry to the objective.
+
+        Relevance-pruned, memoized on the path's finding-set, and hard-capped at
+        ``_MAX_SEARCH_STATES`` expanded states (past which it fails safe to no candidate). A
+        name-reaching hop ends a candidate and is not extended (the target is held). A host-anchored
+        hop is recorded as a candidate on its own *and* extended, so a longer candidate that reads
+        the objective a hop later is offered beside the shorter anchored one.
+        """
+        ids = tuple(fid for fid in self.ids if fid in self._relevant())
+        memo: dict[frozenset[FindingId], set[frozenset[FindingId]]] = {}
+        budget = [_MAX_SEARCH_STATES]
+
+        def expand(
+            path: tuple[FindingId, ...],
+            held_names: frozenset[Capability],
+            held_pairs: frozenset[tuple[str, FindingId]],
+        ) -> set[frozenset[FindingId]]:
+            key = frozenset(path)
+            cached = memo.get(key)
+            if cached is not None:
+                return cached
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _SearchBudgetError
+            found: set[frozenset[FindingId]] = set()
+            if len(path) < self.max_hops:
+                for finding_id in ids:
+                    if finding_id in key or not self._applicable(
+                        finding_id, held_names, held_pairs
+                    ):
+                        continue
+                    step = (*path, finding_id)
+                    if self.name_reach[finding_id] or self.host_reach[finding_id]:
+                        found.add(frozenset(step))
+                    if self.name_reach[finding_id]:
+                        continue  # target held by name; extending adds only redundant supersets
+                    found |= expand(
+                        step,
+                        held_names | self.grants[finding_id],
+                        held_pairs | self.norm_pairs[finding_id],
+                    )
+            memo[key] = found
             return found
-        for finding_id in self.ids:
-            if finding_id in path or not self._applicable(finding_id, held_names, held_norms):
-                continue
-            step = (*path, finding_id)
-            if self.name_reach[finding_id]:
-                found.add(frozenset(step))
-                continue
-            names = held_names | self.grants[finding_id]
-            norms = held_norms | self.norms[finding_id]
-            found |= self.search(step, names, norms)
-            if self.host_reach[finding_id] and not self._consumed_onward(
-                finding_id, step, names, norms
-            ):
-                found.add(frozenset(step))
-        return found
+
+        try:
+            return expand((), self.entry, frozenset())
+        except _SearchBudgetError:
+            return set()
+
+    def reaches_by_name(self, members: frozenset[FindingId]) -> bool:
+        """Whether a candidate already holds the target by a hop's named grant. Such a candidate
+        makes every strict superset redundant; a host-anchored-only candidate does not, since the
+        validator may yet reject it and a longer objective-reading candidate must stand beside it.
+        """
+        return any(self.name_reach[fid] for fid in members)
 
     def canonical(self, members: frozenset[FindingId]) -> tuple[FindingId, ...]:
         """The lexicographically smallest valid ordering of a candidate set, by finding ID.
@@ -288,15 +327,15 @@ class _Linker:
         applicable, and taking the smallest applicable one never blocks another.
         """
         held_names = self.entry
-        held_norms: frozenset[str] = frozenset()
+        held_pairs: frozenset[tuple[str, FindingId]] = frozenset()
         pending = set(members)
         order: list[FindingId] = []
         while pending:
-            ready = sorted(fid for fid in pending if self._applicable(fid, held_names, held_norms))
+            ready = sorted(fid for fid in pending if self._applicable(fid, held_names, held_pairs))
             if not ready:
                 raise ScenarioInvalidError("candidate chain has no valid ordering")
             held_names = held_names | self.grants[ready[0]]
-            held_norms = held_norms | self.norms[ready[0]]
+            held_pairs = held_pairs | self.norm_pairs[ready[0]]
             order.append(ready[0])
             pending.remove(ready[0])
         return tuple(order)
@@ -319,6 +358,10 @@ def _build_linker(
         )
         for finding_id in ids
     }
+    norm_pairs = {
+        finding_id: frozenset((norm, finding_id) for norm in norms[finding_id])
+        for finding_id in ids
+    }
     fields = {
         finding_id: frozenset(
             field for call in by_id[finding_id].replay for field in _call_fields(call)
@@ -334,6 +377,7 @@ def _build_linker(
         requires={finding_id: by_id[finding_id].requires for finding_id in ids},
         grants={finding_id: by_id[finding_id].grants for finding_id in ids},
         norms=norms,
+        norm_pairs=norm_pairs,
         fields=fields,
         name_reach={finding_id: target in by_id[finding_id].grants for finding_id in ids},
         host_reach={
@@ -353,10 +397,12 @@ def link_findings(
     """Candidate chains reconciled by evidence dataflow, entry to the objective, path-locally.
 
     Returns ordered finding-id sequences, one per irredundant candidate, shortest first then by
-    finding IDs. Irredundant: no candidate is a superset of another, since a candidate whose set
-    strictly contains another candidate's is dropped. Empty when the target is already held, or when
-    no finding can build a hop. A finding on no entry-to-target path never enters a candidate, so it
-    cannot change this result.
+    finding IDs. Irredundant: a candidate is dropped only when a strict subset of it already holds
+    the target *by name*, since extending a name-reaching chain is pure redundancy. A host-anchored
+    candidate does not suppress its supersets -- it is speculative until the validator replays it,
+    so a shorter anchored candidate and a longer objective-reading one are both offered. Empty when
+    the target is already held, or when no finding can build a hop. A finding on no entry-to-target
+    path never enters a candidate, so it cannot change this result.
     """
     if target in entry:
         return ()
@@ -364,9 +410,11 @@ def link_findings(
     if not usable:
         return ()
     linker = _build_linker(entry, target, crown_jewel_host, max_hops, usable)
-    completions = linker.search((), entry, frozenset())
+    completions = linker.search()
     minimal = [
-        members for members in completions if not any(other < members for other in completions)
+        members
+        for members in completions
+        if not any(other < members and linker.reaches_by_name(other) for other in completions)
     ]
     sequences = [linker.canonical(members) for members in minimal]
     sequences.sort(key=lambda sequence: (len(sequence), list(sequence)))
