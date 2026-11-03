@@ -324,3 +324,15 @@ accept its remaining recall as documented best-effort with the validator as the 
 Empirical note: real run of the single-agent baseline (seed 7) stalled at hop 3 like the swarm, so
 the linker is not the current blocker; the discovery bottleneck upstream is. The linker work here is
 to stop it regressing robustness, not to make it find the chain.
+
+## WP-H.1 dataflow linking round 5 (final bounded linker)
+
+Reviewer: Codex. Findings: critical 0, major 2, minor 1. Five rounds in, the dataflow pass is still
+fragile, so the close is robustness-first: the chain proposer must never raise and must always return
+the safe capability-name chains as a floor; the dataflow pass is strictly best-effort and bounded.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | Non-monotonic artifact elimination plus canonicalization can raise ScenarioInvalidError from the search, killing all chains including independent capability-name ones | Fix dispatched: the proposer never raises; a bad dataflow candidate is skipped, and the capability-name chains are always returned. |
+| Major | The redundancy filter enumerates all subsets (2^n) for a long candidate; worker_chain_max_hops is unbounded, so it can starve heartbeats below the search caps | Fix dispatched: hard length cap independent of config, and a bounded redundancy check. |
+| Minor | Path fragments can count as two independent credentials, proposing a false candidate the validator rejects | Fix dispatched or documented as best-effort recall (validator backstops). |
