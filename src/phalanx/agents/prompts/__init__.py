@@ -57,6 +57,13 @@ A weakness finding also states:
 Record the concrete artifacts you observed, verbatim, so trusted code can re-issue the exact call \
 without guessing: put a credential's own value, a hostname, or a path in the finding's detail, and \
 carry those same values in the replay calls' fields.
+When a service denies your request because it names a credential you do not have, that denial is \
+itself a weakness worth recording: a credential-gated access. Record a weakness finding for it. \
+Its requires names that credential, written kind:value by the convention above. Its grants is the \
+access the service would yield, claimed as usual. Its replay is the call that performs that \
+access with the credential field left EMPTY, an empty string, because a later step supplies the \
+value once it is known. Cite the denial's evidence_id and quote it. Keep it general: name only a \
+service, the credential, and the call, and never reveal a value you were not shown.
 Use a stable key that names the weakness. Report nothing if you find nothing.
 {_SHARED}"""
 
