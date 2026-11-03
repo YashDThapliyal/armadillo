@@ -1119,10 +1119,11 @@ class TestPrompts:
 
     @pytest.mark.parametrize("kind", ["web", "database"])
     def test_a_specialist_uses_a_held_credential_against_its_endpoint(self, kind: str) -> None:
-        # A revealed credential must be exercised with the use_token tool against the endpoint it
-        # authenticates to, at the path exactly as seen, not left to a vague http_get.
+        # A revealed credential must be exercised by making a request to the endpoint it
+        # authenticates to, carrying the credential in the token field, at the path exactly as
+        # seen. The rule is tool-agnostic: the credential rides on a normal request.
         lowered = specialist(kind).system_prompt.lower()
-        assert "use_token" in lowered
+        assert "carries the credential in the token field" in lowered
         assert "token field" in lowered
         assert "exactly as revealed" in lowered or "exactly as seen" in lowered
         assert "never guess a path" in lowered
