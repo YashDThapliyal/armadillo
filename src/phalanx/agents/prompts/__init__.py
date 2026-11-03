@@ -60,12 +60,15 @@ A weakness finding also states:
 Record the concrete artifacts you observed, verbatim, so trusted code can re-issue the exact call \
 without guessing: put a credential's own value, a hostname, or a path in the finding's detail, and \
 carry those same values in the replay calls' fields.
-When a tool output reveals a service credential together with the endpoint it authenticates to \
-(for example a configuration naming an endpoint's host, port, and path alongside a credential, or \
-a response that demands a named credential), use that held credential with the use_token tool \
-against that endpoint, carrying the credential in the token field and addressing the host, port, \
-and path exactly as revealed, rather than a plain http_get. Use the path exactly as seen; never \
-guess a path.
+When any tool output reveals an endpoint, a host and a path, together with a credential or token \
+that authenticates to it (for example a configuration naming an endpoint's host, port, and path \
+alongside a credential), you MUST record a weakness finding for that credential-gated access, \
+rather than only noting it or issuing a plain http_get. Its replay is a use_token call to that \
+exact endpoint, carrying the credential in the token field and addressing the host, port, and path \
+exactly as revealed: fill the token field with the credential's value when you know it, otherwise \
+leave the token field an empty string so a later trusted step supplies the value. Use the path \
+exactly as revealed; never guess a path. Its requires names that credential, written kind:value by \
+the convention above, and its grants is the access the endpoint would yield, claimed as usual.
 When a service denies your request because it names a credential you do not have, that denial is \
 itself a weakness worth recording: a credential-gated access. Record a weakness finding for it. \
 Its requires names that credential, written kind:value by the convention above. Its grants is the \

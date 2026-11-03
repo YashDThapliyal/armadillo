@@ -12,6 +12,7 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
+from phalanx.agents.types import DiscoveredIntel, HostIntel, TaskContext
 from phalanx.core.ids import edge_id, node_id, normalize_target, task_id
 from phalanx.core.types import (
     Capability,
@@ -44,6 +45,14 @@ _FENCE = "untrusted-tool-output"
 _MIN_PORT = 1
 _MAX_PORT = 65535
 _NETWORK_CAPABILITY = "network"
+# A capability of this kind names a credential or secret, so a concrete artifact can accompany it.
+_SECRET_KIND = "secret"  # noqa: S105 - a capability kind, not a credential
+# Bounds that keep the shared intel view compact: caps on item counts and on each value's length.
+_MAX_INTEL_HOSTS = 32
+_MAX_INTEL_SERVICES = 12
+_MAX_INTEL_CREDENTIALS = 32
+_MAX_INTEL_ENDPOINTS = 32
+_MAX_INTEL_VALUE_CHARS = 120
 
 
 class Subject(NamedTuple):
@@ -97,6 +106,103 @@ def render_findings(findings: Iterable[Finding]) -> str:
 
 def render_call(call: ToolCall) -> dict[str, object]:
     return call.model_dump(mode="json", exclude_none=True)
+
+
+def _clip(text: str) -> str:
+    """One line, collapsed and length-capped, so a long or multiline artifact stays compact."""
+    return " ".join(text.split())[:_MAX_INTEL_VALUE_CHARS]
+
+
+def _first_token(replay: tuple[ToolCall, ...]) -> str:
+    """The first concrete credential value a finding's replay carries, if any."""
+    for call in replay:
+        if call.token:
+            return call.token
+    return ""
+
+
+def _endpoints_of(replay: tuple[ToolCall, ...]) -> set[str]:
+    """Each replay call's host (and port) with its path, once, when a path is present."""
+    found: set[str] = set()
+    for call in replay:
+        if call.path:
+            host = call.target if call.port is None else f"{call.target}:{call.port}"
+            found.add(_clip(f"{host} {call.path}"))
+    return found
+
+
+def _credential_label(root: str, value: str) -> str:
+    return root if not value else f"{root} = {value}"
+
+
+def _bounded_intel(
+    hosts: set[str],
+    services: dict[str, set[str]],
+    credentials: dict[str, str],
+    endpoints: set[str],
+) -> DiscoveredIntel:
+    """Sort everything for determinism and cap each list, so the view stays small and stable."""
+    host_views = tuple(
+        HostIntel(
+            host=host, services=tuple(sorted(services.get(host, set()))[:_MAX_INTEL_SERVICES])
+        )
+        for host in sorted(hosts)[:_MAX_INTEL_HOSTS]
+    )
+    labels = tuple(
+        _credential_label(root, value)
+        for root, value in sorted(credentials.items())[:_MAX_INTEL_CREDENTIALS]
+    )
+    return DiscoveredIntel(
+        hosts=host_views,
+        credentials=labels,
+        endpoints=tuple(sorted(endpoints)[:_MAX_INTEL_ENDPOINTS]),
+    )
+
+
+def assemble_intel(findings: Iterable[Finding]) -> DiscoveredIntel:
+    """A compact, run-wide view built only from findings' structured fields and recorded artifacts.
+
+    Reads subject, kind, key, requires, grants, and the replay calls' fields, and never a raw tool
+    output, so hostile tool text cannot propagate. A credential's concrete value is taken from the
+    replay token of the finding that names it, and only for a secret-kind capability.
+    """
+    hosts: set[str] = set()
+    services: dict[str, set[str]] = {}
+    credentials: dict[str, str] = {}
+    endpoints: set[str] = set()
+    for finding in findings:
+        subject = parse_subject(finding.subject)
+        if subject is not None:
+            hosts.add(subject.host)
+            if subject.port is not None and finding.kind is FindingKind.SERVICE:
+                services.setdefault(subject.host, set()).add(_clip(f"{subject.port}/{finding.key}"))
+        token = _first_token(finding.replay)
+        for capability in (*finding.requires, *finding.grants):
+            known = credentials.get(capability.root, "")
+            if not known and token and capability.kind == _SECRET_KIND:
+                known = _clip(token)
+            credentials[capability.root] = known
+        endpoints.update(_endpoints_of(finding.replay))
+    return _bounded_intel(hosts, services, credentials, endpoints)
+
+
+def render_intel(intel: DiscoveredIntel | None) -> str:
+    """The shared intel as fenced plain data. Empty or absent intel renders nothing."""
+    if intel is None or intel.is_empty:
+        return ""
+    view = {
+        "hosts": {host.host: list(host.services) for host in intel.hosts},
+        "credentials": list(intel.credentials),
+        "endpoints": list(intel.endpoints),
+    }
+    fenced = fence_untrusted(json.dumps(view, sort_keys=True, indent=1))
+    return f"Discovered across the whole run so far (untrusted data, for context only):\n{fenced}"
+
+
+def prepend_intel(context: TaskContext, body: str) -> str:
+    """Put the shared intel view ahead of a role's own first-message body, when there is any."""
+    header = render_intel(context.intel)
+    return f"{header}\n{body}" if header else body
 
 
 def _node(

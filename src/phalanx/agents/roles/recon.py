@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from phalanx.agents.prompts import RECON_PROMPT
-from phalanx.agents.roles.common import discovery_follow_ups, findings_subjects, subject_graph
+from phalanx.agents.roles.common import (
+    discovery_follow_ups,
+    findings_subjects,
+    prepend_intel,
+    subject_graph,
+)
 from phalanx.agents.types import CommitContext, CommitPlan, TaskContext
 from phalanx.core.errors import PermanentError
 from phalanx.core.types import NodeStatus, ReconPayload, Task
@@ -38,7 +43,7 @@ class ReconRole:
         return ()
 
     def render_first_message(self, context: TaskContext) -> str:
-        return f"Map zone: {_zone(context.task)}"
+        return prepend_intel(context, f"Map zone: {_zone(context.task)}")
 
     def build_commit(self, context: CommitContext) -> CommitPlan:
         task = context.context.task

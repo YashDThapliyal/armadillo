@@ -15,7 +15,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from phalanx.agents.prompts import CHAINER_PROMPT
-from phalanx.agents.roles.common import fence_untrusted, hop_view, parse_subject, render_call
+from phalanx.agents.roles.common import (
+    fence_untrusted,
+    hop_view,
+    parse_subject,
+    prepend_intel,
+    render_call,
+)
 from phalanx.agents.types import CommitContext, CommitPlan, TaskContext
 from phalanx.core.chains import find_chains
 from phalanx.core.ids import chain_id, task_id
@@ -198,7 +204,9 @@ class ChainerRole:
     def render_first_message(self, context: TaskContext) -> str:
         chains = self._search(context.task.run_id, context.graph.findings)
         if not chains:
-            return "The search found no chain. Answer with an empty findings list."
+            return prepend_intel(
+                context, "The search found no chain. Answer with an empty findings list."
+            )
         titles = {finding.id: finding.title for finding in context.graph.findings}
         views = [
             [
@@ -207,7 +215,8 @@ class ChainerRole:
             ]
             for chain in chains
         ]
-        return f"Candidate chains:\n{fence_untrusted(json.dumps(views, sort_keys=True, indent=1))}"
+        body = f"Candidate chains:\n{fence_untrusted(json.dumps(views, sort_keys=True, indent=1))}"
+        return prepend_intel(context, body)
 
     def build_commit(self, context: CommitContext) -> CommitPlan:
         run_id = context.context.task.run_id

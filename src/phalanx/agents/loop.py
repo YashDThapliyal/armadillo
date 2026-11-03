@@ -45,6 +45,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from phalanx.agents.roles.common import assemble_intel
 from phalanx.agents.types import (
     AgentStep,
     CommitContext,
@@ -359,7 +360,9 @@ async def _load_context(deps: AgentDeps, task: Task, role: Role) -> TaskContext:
     chain = None
     if isinstance(task.payload, ValidatePayload):
         chain = await deps.graph.get_chain(task.run_id, task.payload.chain_id)
-    return TaskContext(task=task, graph=graph, chain=chain)
+    # The intel view spans every host, so it reads all findings, not just the task's slice.
+    intel = assemble_intel(await deps.graph.findings(task.run_id))
+    return TaskContext(task=task, graph=graph, chain=chain, intel=intel)
 
 
 def _merged_slices(slices: Sequence[GraphSlice]) -> GraphSlice:
