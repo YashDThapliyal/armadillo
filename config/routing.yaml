@@ -27,7 +27,7 @@ models:
 # through the cross-provider failover pairs below, never as a primary.
 roles:
   recon: {provider: openai, model: gpt-6.1-sol}
-  specialist: {provider: openai, model: gpt-6.1-sol}
+  specialist: {provider: openai, model: gpt-6-luna}
   chainer: {provider: openai, model: gpt-6.1-sol}
   validator: {provider: openai, model: gpt-6.1-sol}
   judge: {provider: openai, model: gpt-6.1-sol}
