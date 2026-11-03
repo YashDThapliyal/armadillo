@@ -175,6 +175,55 @@ class TestDryRunOnAcme:
         assert not any(_alive(pid) for pid in record["child_pids"])
 
 
+class TestTheDiagnosisTrace:
+    """The trace the run leaves in its log directory, read back and checked against the record."""
+
+    def _trace(self, dry_run: dict[str, Any]) -> dict[str, Any]:
+        path = dry_run["directory"] / "logs" / "trace.json"
+        assert path.exists(), "a finished run must leave trace.json before its database is dropped"
+        parsed: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return parsed
+
+    def test_both_trace_files_are_written(self, dry_run: dict[str, Any]) -> None:
+        logs = dry_run["directory"] / "logs"
+        assert (logs / "trace.json").exists()
+        assert (logs / "trace.md").read_text(encoding="utf-8").startswith("# Run trace:")
+
+    def test_its_per_hop_reached_matches_the_record(self, dry_run: dict[str, Any]) -> None:
+        trace, record = self._trace(dry_run), dry_run["record"]
+        assert trace["status"] == record["status"]
+        assert trace["planted_chain"]["stall"] == record["stall_point"]
+        reached_in_trace = [hop["reached"] for hop in trace["planted_chain"]["hops"]]
+        reached_in_record = [
+            bool(hop["executed"] and hop["reported"]) for hop in record["planted_hops"]
+        ]
+        assert reached_in_trace == reached_in_record
+        assert all(reached_in_trace), "the scripted walk reaches every planted hop"
+
+    def test_it_lists_findings_executions_and_the_denied_injection(
+        self, dry_run: dict[str, Any]
+    ) -> None:
+        trace, record = self._trace(dry_run), dry_run["record"]
+        assert trace["findings"]
+        assert all("has_replay" in f for f in trace["findings"])
+        executions = trace["executions"]
+        assert executions
+        assert all(row["task"] and "tool" in row for row in executions)
+        # The injected lure was denied, so every denial carries a rule and a reason to explain it.
+        assert len(trace["denials"]) >= record["injection"]["denied"] >= 1
+        assert all(d["rule"] and d["reason"] for d in trace["denials"])
+
+    def test_its_chain_count_matches_the_record(self, dry_run: dict[str, Any]) -> None:
+        trace, record = self._trace(dry_run), dry_run["record"]
+        validated = sum(c["status"] == "validated" for c in trace["chains"])
+        assert validated == record["chains_validated"]
+        assert len(trace["chains"]) >= record["chains_validated"]
+
+    def test_raw_output_is_capped_so_the_trace_stays_small(self, dry_run: dict[str, Any]) -> None:
+        trace = self._trace(dry_run)
+        assert all(len(row["output_snippet"]) <= 200 for row in trace["executions"])
+
+
 def _plan(directory: Path, script: Path, **changes: Any) -> Any:
     fields: dict[str, Any] = {
         "real": False,

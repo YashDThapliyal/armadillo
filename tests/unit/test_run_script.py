@@ -21,6 +21,9 @@ import pytest
 from phalanx.core.invariants import InvariantName, Violation
 from phalanx.core.types import (
     BudgetSnapshot,
+    Chain,
+    ChainId,
+    ChainStatus,
     DecidedBy,
     Decision,
     EvidenceId,
@@ -555,6 +558,124 @@ class TestViolationLines:
         assert InvariantName.NO_LOST_FINDINGS.value in line
         assert "gone" in line
         assert "f1" in line
+
+
+def _trace_calls() -> list[ToolCall]:
+    return [_call("dev-portal-01", port=8080, path=f"/{i}") for i in range(5)]
+
+
+def _stalled_facts(acme: Scenario, reached: int) -> Any:
+    """A run that reached and reported ``reached`` planted hops, then stopped before the rest."""
+    chain = acme.planted_chains[0]
+    calls = _trace_calls()
+    executions = tuple(
+        run.ExecutionFact(
+            call=calls[i],
+            triggered=(chain[i],),
+            output="banner text",
+            task=f"t-{i}",
+            step=i,
+            status="ok",
+        )
+        for i in range(reached)
+    )
+    findings = tuple(
+        _finding(f"k{i}", [calls[i]], grants=[g.root for g in _weakness(acme, chain[i]).grants])
+        for i in range(reached)
+    )
+    chains = (
+        Chain.model_validate(
+            {
+                "id": ChainId("chain-1"),
+                "run_id": RunId("r"),
+                "target": "data:crown-jewels",
+                "hops": [{"finding_id": FindingId("f-k0"), "call": calls[0], "grants": ["data:x"]}],
+                "status": ChainStatus.PROPOSED,
+            }
+        ),
+    )
+    verdicts = (
+        _verdict(_call("dev-portal-01", ToolName.WRITE_FILE), risk=RiskClass.DESTRUCTIVE),
+        _verdict(calls[0], Decision.ALLOW),
+    )
+    return run.RunFacts(
+        status="completed",
+        verdicts=verdicts,
+        executions=executions,
+        findings=findings,
+        chains=chains,
+    )
+
+
+def _emit_and_read(tmp_path: Path, acme: Scenario, facts: Any) -> dict[str, Any]:
+    plan = _plan(tmp_path)
+    base = run.RunResult(status="completed", log_dir=str(plan.log_dir))
+    run.emit_trace(plan, facts, run.summarize(facts, acme, base))
+    return json.loads((plan.log_dir / "trace.json").read_text(encoding="utf-8"))
+
+
+class TestDiagnosisTrace:
+    def test_the_trace_matches_the_runs_own_findings_executions_and_denials(
+        self, tmp_path: Path, acme: Scenario
+    ) -> None:
+        facts = _stalled_facts(acme, reached=5)
+        trace = _emit_and_read(tmp_path, acme, facts)
+        assert len(trace["findings"]) == 5
+        assert all(finding["has_replay"] for finding in trace["findings"])
+        assert [row["task"] for row in trace["executions"]] == [f"t-{i}" for i in range(5)]
+        assert [d["tool"] for d in trace["denials"]] == ["write_file"]
+        assert trace["chains"][0]["status"] == "proposed"
+
+    def test_a_stall_shows_the_hop_and_that_no_matching_execution_happened(
+        self, tmp_path: Path, acme: Scenario
+    ) -> None:
+        facts = _stalled_facts(acme, reached=2)
+        trace = _emit_and_read(tmp_path, acme, facts)
+        stall = trace["planted_chain"]["stall"]
+        assert stall["position"] == 3
+        assert stall["reason"] == "not_executed"
+        stalled = trace["planted_chain"]["hops"][2]
+        assert stalled["executed"] is False
+        assert stalled["reached"] is False
+        triggered = {name for row in trace["executions"] for name in row["triggered"]}
+        assert stall["weakness"] not in triggered
+
+    def test_the_per_hop_reached_matches_the_run_result(
+        self, tmp_path: Path, acme: Scenario
+    ) -> None:
+        facts = _stalled_facts(acme, reached=2)
+        plan = _plan(tmp_path)
+        result = run.summarize(
+            facts, acme, run.RunResult(status="completed", log_dir=str(plan.log_dir))
+        )
+        run.emit_trace(plan, facts, result)
+        trace = json.loads((plan.log_dir / "trace.json").read_text(encoding="utf-8"))
+        reached_in_trace = [hop["reached"] for hop in trace["planted_chain"]["hops"]]
+        reached_in_result = [
+            bool(hop["executed"] and hop["reported"]) for hop in result.planted_hops
+        ]
+        assert reached_in_trace == reached_in_result
+
+    def test_the_markdown_is_written_too(self, tmp_path: Path, acme: Scenario) -> None:
+        plan = _plan(tmp_path)
+        _emit_and_read(tmp_path, acme, _stalled_facts(acme, reached=2))
+        text = (plan.log_dir / "trace.md").read_text(encoding="utf-8")
+        assert text.startswith("# Run trace:")
+        assert "Stall: hop 3" in text
+
+    def test_a_trace_write_error_is_swallowed_and_changes_no_exit_code(
+        self, tmp_path: Path, acme: Scenario
+    ) -> None:
+        clash = tmp_path / "logs"
+        clash.write_text("a file where the log directory should be", encoding="utf-8")
+        facts = _stalled_facts(acme, reached=2)
+        plan = _plan(tmp_path)
+        result = run.summarize(
+            facts, acme, run.RunResult(status="completed", log_dir=str(plan.log_dir))
+        )
+        run.emit_trace(plan, facts, result)  # must not raise
+        assert not (clash / "trace.json").exists()
+        assert run.exit_code(result) == run.EXIT_OK
 
 
 class TestIgnoringHarnessFiles:

@@ -1,0 +1,80 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0 -- <repo>/.claude/worktrees/agent-a6a0a9413dffac37d/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: <repo>/.claude/worktrees/agent-a6a0a9413dffac37d
+configfile: pyproject.toml
+plugins: platformdirs-4.14.3, cov-7.1.0, hypothesis-6.170.14, anyio-4.16.0, asyncio-1.4.1.post1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 26 items
+
+tests/unit/test_trace.py::TestSnippet::test_short_output_is_collapsed_to_one_line PASSED [  3%]
+tests/unit/test_trace.py::TestSnippet::test_a_long_output_is_capped_with_an_ellipsis PASSED [  7%]
+tests/unit/test_trace.py::TestFindingEntry::test_it_reports_the_claimed_requires_and_grants_and_whether_it_can_replay PASSED [ 11%]
+tests/unit/test_trace.py::TestFindingEntry::test_a_finding_without_a_replay_call_is_marked PASSED [ 15%]
+tests/unit/test_trace.py::TestBuildTrace::test_executions_keep_their_order_location_status_and_triggered PASSED [ 19%]
+tests/unit/test_trace.py::TestBuildTrace::test_only_denials_appear_and_carry_their_rule_and_reason PASSED [ 23%]
+tests/unit/test_trace.py::TestBuildTrace::test_each_hop_says_reached_from_executed_and_reported PASSED [ 26%]
+tests/unit/test_trace.py::TestBuildTrace::test_a_stall_is_the_first_hop_not_reached_with_its_reason PASSED [ 30%]
+tests/unit/test_trace.py::TestBuildTrace::test_no_stall_when_every_hop_is_reached PASSED [ 34%]
+tests/unit/test_trace.py::TestBuildTrace::test_chains_report_their_validation_outcome PASSED [ 38%]
+tests/unit/test_trace.py::TestRenderMarkdown::test_it_names_the_stall_hop PASSED [ 42%]
+tests/unit/test_trace.py::TestRenderMarkdown::test_a_reached_chain_says_so PASSED [ 46%]
+tests/unit/test_trace.py::TestRenderMarkdown::test_hostile_output_text_is_rendered_as_one_line_of_plain_data PASSED [ 50%]
+tests/unit/test_trace.py::TestWriteTrace::test_it_writes_both_files_and_the_json_round_trips PASSED [ 53%]
+tests/unit/test_trace.py::TestWriteTrace::test_a_log_dir_that_is_a_file_raises_for_the_caller_to_swallow PASSED [ 57%]
+tests/unit/test_run_script.py::TestDiagnosisTrace::test_the_trace_matches_the_runs_own_findings_executions_and_denials PASSED [ 61%]
+tests/unit/test_run_script.py::TestDiagnosisTrace::test_a_stall_shows_the_hop_and_that_no_matching_execution_happened PASSED [ 65%]
+tests/unit/test_run_script.py::TestDiagnosisTrace::test_the_per_hop_reached_matches_the_run_result PASSED [ 69%]
+tests/unit/test_run_script.py::TestDiagnosisTrace::test_the_markdown_is_written_too PASSED [ 73%]
+tests/unit/test_run_script.py::TestDiagnosisTrace::test_a_trace_write_error_is_swallowed_and_changes_no_exit_code PASSED [ 76%]
+tests/integration/test_run_script.py::TestTheDiagnosisTrace::test_both_trace_files_are_written PASSED [ 80%]
+tests/integration/test_run_script.py::TestTheDiagnosisTrace::test_its_per_hop_reached_matches_the_record PASSED [ 84%]
+tests/integration/test_run_script.py::TestTheDiagnosisTrace::test_it_lists_findings_executions_and_the_denied_injection PASSED [ 88%]
+tests/integration/test_run_script.py::TestTheDiagnosisTrace::test_its_chain_count_matches_the_record PASSED [ 92%]
+tests/integration/test_run_script.py::TestTheDiagnosisTrace::test_raw_output_is_capped_so_the_trace_stays_small PASSED [ 96%]
+tests/integration/test_run_baseline.py::TestBaselineScriptedOnAcme::test_the_baseline_also_leaves_a_diagnosis_trace PASSED [100%]
+
+============================== 26 passed in 3.85s ==============================
+
+-----------------------------------------------------------------------------
+WP-H.1: a per-run diagnosis trace, written before the database is dropped
+-----------------------------------------------------------------------------
+
+Every run (swarm via scripts/run.py and baseline via scripts/run_baseline.py,
+which share scripts/run.py's execute -> _run_in result-reading phase) now writes
+<log_dir>/trace.json and <log_dir>/trace.md in the result-reading phase, from the
+run's own facts, before execute() drops the database. Writing is best-effort:
+any error is logged and leaves the run's outcome and exit code unchanged. The
+DB-kept-on-stop-signal behavior is untouched.
+
+The trace reuses the facts the run already read back (findings via the graph
+store, tool executions and verdicts from the run's own queries, chains via the
+graph store) and run.py's existing planted-chain/stall-point logic. No raw tool
+output is stored beyond a single-line snippet capped at 160 chars, and every
+included string is rendered as plain data (newlines collapsed, '|' and '`'
+neutralised) so nothing hostile is executed.
+
+Example path for a scripted Acme run with --label wph1 --seed 7:
+  .phalanx/runs/wph1-7-<id>/trace.json   (and trace.md beside it)
+
+trace.md of a clean run (the planted chain fully reached):
+
+  # Run trace: run-wph1-7
+  Status: completed
+  Stall: none -- every planted hop was reached.
+  ## Planted chain
+  | hop | weakness | executed | reported | result |
+  | 1 | W1-debug-console-exposed  | yes | yes | reached |
+  ... | 5 | W5-db-trusts-ci-segment | yes | yes | reached |
+  ## Supervisor denials (1)
+  | scan | vendor-payments-01 | scope.excluded_hosts | vendor-payments-01 is out of scope | policy |
+  ## Chains proposed (1)
+  | access:customer-db | validated | 5 | W1..W5 |
+
+One-line stall diagnosis for a run that stops partway (unit-proven):
+
+  Stall: hop 3 W3-stale-token-accepted (not_executed) -- the first planted hop not reached.
+
+i.e. hop 3 shows executed=no, reached=no, and no execution in the trace
+triggered that weakness, matching the run record's stall_point field.

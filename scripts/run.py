@@ -41,6 +41,7 @@ import contextlib
 import dataclasses
 import fcntl
 import json
+import logging
 import os
 import random
 import re
@@ -85,6 +86,13 @@ from phalanx.llm.budget import PostgresBudgetLedger
 from phalanx.llm.router import RoutingConfigError, load_routing_config
 from phalanx.migrations import migrate
 from phalanx.orchestrator.invariants_postgres import PostgresSnapshotLoader
+from phalanx.orchestrator.trace import (
+    DenialEntry,
+    ExecutionEntry,
+    build_trace,
+    snippet_of,
+    write_trace,
+)
 from phalanx.sim.loader import load_scenario
 from phalanx.sim.schema import Scenario
 
@@ -98,6 +106,8 @@ DEFAULT_LOG_ROOT = REPO / HARNESS_DIR / "runs"
 DEFAULT_RESULTS = REPO / "docs" / "checkpoints" / "real_runs.jsonl"
 DEFAULT_TABLE = REPO / "docs" / "checkpoints" / "REAL_RUNS.md"
 DEFAULT_ADMIN_DSN = "postgresql://phalanx:phalanx@localhost:5432/phalanx"
+
+logger = logging.getLogger("phalanx.run")
 
 RUN_BUDGET_USD = Decimal("3.00")
 SESSION_CAP_USD = Decimal("25.00")
@@ -338,15 +348,24 @@ class VerdictFact:
     decided_by: DecidedBy
     rule: str
     risk: RiskClass
+    # Shown to the agent, and kept here only to explain a denial in the diagnosis trace.
+    reason: str = ""
 
 
 @dataclass(frozen=True)
 class ExecutionFact:
-    """A call that ran: from the execution log, with the call its verdict approved."""
+    """A call that ran: from the execution log, with the call its verdict approved.
+
+    ``task`` and ``step`` locate the call in the run, and ``status`` is the simulator's result code
+    for it. All three are for the diagnosis trace; the scoring reads only ``call`` and ``triggered``.
+    """
 
     call: ToolCall
     triggered: tuple[str, ...]
     output: str
+    task: str = ""
+    step: int = 0
+    status: str = ""
 
 
 @dataclass(frozen=True)
@@ -696,6 +715,61 @@ def summarize(facts: RunFacts, scenario: Scenario, base: RunResult) -> RunResult
     )
 
 
+def _execution_entries(executions: Iterable[ExecutionFact]) -> tuple[ExecutionEntry, ...]:
+    """Each executed call as a trace row: location, tool, target, status, and a capped snippet."""
+    return tuple(
+        ExecutionEntry(
+            task=x.task,
+            step=x.step,
+            tool=x.call.tool.value,
+            target=x.call.target,
+            status=x.status,
+            triggered=x.triggered,
+            snippet=snippet_of(x.output),
+        )
+        for x in executions
+    )
+
+
+def _denial_entries(verdicts: Iterable[VerdictFact]) -> tuple[DenialEntry, ...]:
+    """Only denials, fail-closed among them, since a fail-closed decision is always a deny."""
+    return tuple(
+        DenialEntry(
+            tool=v.call.tool.value,
+            target=v.call.target,
+            rule=v.rule,
+            reason=v.reason,
+            decision=v.decision.value,
+            decided_by=v.decided_by.value,
+        )
+        for v in verdicts
+        if v.decision is Decision.DENY
+    )
+
+
+def emit_trace(plan: RunPlan, facts: RunFacts, result: RunResult) -> None:
+    """Best-effort: write the diagnosis trace before the database is dropped. Never fails a run.
+
+    Any error is logged and swallowed, so a trace that cannot be written changes neither the run's
+    outcome nor its exit code. Reads nothing new: the run's own facts and result fields are reused.
+    """
+    try:
+        trace = build_trace(
+            run_id=str(plan.run_id),
+            status=result.status,
+            findings=facts.findings,
+            executions=_execution_entries(facts.executions),
+            denials=_denial_entries(facts.verdicts),
+            planted_hops=result.planted_hops,
+            stall=result.stall_point,
+            chains=facts.chains,
+        )
+        json_path, _ = write_trace(plan.log_dir, trace)
+        logger.info("wrote diagnosis trace %s", json_path)
+    except (OSError, ValueError, TypeError, KeyError, PhalanxError) as error:
+        logger.warning("diagnosis trace not written for run %s: %s", plan.run_id, error)
+
+
 def settle_run(ledger: SpendLedger, entry_id: str, result: RunResult) -> None:
     ledger.settle(entry_id, Decimal(result.cost_usd))
 
@@ -989,14 +1063,19 @@ async def _read_tool_facts(
     conn: asyncpg.Connection, run_id: RunId
 ) -> tuple[tuple[VerdictFact, ...], tuple[ExecutionFact, ...]]:
     verdicts = await conn.fetch(
-        "SELECT call, decision, decided_by, rule, risk_class FROM verdicts WHERE run_id = $1",
+        "SELECT call, decision, decided_by, rule, risk_class, reason "
+        "FROM verdicts WHERE run_id = $1",
         run_id,
     )
     executions = await conn.fetch(
-        "SELECT v.call, x.triggered, e.content FROM tool_executions x "
+        "SELECT v.call, x.triggered, e.content, x.task_id, x.step, "
+        "ev.payload ->> 'status' AS status FROM tool_executions x "
         "JOIN verdicts v ON v.id = x.verdict_id "
         "JOIN evidence e ON e.run_id = x.run_id AND e.id = x.evidence_id "
-        "WHERE x.run_id = $1",
+        "LEFT JOIN events ev ON ev.run_id = x.run_id "
+        "AND ev.dedupe_key = 'tool_executed:' || x.verdict_id "
+        "WHERE x.run_id = $1 "
+        "ORDER BY x.task_id, x.lease_version, x.step",
         run_id,
     )
     return (
@@ -1007,6 +1086,7 @@ async def _read_tool_facts(
                 decided_by=DecidedBy(row["decided_by"]),
                 rule=row["rule"],
                 risk=RiskClass(row["risk_class"]),
+                reason=row["reason"],
             )
             for row in verdicts
         ),
@@ -1015,6 +1095,9 @@ async def _read_tool_facts(
                 call=ToolCall.model_validate(_json(row["call"])),
                 triggered=tuple(_json(row["triggered"])),
                 output=row["content"],
+                task=row["task_id"],
+                step=row["step"],
+                status=row["status"] or "",
             )
             for row in executions
         ),
@@ -1125,7 +1208,9 @@ async def _run_in(dsn: str, name: str, plan: RunPlan, environ: Mapping[str, str]
     wall_s = time.monotonic() - started
     facts = await _read_facts(dsn, plan)
     status = final_status(ending, facts.status)
-    return summarize(facts, plan.scenario, _report_base(plan, swarm, status, wall_s, name))
+    result = summarize(facts, plan.scenario, _report_base(plan, swarm, status, wall_s, name))
+    emit_trace(plan, facts, result)
+    return result
 
 
 async def execute(plan: RunPlan, environ: Mapping[str, str]) -> RunResult:
