@@ -39,6 +39,7 @@ from phalanx.core.errors import PermanentError
 from phalanx.core.types import (
     Capability,
     ChainSearchPayload,
+    HostId,
     ProbePayload,
     ReconPayload,
     Run,
@@ -110,7 +111,11 @@ class _Stores:
 
 
 def build_role_resolver(
-    *, entry: frozenset[Capability], target: Capability, settings: Settings
+    *,
+    entry: frozenset[Capability],
+    target: Capability,
+    settings: Settings,
+    crown_jewel_host: HostId | None = None,
 ) -> RoleResolver:
     """Which role runs a task, decided by its payload. Roles hold no state, so this is pure."""
     tokens = settings.worker_agent_max_output_tokens
@@ -120,6 +125,7 @@ def build_role_resolver(
         target=target,
         max_hops=settings.worker_chain_max_hops,
         max_output_tokens=tokens,
+        crown_jewel_host=crown_jewel_host,
     )
     validator = ValidatorRole(max_output_tokens=tokens)
 
@@ -370,6 +376,7 @@ async def open_worker(
             entry=simulator.entry_state().capabilities,
             target=scenario.crown_jewel.capability,
             settings=settings,
+            crown_jewel_host=scenario.crown_jewel.host,
         )
         async with _open_model(options, settings, routing, db) as opened:
             model = wrap_model(opened)

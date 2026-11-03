@@ -19,10 +19,10 @@ from phalanx.agents.roles.common import fence_untrusted, hop_view, parse_subject
 from phalanx.agents.types import CommitContext, CommitPlan, TaskContext
 from phalanx.core.chains import find_chains
 from phalanx.core.ids import chain_id, task_id
+from phalanx.core.linking import assemble_hops, link_findings
 from phalanx.core.types import (
     Capability,
     Chain,
-    ChainHop,
     ChainId,
     EventDraft,
     EventType,
@@ -60,16 +60,45 @@ def _as_weakness(finding: Finding) -> Weakness | None:
     )
 
 
-def _hops(finding: Finding) -> tuple[ChainHop, ...]:
-    """One record per replay call, so a replay runs everything the finding says it takes.
+def _capability_sequences(
+    entry: frozenset[Capability],
+    target: Capability,
+    recorded: Mapping[FindingId, Finding],
+    *,
+    max_hops: int,
+) -> tuple[tuple[FindingId, ...], ...]:
+    """The first path, unchanged: chains whose capability names line up (via ``find_chains``)."""
+    weaknesses = (_as_weakness(finding) for finding in recorded.values())
+    usable = (weakness for weakness in weaknesses if weakness is not None)
+    found = find_chains(entry, usable, target, max_length=max_hops)
+    return tuple(tuple(FindingId(step.id) for step in steps) for steps in found)
 
-    Nothing is trimmed: which calls truly trigger is ground truth, and this search reads only
-    claims. So the validator judges these records as one hop per finding: see ``first_idle_hop``.
+
+def _candidate_sequences(
+    entry: frozenset[Capability],
+    target: Capability,
+    recorded: Mapping[FindingId, Finding],
+    *,
+    max_hops: int,
+    crown_jewel_host: HostId | None,
+) -> tuple[tuple[FindingId, ...], ...]:
+    """Capability-name candidates first, then dataflow ones, each finding-set kept once.
+
+    A set found both ways keeps its capability-name ordering, so the first path's output is exactly
+    as before; a set only the dataflow search reaches keeps that search's canonical ordering.
     """
-    return tuple(
-        ChainHop(finding_id=finding.id, call=call, requires=finding.requires, grants=finding.grants)
-        for call in finding.replay
+    capability = _capability_sequences(entry, target, recorded, max_hops=max_hops)
+    dataflow = link_findings(
+        entry, target, recorded, max_hops=max_hops, crown_jewel_host=crown_jewel_host
     )
+    ordered: list[tuple[FindingId, ...]] = []
+    seen: set[frozenset[FindingId]] = set()
+    for sequence in (*capability, *dataflow):
+        key = frozenset(sequence)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(sequence)
+    return tuple(ordered)
 
 
 def propose_chains(
@@ -79,20 +108,28 @@ def propose_chains(
     findings: Iterable[Finding],
     *,
     max_hops: int,
+    crown_jewel_host: HostId | None = None,
 ) -> tuple[Chain, ...]:
-    """Every irredundant chain the findings claim to form, in the order the search returns them."""
+    """Every irredundant candidate chain, by capability-name and by evidence dataflow, deduped.
+
+    Capability-name linking is the first path and is unchanged. The dataflow search adds candidates
+    whose hops carry a concrete artifact across even when the agents named the capability
+    differently, anchoring a hop that acts on the crown-jewel host. Hop calls have empty or
+    placeholder fields filled from earlier hops. The validator still decides truth from execution.
+    """
     recorded = {finding.id: finding for finding in findings}
-    weaknesses = (_as_weakness(finding) for finding in recorded.values())
-    usable = (weakness for weakness in weaknesses if weakness is not None)
-    found = find_chains(entry, usable, target, max_length=max_hops)
-    hop_lists = (
-        tuple(hop for step in steps for hop in _hops(recorded[FindingId(step.id)]))
-        for steps in found
+    sequences = _candidate_sequences(
+        entry, target, recorded, max_hops=max_hops, crown_jewel_host=crown_jewel_host
     )
-    return tuple(
-        Chain(id=chain_id(run_id, hops), run_id=run_id, target=target, hops=hops)
-        for hops in hop_lists
-    )
+    chains: list[Chain] = []
+    seen: set[ChainId] = set()
+    for sequence in sequences:
+        hops = assemble_hops(sequence, recorded)
+        identity = chain_id(run_id, hops)
+        if identity not in seen:
+            seen.add(identity)
+            chains.append(Chain(id=identity, run_id=run_id, target=target, hops=hops))
+    return tuple(chains)
 
 
 def _validate_draft(run_id: RunId, chain: ChainId) -> TaskDraft:
@@ -131,6 +168,8 @@ class ChainerRole:
     target: Capability
     max_hops: int
     max_output_tokens: int
+    # The engagement objective's host, used only to anchor a hop that acts on it. Not ground truth.
+    crown_jewel_host: HostId | None = None
 
     @property
     def model_role(self) -> ModelRole:
@@ -147,7 +186,14 @@ class ChainerRole:
         return None
 
     def _search(self, run_id: RunId, findings: Iterable[Finding]) -> tuple[Chain, ...]:
-        return propose_chains(run_id, self.entry, self.target, findings, max_hops=self.max_hops)
+        return propose_chains(
+            run_id,
+            self.entry,
+            self.target,
+            findings,
+            max_hops=self.max_hops,
+            crown_jewel_host=self.crown_jewel_host,
+        )
 
     def render_first_message(self, context: TaskContext) -> str:
         chains = self._search(context.task.run_id, context.graph.findings)
