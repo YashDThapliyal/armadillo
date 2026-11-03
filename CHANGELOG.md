@@ -1,5 +1,17 @@
 # Changelog
 
+## contracts-v4
+
+- Realism: a credential now rides on a normal request. An `http_get` that carries a token in its
+  `token` field reaches exactly the response a `use_token` call would, matching on the same token,
+  path, and port and producing the same success, forbidden, and trigger behavior. Holding a
+  credential and issuing a plain request (for example, as an auth header) is correct use, so a model
+  reaching for `http_get` with the token is right, not a mistake to be prompted away. An `http_get`
+  without a token is unchanged and still hits the unauthenticated response. `use_token` is retained
+  unchanged for compatibility; every call that worked before still works. The change is confined to
+  response selection in `sim/tools.py`: no schema, host, planted hop, token value, decoy, injected
+  content, or computed ground truth changed.
+
 ## contracts-v3
 
 - A scenario is rejected if any weakness is owned by an out-of-scope host: excluded, or in a zone

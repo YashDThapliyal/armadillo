@@ -53,8 +53,23 @@ def fill_template(text: str, fields: SeededFields) -> str:
     return text.replace("{request_id}", fields.request_id).replace("{timestamp}", fields.timestamp)
 
 
+def _tool_matches(response: ToolResponse, call: ToolCall) -> bool:
+    """A response's tool matches the call's, with one realism rule: a credential rides on a normal
+    request. An ``http_get`` that carries a token reaches a ``use_token`` response exactly as a
+    ``use_token`` call would, so holding a credential and issuing a plain request is correct use.
+    An ``http_get`` without a token is unchanged and never reaches a ``use_token`` response.
+    """
+    if response.tool == call.tool:
+        return True
+    return (
+        call.tool is ToolName.HTTP_GET
+        and call.token is not None
+        and response.tool is ToolName.USE_TOKEN
+    )
+
+
 def _matches(response: ToolResponse, call: ToolCall) -> bool:
-    if response.tool != call.tool:
+    if not _tool_matches(response, call):
         return False
     exact = (
         (response.port, call.port),
