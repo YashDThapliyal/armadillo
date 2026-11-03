@@ -1,0 +1,1 @@
+WP-K.1 real baseline: recovered from worktree after the agent timed out before committing; verified by gate.
