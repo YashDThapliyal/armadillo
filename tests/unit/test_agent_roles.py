@@ -641,6 +641,38 @@ class TestSpecialist:
         assert outcome.status is OutcomeStatus.DEAD_LETTERED
         assert model.requests == []
 
+    async def test_a_credential_from_the_intel_view_drives_a_live_protected_read(self) -> None:
+        """Change 3, end to end on the scripted model. A credential leaked on web-01 reaches a
+        specialist on db-01 only through the run-wide intel view: db-01's own slice excludes it.
+        A live, token-gated call carrying that exact value reads the protected resource, and its
+        output lands as new ground-truth evidence and a real grant to reason over.
+        """
+        rig = await rigged()
+        # Leaked on web-01, under a secret-kind capability, so the assembler surfaces its value;
+        # the replay carries the same literal a token-gated call needs.
+        await rig.record_finding(
+            "leaked-db-credential",
+            grants=frozenset({Capability("secret:db-token")}),
+            replay=(READ,),
+        )
+        # The gated response demands these capabilities, so grant them or the live read is refused.
+        await rig.graph.grant(RUN, frozenset({DB_TOKEN, INTERNAL}))
+
+        script = {"specialist": {"db-01:5432": [act(READ), answer()]}}
+        outcome, model = await rig.run(
+            probe("db-01", 5432, "database"), specialist("database"), script
+        )
+
+        assert outcome.status is OutcomeStatus.COMMITTED
+        # The value reached this host only through the intel view, not db-01's per-host slice.
+        first_message = model.requests[0].messages[0].content
+        assert "Discovered across the whole run" in first_message
+        assert "abc123" in first_message
+        # The live, token-gated call ran and produced new evidence and the real target grant.
+        (execution,) = await rig.executions.for_attempt(outcome.task_id, outcome.lease_version)
+        assert execution.evidence_id == evidence_id(READ_OUTPUT)
+        assert TARGET in execution.granted
+
 
 class TestFollowUps:
     def test_a_probe_per_usable_service_and_never_the_task_itself(self) -> None:
