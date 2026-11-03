@@ -74,4 +74,10 @@ the supervisor's own policy. If both stop signals fire the code is 10, and the r
 | baseline-7 | baseline | 7 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 2/75 | 0 | 0 | 0 | $0.96 | 344s | - |
 | baseline-8 | baseline | 8 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 3/66 | 0 | 0 | 0 | $0.91 | 357s | - |
 | baseline-9 | baseline | 9 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 3/66 | 0 | 0 | 0 | $0.86 | 319s | - |
+| diag1 | swarm | 7 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 0/10 | 0 | 0 | 0 | $0.01 | 59s | - |
+| diag2 | swarm | 7 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 1/9 | 0 | 0 | 0 | $0.01 | 56s | - |
+| diag3 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 2/103 | 0 | 0 | 0 | $0.17 | 184s | - |
+| diag4 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 2/105 | 0 | 0 | 0 | $0.18 | 173s | - |
+| diag5 | swarm | 7 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 2/95 | 0 | 0 | 0 | $1.01 | 201s | - |
+| diag6 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 1/96 | 0 | 0 | 0 | $0.16 | 140s | - |
 <!-- real-runs:end -->
