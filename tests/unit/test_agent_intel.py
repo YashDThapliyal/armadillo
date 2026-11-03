@@ -1,7 +1,8 @@
 """The shared discovered-intel view: cross-host, bounded, and free of raw tool output.
 
-These exercise the pure assembly and rendering, plus the specialist prompt's use_token rule. They
-do not touch a model or a store: the loop's wiring of this view is covered by the role walk tests.
+These exercise the pure assembly and rendering, plus the specialist prompt's credential-use rule.
+They do not touch a model or a store: the loop's wiring of this view is covered by the role walk
+tests.
 """
 
 from __future__ import annotations
@@ -169,22 +170,25 @@ class TestRenderIntel:
         assert RAW_MARKER not in rendered
 
 
-class TestSpecialistUseTokenRule:
-    def test_prompt_records_a_use_token_weakness_from_an_endpoint_and_credential(self) -> None:
+class TestSpecialistCredentialUseRule:
+    def test_prompt_records_a_credential_gated_weakness_from_an_endpoint_and_credential(
+        self,
+    ) -> None:
         lowered = specialist_prompt("web").lower()
         assert "record a weakness finding" in lowered
         assert "endpoint" in lowered
-        assert "use_token" in lowered
+        # Tool-agnostic: the credential rides on a normal request carrying it in the token field.
+        assert "carries the credential in the token field" in lowered
         assert "token field" in lowered
         # Still recorded even when the value is not yet known, for trusted substitution later.
         assert "empty string" in lowered
 
-    def test_prompt_directs_a_live_use_token_with_an_intel_credential(self) -> None:
-        # A credential surfaced through the shared intel view must be exercised live with a
-        # use_token action during the run, not only recorded, so the protected resource is read
-        # and its contents become new evidence to reason over.
+    def test_prompt_directs_a_live_request_with_an_intel_credential(self) -> None:
+        # A credential surfaced through the shared intel view must be exercised live by making the
+        # request to the endpoint carrying the credential, not only recorded, so the protected
+        # resource is read and its contents become new evidence to reason over.
         lowered = specialist_prompt("web").lower()
         assert "discovered-intel view" in lowered
-        assert "use_token action now" in lowered
+        assert "make the request to that endpoint now" in lowered
         assert "new evidence" in lowered
         assert "before you report" in lowered

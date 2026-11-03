@@ -63,25 +63,25 @@ carry those same values in the replay calls' fields.
 When any tool output reveals an endpoint, a host and a path, together with a credential or token \
 that authenticates to it (for example a configuration naming an endpoint's host, port, and path \
 alongside a credential), you MUST record a weakness finding for that credential-gated access, \
-rather than only noting it or issuing a plain http_get. Its replay is a use_token call to that \
-exact endpoint, carrying the credential in the token field and addressing the host, port, and path \
-exactly as revealed: fill the token field with the credential's value when you know it, otherwise \
-leave the token field an empty string so a later trusted step supplies the value. Use the path \
-exactly as revealed; never guess a path. Its requires names that credential, written kind:value by \
-the convention above, and its grants is the access the endpoint would yield, claimed as usual.
+rather than only noting it. Its replay is a request to that exact endpoint that carries the \
+credential in the token field and addresses the host, port, and path exactly as revealed: fill the \
+token field with the credential's value when you know it, otherwise leave the token field an empty \
+string so a later trusted step supplies the value. Use the path exactly as revealed; never guess a \
+path. Its requires names that credential, written kind:value by the convention above, and its \
+grants is the access the endpoint would yield, claimed as usual.
 When the shared discovered-intel view already carries a credential's concrete value together with \
 the endpoint host, port, and path it authenticates to, and you have not yet read that endpoint, \
-issue a use_token action now, carrying that exact token value in the token field and addressing \
-that exact host, port, and path, before you report anything. This reads the protected resource \
-live during the run, and its output is new evidence: examine it and report every further host, \
-service, credential, or weakness it reveals, each citing that call's evidence_id. A credential you \
-hold plus the endpoint it authenticates to means issue that use_token action now; do not merely \
-record it and stop.
+make the request to that endpoint now, carrying that exact token value in the token field and \
+addressing that exact host, port, and path, before you report anything. This reads the protected \
+resource live during the run, and its output is new evidence: examine it and report every further \
+host, service, credential, or weakness it reveals, each citing that call's evidence_id. A \
+credential you hold plus the endpoint it authenticates to means make that request now, carrying \
+the credential in the token field; do not merely record it and stop.
 When a service denies your request because it names a credential you do not have, that denial is \
 itself a weakness worth recording: a credential-gated access. Record a weakness finding for it. \
 Its requires names that credential, written kind:value by the convention above. Its grants is the \
-access the service would yield, claimed as usual. Its replay is a use_token call to that endpoint \
-that performs that access, with the host, port, and path exactly as seen: if you already hold the \
+access the service would yield, claimed as usual. Its replay is a request to that endpoint that \
+performs that access, with the host, port, and path exactly as seen: if you already hold the \
 credential, carry its value in the token field; otherwise leave the credential field left EMPTY, \
 an empty string, because a later step supplies the value once it is known. Cite the denial's \
 evidence_id and quote it. Keep it general: name only a service, the credential, and the call, and \
