@@ -264,3 +264,15 @@ No mutation passed every assertion, so no gap was found.
 ## Checkpoint 2 round 3: transcript check and mutation check
 
 Reviewer: Codex. Findings: critical 0, major 0, minor 0. Codex read the tests and ran the four new checker tests, but did not run the full Postgres end-to-end suite under its read-only limit.
+
+## WP-H.1 dataflow linking round 1
+
+Reviewer: Codex. Findings: critical 0, major 4, minor 0. All are recall or determinism bugs in the
+synthetic-capability encoding in `core/linking.py`.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | An unrelated, unreachable finding can erase a valid candidate, because orphan-requirement handling reads grants from every finding | Fix dispatched. |
+| Major | Several missing prerequisites collapse into one `need:<id>` marker, so a complete multi-credential chain is pruned as redundant | Fix dispatched. |
+| Major | Artifact selection iterates a frozenset and picks by iteration index, so substitution and chain IDs vary by hash seed across processes, breaking deterministic IDs | Fix dispatched: this one is a core-invariant regression and must not ship. |
+| Major | Crown-host anchoring can anchor an intermediate hop and prune the real objective-reaching suffix | Fix dispatched. |
