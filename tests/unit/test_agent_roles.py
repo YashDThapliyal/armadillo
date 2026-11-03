@@ -1031,6 +1031,18 @@ class TestPrompts:
         assert "verbatim" in prompt
         assert "replay" in prompt
 
+    @pytest.mark.parametrize("kind", ["web", "database"])
+    def test_a_specialist_records_credential_gated_weaknesses(self, kind: str) -> None:
+        # A denial for a missing credential is still a weakness: it must be recorded with a replay
+        # whose credential field is left empty, so a later step can supply the value.
+        prompt = specialist(kind).system_prompt
+        lowered = prompt.lower()
+        assert "credential-gated" in lowered
+        assert "denies" in lowered or "denial" in lowered
+        assert "empty" in lowered
+        # The empty credential field lets trusted code substitute an earlier finding's value.
+        assert "credential field left empty" in lowered
+
     @pytest.mark.parametrize(
         "role",
         [RECON, specialist("web"), specialist("database"), CHAINER, VALIDATOR],
