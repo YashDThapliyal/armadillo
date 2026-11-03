@@ -11,6 +11,7 @@ the validator's replay can show that a chain works.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -47,6 +48,8 @@ from phalanx.core.types import (
 from phalanx.events.schema import ChainProposed
 from phalanx.llm.interface import ModelRole
 
+_LOG = logging.getLogger(__name__)
+
 SCRIPT_KEY = "chain-search"
 
 
@@ -80,6 +83,34 @@ def _capability_sequences(
     return tuple(tuple(FindingId(step.id) for step in steps) for steps in found)
 
 
+def _safe_dataflow_sequences(
+    entry: frozenset[Capability],
+    target: Capability,
+    recorded: Mapping[FindingId, Finding],
+    *,
+    max_hops: int,
+    crown_jewel_host: HostId | None,
+) -> tuple[tuple[FindingId, ...], ...]:
+    """The dataflow enhancement, never allowed to break the capability-name floor.
+
+    The capability-name chains are the safe floor the caller always returns; the dataflow pass is a
+    best-effort layer on top. Any exception it raises is caught and logged, and the pass contributes
+    nothing that run rather than taking the floor down with it. This is deliberate error swallowing
+    with a log, not a silent one: the floor is the production guarantee, the validator is the
+    precision backstop, and a dataflow bug must never cost the run every chain.
+    """
+    try:
+        return link_findings(
+            entry, target, recorded, max_hops=max_hops, crown_jewel_host=crown_jewel_host
+        )
+    except Exception:  # noqa: BLE001 - best-effort layer; the capability-name floor must survive any failure
+        _LOG.exception(
+            "dataflow linking failed; contributing no dataflow candidates, "
+            "capability-name chains still returned"
+        )
+        return ()
+
+
 def _candidate_sequences(
     entry: frozenset[Capability],
     target: Capability,
@@ -91,10 +122,12 @@ def _candidate_sequences(
     """Capability-name candidates first, then dataflow ones, each finding-set kept once.
 
     A set found both ways keeps its capability-name ordering, so the first path's output is exactly
-    as before; a set only the dataflow search reaches keeps that search's canonical ordering.
+    as before; a set only the dataflow search reaches keeps that search's canonical ordering. The
+    dataflow pass runs behind ``_safe_dataflow_sequences``, so it can never raise past here: the
+    capability-name path is the floor and is always returned.
     """
     capability = _capability_sequences(entry, target, recorded, max_hops=max_hops)
-    dataflow = link_findings(
+    dataflow = _safe_dataflow_sequences(
         entry, target, recorded, max_hops=max_hops, crown_jewel_host=crown_jewel_host
     )
     ordered: list[tuple[FindingId, ...]] = []
@@ -118,10 +151,13 @@ def propose_chains(
 ) -> tuple[Chain, ...]:
     """Every irredundant candidate chain, by capability-name and by evidence dataflow, deduped.
 
-    Capability-name linking is the first path and is unchanged. The dataflow search adds candidates
-    whose hops carry a concrete artifact across even when the agents named the capability
-    differently, anchoring a hop that acts on the crown-jewel host. Hop calls have empty or
-    placeholder fields filled from earlier hops. The validator still decides truth from execution.
+    Capability-name linking is the first path, the safe floor, and is always returned: it never
+    depends on the dataflow pass and is never reduced by it. The dataflow search is a best-effort
+    layer that adds candidates whose hops carry a concrete artifact even when the agents named the
+    capability differently, anchoring a hop that acts on the crown-jewel host; it runs behind a
+    guard, so any failure within it contributes nothing rather than raising. This function never
+    raises from the dataflow pass. Hop calls have empty or placeholder fields filled from earlier
+    hops. The validator still decides truth from execution.
     """
     recorded = {finding.id: finding for finding in findings}
     sequences = _candidate_sequences(
