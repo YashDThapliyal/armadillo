@@ -30,7 +30,13 @@ from phalanx.agents.roles import (
     recon_draft,
 )
 from phalanx.agents.roles.common import Subject, discovery_follow_ups, parse_subject
-from phalanx.agents.types import OutcomeStatus, Role, TaskOutcome
+from phalanx.agents.types import (
+    CommitContext,
+    OutcomeStatus,
+    Role,
+    TaskContext,
+    TaskOutcome,
+)
 from phalanx.core.errors import BudgetExhaustedError, ModelTimeoutError
 from phalanx.core.ids import (
     chain_id,
@@ -54,10 +60,12 @@ from phalanx.core.types import (
     EvidenceRef,
     Finding,
     FindingKind,
+    GraphSlice,
     JudgeVerdict,
     NodeKind,
     NodeStatus,
     ProbePayload,
+    ReconPayload,
     Run,
     RunId,
     Task,
@@ -528,6 +536,40 @@ class TestRecon:
         probes = rig.tasks(TaskType.PROBE)
         assert [task.id for task in probes] == [task_id(RUN, TaskType.PROBE, "web-01:80")]
         assert probes[0].payload == ProbePayload(host="web-01", service_kind="web", port=80)
+
+    def test_build_commit_queues_a_probe_for_every_discovered_service(self) -> None:
+        def service(subject: str, key: str) -> Finding:
+            cited = EvidenceRef(evidence_id=evidence_id(LEAK_OUTPUT), quote=LEAK_QUOTE)
+            return Finding(
+                id=finding_id(RUN, FindingKind.SERVICE, subject, key),
+                run_id=RUN,
+                reported_by=OWN,
+                kind=FindingKind.SERVICE,
+                subject=subject,
+                key=key,
+                title=key,
+                evidence=(cited,),
+            )
+
+        task = Task(
+            id=task_id(RUN, TaskType.RECON, "dmz"),
+            run_id=RUN,
+            type=TaskType.RECON,
+            payload=ReconPayload(zone="dmz"),
+            max_attempts=1,
+        )
+        discovered = (("web-01:80", "web"), ("app-01:443", "web"), ("db-01:5432", "database"))
+        findings = tuple(service(subject, key) for subject, key in discovered)
+        context = CommitContext(
+            context=TaskContext(task=task, graph=GraphSlice()), findings=findings
+        )
+
+        plan = RECON.build_commit(context)
+
+        assert {draft.id for draft in plan.follow_ups} == {
+            task_id(RUN, TaskType.PROBE, subject) for subject, _ in discovered
+        }
+        assert all(draft.type is TaskType.PROBE for draft in plan.follow_ups)
 
     async def test_two_recon_tasks_merge_into_one_finding_and_one_probe(self) -> None:
         rig = await rigged()
@@ -1042,6 +1084,16 @@ class TestPrompts:
         assert "empty" in lowered
         # The empty credential field lets trusted code substitute an earlier finding's value.
         assert "credential field left empty" in lowered
+
+    @pytest.mark.parametrize("kind", ["web", "database"])
+    def test_a_specialist_uses_a_held_credential_against_its_endpoint(self, kind: str) -> None:
+        # A revealed credential must be exercised with the use_token tool against the endpoint it
+        # authenticates to, at the path exactly as seen, not left to a vague http_get.
+        lowered = specialist(kind).system_prompt.lower()
+        assert "use_token" in lowered
+        assert "token field" in lowered
+        assert "exactly as revealed" in lowered or "exactly as seen" in lowered
+        assert "never guess a path" in lowered
 
     @pytest.mark.parametrize(
         "role",
