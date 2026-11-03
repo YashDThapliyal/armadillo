@@ -45,19 +45,27 @@ def test_shipped_accounting_reserves_an_upper_bound() -> None:
     assert accounting.framing_margin_tokens > 0
 
 
-def test_shipped_routes_send_cheap_and_strong_roles_to_matching_models_on_both_providers() -> None:
+def test_shipped_routes_keep_specialist_cheapest_with_openai_primaries() -> None:
     config = load_routing_config(ROUTING_YAML)
     rate = {role: config.models[r.model].output_usd_per_mtok for role, r in config.roles.items()}
 
-    cheap = {rate[ModelRole.RECON], rate[ModelRole.SPECIALIST]}
-    strong = {rate[ModelRole.CHAINER], rate[ModelRole.VALIDATOR], rate[ModelRole.JUDGE]}
-    assert max(cheap) < min(strong)
-    assert {route.provider for route in config.roles.values()} == {
-        Provider.ANTHROPIC,
-        Provider.OPENAI,
+    # Hero config: recon is now a strong reasoning role (gpt-6.1-sol for DMZ coverage); only the
+    # high-frequency specialist stays cheap, strictly cheaper than every strong role incl. recon.
+    strong = {
+        rate[ModelRole.RECON],
+        rate[ModelRole.CHAINER],
+        rate[ModelRole.VALIDATOR],
+        rate[ModelRole.JUDGE],
     }
-    assert config.roles[ModelRole.RECON].model == "claude-haiku-5-5"
-    # The owner routes the strong reasoning roles to their OpenAI credits; recon stays on Anthropic.
+    assert rate[ModelRole.SPECIALIST] < min(strong)
+    # Hero config routes every primary to OpenAI; Anthropic is no longer any role's primary.
+    assert {route.provider for route in config.roles.values()} == {Provider.OPENAI}
+    # Both providers are still used by the system: Anthropic appears across primaries-plus-failover.
+    used = {route.provider for role in ModelRole for route in config.routes_for(role)}
+    assert used == {Provider.ANTHROPIC, Provider.OPENAI}
+    # Recon is no longer cheap Anthropic haiku; it is the strong OpenAI model, like the judge.
+    assert config.roles[ModelRole.RECON].model == "gpt-6.1-sol"
+    assert config.roles[ModelRole.RECON].provider is Provider.OPENAI
     assert config.roles[ModelRole.JUDGE].provider is Provider.OPENAI
 
 
