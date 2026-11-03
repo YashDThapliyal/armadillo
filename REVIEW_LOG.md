@@ -305,3 +305,22 @@ finding contamination, but the search enumeration and artifact handling have the
 | Major | `_applicable` counts matching artifact strings as satisfied prerequisites, so one producer's several extracted strings cover two distinct requirements and a real second producer is dropped | Fix dispatched: satisfy distinct requirements, not string count. |
 | Major | A valid host-anchored chain is withheld when a speculative, unvalidated continuation merely names the target or touches the crown host | Fix dispatched: do not suppress the shorter valid candidate for an unvalidated continuation; offer both. |
 | Minor | A randomized test's carried artifact is shorter than the minimum and never exercises its dataflow edge | Fix dispatched. |
+
+## WP-H.1 dataflow linking round 4
+
+Reviewer: Codex. Findings: critical 0, major 4, minor 0. Three are performance on noisy graphs, one
+is a recall regression from the round-3 prerequisite fix. This is the fourth round still finding
+issues, so the resolution is to make the dataflow pass safe by construction rather than keep tuning:
+hard-bound its work and degrade to the cheap capability-name path when a graph is too noisy, and
+accept its remaining recall as documented best-effort with the validator as the precision backstop.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | O(n^2) candidate filter over tens of thousands of candidates can block the event loop past the lease | Fix dispatched: dedupe without pairwise comparison; cap candidates. |
+| Major | Budget exhaustion discards all accumulated candidates and returns empty, hiding discovered work | Fix dispatched: on exhaustion, keep what was found or degrade to the capability path, and signal incompleteness. |
+| Major | One finding leaking two real credentials is now unlinkable (round-3 fix overcorrected to one-prerequisite-per-producer) | Fix dispatched: a producer may satisfy multiple distinct requirements from distinct artifacts it genuinely recorded. |
+| Major | Relevance pruning recomputed once per finding, cubic before enumeration | Fix dispatched: compute the relevant set once. |
+
+Empirical note: real run of the single-agent baseline (seed 7) stalled at hop 3 like the swarm, so
+the linker is not the current blocker; the discovery bottleneck upstream is. The linker work here is
+to stop it regressing robustness, not to make it find the chain.
