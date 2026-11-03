@@ -54,7 +54,6 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from itertools import combinations
 
 from phalanx.core.errors import ScenarioInvalidError
 from phalanx.core.ids import normalize_target
@@ -96,6 +95,15 @@ _MAX_SEARCH_STATES = 50_000
 # combinatorial burst of host-anchored supersets can never hand the validator queue -- or the
 # irredundancy filter -- an unbounded candidate list. Set above any plausible real candidate count.
 _MAX_CANDIDATES = 512
+
+# Hard ceiling on the hop length the dataflow pass will consider, independent of the configured
+# ``worker_chain_max_hops`` (an unbounded ``PositiveInt``). Real chains run to about six hops, so
+# eight admits every realistic one while keeping the pass hard-bounded: no candidate exceeds this
+# many hops whatever the config asks, so neither the path-local search nor the redundancy filter can
+# be driven exponential by a large configured bound and starve the chainer's lease heartbeat. Recall
+# of any chain longer than this is deliberately traded for that bound; the capability-name floor is
+# unaffected and still runs under the full configured bound.
+_MAX_DATAFLOW_HOPS = 8
 
 
 class _SearchBudgetError(Exception):
@@ -219,12 +227,14 @@ class _Linker:
     def _distinct_artifacts(self, finding_id: FindingId, held_norms: frozenset[str]) -> int:
         """How many genuinely distinct held artifacts land in this finding's replay fields.
 
-        An artifact matches when its normalized value appears literally in a replay field. Matches
-        that are a substring of another match are then dropped, so the many strings one recorded
-        value extracts into -- a path and the long fragments inside it -- collapse to the one value
-        they came from, while two separately recorded artifacts (a username and a password, neither
-        inside the other) each still count. This is what tells a real multi-credential producer
-        apart from the round-3 path-fragment overcount.
+        An artifact matches when its normalized value appears literally in a replay field. A match
+        is then dropped when it is a substring of any *recorded* artifact on the path, not merely of
+        another match, so the many strings one recorded value extracts into -- a path and the long
+        fragments inside it -- collapse to the one value they came from even when the consumer
+        replays those fragments in separate fields rather than the whole path. Two separately
+        recorded artifacts (a username and a password, neither inside the other) each still count.
+        This is what tells a real multi-credential producer from the round-3 path-fragment overcount
+        and from a composite path double-counted through its fragments.
         """
         fields = self.fields[finding_id]
         matched = {
@@ -232,7 +242,9 @@ class _Linker:
             for norm in held_norms
             if len(norm) >= MIN_ARTIFACT_CHARS and any(norm in field for field in fields)
         }
-        distinct = [n for n in matched if not any(n != other and n in other for other in matched)]
+        distinct = [
+            n for n in matched if not any(n != other and n in other for other in held_norms)
+        ]
         return len(distinct)
 
     def _applicable(
@@ -435,9 +447,13 @@ def link_findings(
 
     Safe by construction: a graph too noisy to search bounded degrades to the capability-name path
     (an empty return here, which the chainer then unions with that path) and the degrade is logged,
-    never a silent empty. The guards and caps are ``_MAX_USABLE_FINDINGS``,
-    ``_MAX_RELEVANT_FINDINGS``, ``_MAX_SEARCH_STATES``, and ``_MAX_CANDIDATES``; the validator
-    remains the precision backstop.
+    never a silent empty. The hop length considered is hard-capped at ``_MAX_DATAFLOW_HOPS``
+    regardless of the configured ``max_hops``, so the search and the redundancy filter stay bounded
+    even under an unbounded configured bound. A candidate whose set has no valid ordering is skipped
+    in isolation (see ``_order_candidates``), never taking the other candidates down with it. The
+    guards and caps are ``_MAX_USABLE_FINDINGS``, ``_MAX_RELEVANT_FINDINGS``,
+    ``_MAX_DATAFLOW_HOPS``, ``_MAX_SEARCH_STATES``, and ``_MAX_CANDIDATES``; the validator remains
+    the precision backstop.
     """
     if target in entry:
         return ()
@@ -451,7 +467,8 @@ def link_findings(
             _MAX_USABLE_FINDINGS,
         )
         return ()
-    linker = _build_linker(entry, target, crown_jewel_host, max_hops, usable)
+    effective_hops = min(max_hops, _MAX_DATAFLOW_HOPS)
+    linker = _build_linker(entry, target, crown_jewel_host, effective_hops, usable)
     relevant = linker.relevant()
     if len(relevant) > _MAX_RELEVANT_FINDINGS:
         _LOG.warning(
@@ -469,7 +486,7 @@ def link_findings(
             len(completions),
         )
     minimal = _irredundant(completions, linker)
-    sequences = [linker.canonical(members) for members in minimal]
+    sequences = _order_candidates(minimal, linker)
     sequences.sort(key=lambda sequence: (len(sequence), list(sequence)))
     if len(sequences) > _MAX_CANDIDATES:
         _LOG.warning(
@@ -481,31 +498,47 @@ def link_findings(
     return tuple(sequences)
 
 
+def _order_candidates(
+    minimal: list[frozenset[FindingId]], linker: _Linker
+) -> list[tuple[FindingId, ...]]:
+    """Canonicalize each candidate set in isolation, skipping any that has no valid ordering.
+
+    ``_distinct_artifacts`` is not monotonic in the held artifact set -- adding a recorded value
+    that a later fragment is a substring of can lower an earlier hop's distinct count -- so a set
+    the search accepted need not have a greedy canonical ordering. Such a set is dropped with a log
+    line rather than raised, so one bad candidate can never discard the rest (nor the
+    capability-name floor the chainer unions these with).
+    """
+    ordered: list[tuple[FindingId, ...]] = []
+    for members in minimal:
+        try:
+            ordered.append(linker.canonical(members))
+        except ScenarioInvalidError:
+            _LOG.warning(
+                "dataflow linker skipped a candidate with no valid ordering (%d finding(s)); "
+                "the other candidates and the capability-name path are unaffected",
+                len(members),
+            )
+    return ordered
+
+
 def _irredundant(
     completions: set[frozenset[FindingId]], linker: _Linker
 ) -> list[frozenset[FindingId]]:
-    """Drop every candidate that strictly contains a name-reaching candidate, without the old
-    all-pairs comparison (quadratic in the candidate count, billions of pairs on a noisy graph).
+    """Drop every candidate that strictly contains a name-reaching candidate.
 
-    Name-reaching candidates are indexed by finding-set; a candidate is dropped when any of its
-    proper, non-empty sub-sets is in that index. Each candidate is tested against its own subsets
-    (at most ``2**max_hops`` of them, a small bounded factor) rather than against every other
-    candidate, so the pass is linear in the candidate count.
+    Each candidate is tested against the actual name-reaching candidates (a proper-subset check),
+    not by enumerating its own ``2**n`` subsets as before: with ``worker_chain_max_hops`` unbounded
+    that enumeration could be ``2**30`` for a long candidate and starve the heartbeat. Candidate
+    length is hard-capped at ``_MAX_DATAFLOW_HOPS`` and the name-reaching sets are themselves
+    candidates, so comparing against them is bounded. A host-anchored-only candidate suppresses
+    nothing: the validator may yet reject it, so a longer objective-reading candidate stands beside
+    it.
     """
-    name_reaching = frozenset(m for m in completions if linker.reaches_by_name(m))
+    name_reaching = [m for m in completions if linker.reaches_by_name(m)]
     if not name_reaching:
         return list(completions)
-    return [m for m in completions if not _has_proper_subset_in(m, name_reaching)]
-
-
-def _has_proper_subset_in(
-    members: frozenset[FindingId], index: frozenset[frozenset[FindingId]]
-) -> bool:
-    ordered = sorted(members)
-    for size in range(1, len(ordered)):  # proper, non-empty subsets only
-        if any(frozenset(combo) in index for combo in combinations(ordered, size)):
-            return True
-    return False
+    return [m for m in completions if not any(nr < m for nr in name_reaching)]
 
 
 def _is_fillable(value: str | None) -> bool:
