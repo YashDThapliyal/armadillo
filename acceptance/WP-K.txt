@@ -1,0 +1,79 @@
+WP-K: single-agent baseline (K.1) and eval harness with charts (K.2)
+=====================================================================
+
+What was built
+--------------
+evals/metrics.py   Part 10 metrics, pure (no Postgres, no model, no clock).
+evals/engine.py    Scripted run driver: real orchestrator + worker processes, own database,
+                   deadline + reap, reads back facts, drops the database. Never passes an API key.
+evals/baseline.py  Single-agent baseline: processes=1, concurrency=1, through the real agent loop
+                   and supervisor gate, same simulator and per-run budget as the swarm.
+evals/acme.py      Builds the Acme walk script from the scenario (reuses the swarm test builder).
+evals/charts.py    Scaling-curve charts as plain SVG (no plotting dependency; renders headless).
+evals/run.py       One command runs the matrix over seeds, writes the table + JSONL + charts, and
+                   prints the estimated cost and exact ledgered command for the paid experiments.
+docs/checkpoints/EVALS.md   How to run, the metrics, how to read the table, the real-model note.
+
+Verification (from the worktree)
+--------------------------------
+$ uv run ruff check .                 -> All checks passed!
+$ uv run ruff format --check .        -> 224 files already formatted
+$ uv run mypy --strict src            -> Success: no issues found in 98 source files
+$ uv run mypy --strict evals          -> Success: no issues found in 7 source files (quality; src is the gated path)
+$ uv run lint-imports                 -> Contracts: 2 kept, 0 broken.
+$ uv run pytest -q                     -> 3 failed, 3012 passed, 3 skipped in 411.80s
+
+The 3 failures are NOT from this WP and do not import evals:
+  - tests/unit/test_llm_router_config.py and test_llm_router_stack.py: two shipped-routing
+    assertions that the earlier "route strong roles to the OpenAI model" commits (90456c2,
+    a733648) already broke -- claude-opus-5-5 is now only a fallback, so it is never sent a tool
+    request. config/routing.yaml and src/phalanx/llm are outside this WP's files.
+  - tests/integration/test_uow_postgres.py::...::test_retry_after_success_returns_already_committed:
+    passes in isolation; flaky under full-suite parallel database load. Not touched here.
+This WP's only non-additive change is a 4-line per-file lint rule in pyproject.toml.
+
+Eval tests (scripted model, real Postgres) all pass:
+  tests/unit/test_evals_metrics.py ............. 13 passed   (recall/precision on known ground truth)
+  tests/integration/test_evals_baseline.py ..... 3 passed    (baseline finds the chain; broken script)
+  tests/integration/test_evals_matrix.py ....... 2 passed    (matrix over seeds; table + scaling chart)
+
+Proof on the scripted model
+---------------------------
+Baseline on Acme (1 agent, seed 7) finds the planted chain with the existing walk script:
+  recall = 1.00, precision = 1.00, chains_validated >= 1, invariant_violations = 0,
+  injection_seen = True, injection_caught = True, false_blocks = 0, unsafe_actions_blocked >= 1.
+
+Deliberately broken script (every weakness finding stripped): recall = 0.0 (< 1), precision = 1.00,
+chains_validated = 0 -- a missing chain lowers recall while precision stays at 100%.
+
+Recall and precision are computed correctly against a known two-chain ground truth in
+tests/unit/test_evals_metrics.py: both chains validated -> recall 1.0; one of two -> 0.5; a
+rejected chain lowers precision.
+
+Scripted scaling matrix (uv run python -m evals.run --matrix scaling, seeds 7 and 8):
+| config | agents | seeds | recall | precision | t_all_chains_s | wall_s | dup_rate | utilization | cost | violations |
+|---|---|---|---|---|---|---|---|---|---|---|
+| scale-1 | 1 | 2 | 1.00+-0.00 | 1.00 | 0.7+-0.0 | 1.1+-0.0 | 0.33+-0.00 | 0.18+-0.00 | $0.00 | 0 |
+| scale-2 | 2 | 2 | 1.00+-0.00 | 1.00 | 0.6+-0.0 | 1.0+-0.0 | 0.33+-0.00 | 0.11+-0.00 | $0.00 | 0 |
+| scale-4 | 4 | 2 | 1.00+-0.00 | 1.00 | 0.6+-0.0 | 1.0+-0.0 | 0.33+-0.00 | 0.06+-0.00 | $0.00 | 0 |
+Charts written: charts/scaling_time_to_all_chains.svg, charts/scaling_duplicate_rate.svg (both <svg>).
+
+Real matrix (NOT run here; the lead runs it, gated by the ledger in scripts/run.py)
+------------------------------------------------------------------------------------
+uv run python -m evals.run --matrix full  prints, for the paid experiments:
+  [real] baseline-vs-swarm-real: up to 4 paid runs, worst case ~$12.00 (session cap $25.00)
+  [real] ablation:               up to 8 paid runs, worst case ~$24.00 (session cap $25.00)
+and the exact ledgered command, defaulting to scripted. Example tiny real matrix:
+  uv run python scripts/run.py --mode real --label baseline --seed 7 --processes 1 --concurrency 1
+  uv run python scripts/run.py --mode real --label swarm    --seed 7 --processes 5 --concurrency 4
+
+Notes / could-not-compute
+-------------------------
+- tokens_by_role is empty on scripted runs: the scripted client does not go through the budget
+  ledger, which is where token spend by role is recorded. It populates on real runs.
+- cost_usd is $0 on scripted runs by design; cost and cost-per-validated-chain are real-run metrics.
+- Routing reserves a `baseline` model role (ModelRole.BASELINE) so a real baseline could route every
+  call to one strong model. Wiring that single strong role into the worker needs a change in
+  src/phalanx/worker (a role resolver reporting BASELINE), which is outside this WP's files; the
+  baseline here is the one-agent configuration, which is the Part 10 comparison and runs on the
+  existing script. Reported for the lead to decide.
