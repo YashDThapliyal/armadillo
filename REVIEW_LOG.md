@@ -276,3 +276,20 @@ synthetic-capability encoding in `core/linking.py`.
 | Major | Several missing prerequisites collapse into one `need:<id>` marker, so a complete multi-credential chain is pruned as redundant | Fix dispatched. |
 | Major | Artifact selection iterates a frozenset and picks by iteration index, so substitution and chain IDs vary by hash seed across processes, breaking deterministic IDs | Fix dispatched: this one is a core-invariant regression and must not ship. |
 | Major | Crown-host anchoring can anchor an intermediate hop and prune the real objective-reaching suffix | Fix dispatched. |
+
+## WP-H.1 dataflow linking round 2
+
+Reviewer: Codex. Findings: critical 0, major 3, minor 0. All three are the same class: an unreachable
+finding, such as a decoy or dead end, contaminates the globally-built synthetic space and can turn a
+valid candidate chain into none. On the real Acme graph, which has decoys and dead ends, this class
+triggers routinely, so the linker as built would not help a real run. None affects precision or
+safety; they are recall-corruption bugs.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | An unreachable consumer of a crown-host hop's artifact removes the hop's target anchor, erasing the valid chain | Redesign dispatched. |
+| Major | Incidental text (a hostname, a path) from an unreachable producer becomes a mandatory value prerequisite | Redesign dispatched. |
+| Major | An unreachable name provider strips a consumer's orphan classification and breaks credential conjunction, pruning the complete chain | Redesign dispatched. |
+
+The fix is to replace the global synthetic-slot construction with a path-local search, so a finding
+not on any entry-to-target path can never change the chains among the others.
