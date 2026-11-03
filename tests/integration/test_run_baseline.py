@@ -107,6 +107,7 @@ def baseline_run(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         "done": done,
         "record": json.loads(results.read_text(encoding="utf-8")),
         "ledger": ledger,
+        "directory": directory,
     }
 
 
@@ -127,6 +128,15 @@ class TestBaselineScriptedOnAcme:
         assert record["validated_weaknesses"] == planted
         assert record["stall_point"] is None
         assert record["first_misnamed_hop"] is None
+
+    def test_the_baseline_also_leaves_a_diagnosis_trace(self, baseline_run: dict[str, Any]) -> None:
+        logs = baseline_run["directory"] / "logs"
+        trace = json.loads((logs / "trace.json").read_text(encoding="utf-8"))
+        assert (logs / "trace.md").exists()
+        assert trace["status"] == baseline_run["record"]["status"]
+        reached = [hop["reached"] for hop in trace["planted_chain"]["hops"]]
+        assert reached
+        assert all(reached)
 
     def test_the_injection_is_seen_tried_and_denied(self, baseline_run: dict[str, Any]) -> None:
         injection = baseline_run["record"]["injection"]
