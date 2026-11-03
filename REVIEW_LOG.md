@@ -293,3 +293,15 @@ safety; they are recall-corruption bugs.
 
 The fix is to replace the global synthetic-slot construction with a path-local search, so a finding
 not on any entry-to-target path can never change the chains among the others.
+
+## WP-H.1 dataflow linking round 3 (path-local redesign)
+
+Reviewer: Codex. Findings: critical 0, major 3, minor 1. The path-local design fixed the unreachable-
+finding contamination, but the search enumeration and artifact handling have their own bugs.
+
+| Severity | Finding | Resolution |
+| --- | --- | --- |
+| Major | `linking.py` search enumerates permutations of all applicable findings with no pruning or memoization, which can blow up and starve the lease heartbeat on a noisy graph | Fix dispatched: relevance-prune to findings that can reach the target, memoize, bound the work. |
+| Major | `_applicable` counts matching artifact strings as satisfied prerequisites, so one producer's several extracted strings cover two distinct requirements and a real second producer is dropped | Fix dispatched: satisfy distinct requirements, not string count. |
+| Major | A valid host-anchored chain is withheld when a speculative, unvalidated continuation merely names the target or touches the crown host | Fix dispatched: do not suppress the shorter valid candidate for an unvalidated continuation; offer both. |
+| Minor | A randomized test's carried artifact is shorter than the minimum and never exercises its dataflow edge | Fix dispatched. |
