@@ -1,0 +1,54 @@
+WP-H.1: bound and degrade the dataflow linker; fix multi-credential producer
+=============================================================================
+
+Scope: edited only src/phalanx/core/linking.py, DECISIONS.md, and added
+tests/unit/test_chain_linking_bounds.py. No frozen file, chainer.py, core/chains.py,
+core/capabilities.py, scenarios, or scenario text was touched.
+
+Round-4 hardening (safe by construction, graceful degradation, not recall tuning):
+
+1. Candidate filter is no longer O(n^2). `_irredundant` indexes the name-reaching
+   candidates by finding-set and tests each candidate against only its own proper
+   subsets (<= 2**max_hops), linear in the candidate count instead of all-pairs.
+2. Relevance is computed exactly once (passed into `search`), not once per finding.
+3. On the state-budget abort the search keeps the candidates found so far (shallow
+   reaching extensions recorded before deeper recursion), never a silent empty; every
+   degrade is logged so the chainer/operators can tell the result was budget-limited.
+4. One producer may satisfy multiple requirements from multiple distinct recorded
+   artifacts (`_distinct_artifacts` with substring-collapse); the round-3 path-fragment
+   overcount stays fixed.
+
+Hard global guards (named, documented module constants):
+  _MAX_USABLE_FINDINGS   = 2_000   (cheap pre-guard; keeps relevance itself fast)
+  _MAX_RELEVANT_FINDINGS = 300     (headline guard; skip dataflow -> capability path)
+  _MAX_SEARCH_STATES     = 50_000  (search-state budget; keep partial on abort)
+  _MAX_CANDIDATES        = 512      (final cap on proposed candidates)
+
+Gate (all passed from the worktree):
+  uv run ruff check .                         -> All checks passed!
+  uv run ruff format --check .                -> 233 files already formatted
+  uv run mypy --strict src                    -> Success: no issues found in 100 source files
+  uv run lint-imports                         -> Contracts: 2 kept, 0 broken (core is pure)
+  uv run pytest -q                            -> 3070 passed, 3 skipped in 399.73s
+
+Confirmed invariants:
+  - Scripted Acme precision 1.0: tests/integration/test_chain_linking_postgres.py
+    validates exactly the planted chain and rejects the decoy; scripted e2e
+    (tests/integration/test_run_script.py) unchanged and green.
+  - Determinism independent of PYTHONHASHSEED: test_chain_linking.py TestDeterminism
+    (incl. the subprocess hash-seed test) passes.
+  - Unreachable-inert property: test_chain_linking.py TestUnreachableFindingsAreInert
+    passes (60 seeds).
+  - New: exceeding the relevant-findings cap degrades to the capability path
+    deterministically (test_chain_linking_bounds.py).
+
+Worst-case cost after the caps: bounded by _MAX_SEARCH_STATES expansions plus an
+O(_MAX_SEARCH_STATES * 2**max_hops) irredundancy pass; measured ~1.1s at the 300
+relevant-finding cap with max_hops=6 (well under the 30s lease). A noisy graph beyond
+the caps skips the dataflow pass in milliseconds.
+
+Residual best-effort recall gaps (lose recall, never precision; validator backstops):
+  - artifacts under six characters or that never appear verbatim in a later replay field
+  - two genuinely distinct artifacts where one is a substring of the other (collapse)
+  - graphs beyond the usable/relevant caps (dataflow skipped; capability-name only)
+  - candidates beyond the 50k-state budget or the 512-candidate cap
