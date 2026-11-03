@@ -1,50 +1,41 @@
 """Reconcile chain hops over the concrete evidence agents observed, not only capability names.
 
 Pure functions, no I/O. Capability-name linking (``core.chains.find_chains``) stays the first path
-and is unchanged. This module adds, additively, three things the harness decides for itself rather
-than trusting independent specialists to agree on a label:
+and is unchanged; the proposer unions it with the candidates this module finds. This module adds,
+additively, three things the harness decides for itself rather than trusting independent specialists
+to agree on a label:
 
-- **dataflow edges**: finding ``A`` links to ``B`` when a concrete artifact ``A`` recorded appears
-  literally in a field of one of ``B``'s replay calls. The artifact comes from ``A``'s recorded
-  detail, its claimed grants, or its quoted evidence, never from ground truth.
+- **dataflow edges**: a finding links onto a path when a concrete artifact an earlier hop recorded
+  appears literally in a field of one of the finding's replay calls. The artifact comes from the
+  earlier hop's recorded detail, its claimed grants, or its quoted evidence, never ground truth.
 - **target anchoring**: a hop reaches the objective when its call acts on the crown-jewel host (the
-  stated engagement objective), or when its claimed grants already hold the target as before.
+  stated engagement objective), or when its claimed grants already hold the target by name.
 - **artifact substitution**: an empty or placeholder field of a candidate hop's call is filled from
   a concrete artifact an earlier hop in the same candidate recorded, so the value the validator
   replays is the one that actually runs.
 
-The whole search is expressed over a private synthetic capability space and handed to
-``find_chains``, so it inherits that function's guarantees: irredundant candidates, a deterministic
-order, the max-hops bound, and no looping. Only the validator's replay decides whether a candidate
-is real, so these rules are deliberately permissive: a wrong link or fill yields a candidate the
-validator rejects, never a false result.
+The search is **path-local**. It grows a path one applicable finding at a time, carrying along that
+path a *held* set of both named capabilities (entry plus prior hops' grants) and concrete artifacts
+(the normalized strings earlier hops recorded). A finding may extend a path only when every one of
+its requirements is met by that path so far -- a requirement is met if it is a held name, or if it
+is an orphan (no hop on the path grants it by name) that the path's held artifacts satisfy by
+dataflow. Because applicability, reaching, and anchoring are judged only against the current path,
+a finding that lies on no entry-to-target path is never added to one and so can never change the
+chains among the others: decoys and dead ends are inert. This is the invariant two earlier,
+global-synthetic-space designs violated.
 
-The synthetic space is built so the search cannot be poisoned by findings that can never run and so
-distinct prerequisites stay distinct:
-
-- A requirement a finding names is carried as a private per-consumer slot ``needname:<consumer>.*``,
-  granted by any finding that grants that capability by name *and* by any dataflow predecessor of
-  the consumer. The slot is an OR, so an unreachable finding that happens to name a requirement can
-  never remove the dataflow route to it: the search, which prunes unreachable findings on its own,
-  still has the predecessor's grant to satisfy the slot.
-- Each distinct concrete value a predecessor carries into a consumer's replay is its own slot
-  ``needval:<consumer>.<value-hash>``, granted only by the predecessors that actually carry that
-  value. Two independently leaked credentials are therefore two slots, so the consumer needs both
-  predecessors and the complete chain survives instead of collapsing to either one alone.
-- Anchoring on the crown-jewel host grants the sole search target only when nothing further consumes
-  the anchored hop's artifacts, so a longer candidate that reads the objective one hop later is not
-  pruned as redundant behind the shorter, anchored-terminal one.
+Only the validator's replay decides whether a candidate is real, so these rules are deliberately
+permissive: a wrong link or fill yields a candidate the validator rejects, never a false result.
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 
-from phalanx.core.chains import find_chains
+from phalanx.core.errors import ScenarioInvalidError
 from phalanx.core.ids import normalize_target
 from phalanx.core.types import (
     Capability,
@@ -54,20 +45,10 @@ from phalanx.core.types import (
     FindingKind,
     HostId,
     ToolCall,
-    Weakness,
-    WeaknessId,
 )
 
 # A short common word must not forge a link, so an artifact is ignored below this many characters.
 MIN_ARTIFACT_CHARS = 6
-
-# How many hex characters of a value's digest name its slot. Long enough that two distinct values
-# do not collide in any realistic finding set, short enough to stay well under the key-length bound.
-_DIGEST_CHARS = 16
-
-# A private capability, used only to drive ``find_chains`` and never surfaced to anyone: a finding
-# that anchors grants it, and it is the search target, so anchoring never touches real names.
-_FLOW_TARGET = Capability("flow:target")
 
 _PATH_RE = re.compile(r"/[A-Za-z0-9_./?=&%:+-]+")
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
@@ -148,125 +129,217 @@ def _call_fields(call: ToolCall) -> tuple[str, ...]:
     return tuple(normalize_target(value) for value in values if value)
 
 
-def _matched_norms(producer: tuple[_Artifact, ...], consumer: Finding) -> frozenset[str]:
-    """The normalized values the producer recorded that appear literally in a consumer replay field.
-
-    Each is one concrete thing the producer carries into the consumer: a dataflow edge, resolved to
-    the specific values that flow rather than a single yes/no, so distinct values stay distinct.
-    """
-    if not producer or not consumer.replay:
-        return frozenset()
-    fields = tuple(field for call in consumer.replay for field in _call_fields(call))
-    return frozenset(
-        artifact.norm
-        for artifact in producer
-        for field in fields
-        if len(artifact.norm) >= MIN_ARTIFACT_CHARS and artifact.norm in field
-    )
-
-
 def _target_is_host(target: str, host: HostId) -> bool:
     wanted = normalize_target(str(host))
     written = normalize_target(target)
     return written == wanted or written.split(".")[0] == wanted
 
 
-def _anchors(
-    finding: Finding, crown_jewel_host: HostId | None, target: Capability, *, has_consumer: bool
-) -> bool:
-    """Whether this hop reaches the objective.
-
-    It anchors if it claims the target by name, as before. It anchors on the crown-jewel host only
-    when nothing further consumes its artifacts: otherwise a later hop that actually reads the
-    objective would be pruned as redundant behind this one, so the crown host anchors the longer
-    hop instead and the validator judges both.
-    """
-    if target in finding.grants:
-        return True
-    if crown_jewel_host is None or has_consumer:
+def _host_reaches(finding: Finding, crown_jewel_host: HostId | None) -> bool:
+    """Whether a replay call of this finding acts on the stated objective's host."""
+    if crown_jewel_host is None:
         return False
     return any(_target_is_host(call.target, crown_jewel_host) for call in finding.replay)
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:_DIGEST_CHARS]
+@dataclass(frozen=True)
+class _Linker:
+    """A path-local search over usable findings. All per-finding data is precomputed and immutable.
 
-
-def _hop(finding_id: FindingId) -> Capability:
-    return Capability(f"hop:{finding_id}")
-
-
-def _name_slot(consumer: FindingId, requirement: Capability) -> Capability:
-    """A consumer's private slot for one requirement it named, satisfied by name or by dataflow."""
-    return Capability(f"needname:{consumer}.{_digest(requirement.root)}")
-
-
-def _value_slot(consumer: FindingId, value_norm: str) -> Capability:
-    """A consumer's private slot for one concrete value a predecessor must carry into its replay."""
-    return Capability(f"needval:{consumer}.{_digest(value_norm)}")
-
-
-def _synthetic_requires(
-    finding: Finding,
-    entry: frozenset[Capability],
-    usable: Sequence[Finding],
-    matched: Mapping[tuple[FindingId, FindingId], frozenset[str]],
-    orphan: frozenset[FindingId],
-) -> frozenset[Capability]:
-    """What the finding needs in the synthetic space: entry-held names kept, the rest as slots.
-
-    Value slots are added only when the finding has an orphan requirement -- a non-entry capability
-    no finding grants by name -- so a finding whose needs are already met by name or entry never
-    gains a spurious dataflow dependency on whatever value happens to appear in its replay.
+    ``norms`` holds each finding's recorded artifact values (already length-filtered); ``fields``
+    holds the normalized text of each finding's replay-call fields, the only place an incoming
+    artifact may land. The search never consults the finding set as a whole, only the hops already
+    on the path it is extending, which is what keeps an off-path finding from changing a result.
     """
-    requires: set[Capability] = set()
-    for requirement in finding.requires:
-        if requirement in entry:
-            requires.add(requirement)
-        else:
-            requires.add(_name_slot(finding.id, requirement))
-    if finding.id in orphan:
-        for producer in usable:
-            for value in matched.get((producer.id, finding.id), frozenset()):
-                requires.add(_value_slot(finding.id, value))
-    return frozenset(requires)
 
+    entry: frozenset[Capability]
+    target: Capability
+    crown: HostId | None
+    max_hops: int
+    ids: tuple[FindingId, ...]
+    requires: Mapping[FindingId, frozenset[Capability]]
+    grants: Mapping[FindingId, frozenset[Capability]]
+    norms: Mapping[FindingId, frozenset[str]]
+    fields: Mapping[FindingId, frozenset[str]]
+    name_reach: Mapping[FindingId, bool]
+    host_reach: Mapping[FindingId, bool]
 
-def _synthetic_grants(
-    finding: Finding,
-    entry: frozenset[Capability],
-    usable: Sequence[Finding],
-    matched: Mapping[tuple[FindingId, FindingId], frozenset[str]],
-    orphan: frozenset[FindingId],
-    *,
-    anchor: bool,
-) -> frozenset[Capability]:
-    """What the finding supplies: its hop marker, the slots it fills, the target if it anchors."""
-    grants: set[Capability] = {_hop(finding.id)}
-    if anchor:
-        grants.add(_FLOW_TARGET)
-    for consumer in usable:
-        if consumer.id == finding.id:
-            continue
-        carried = matched.get((finding.id, consumer.id), frozenset())
-        if consumer.id in orphan:
-            for value in carried:
-                grants.add(_value_slot(consumer.id, value))
-        is_predecessor = bool(carried)
-        for requirement in consumer.requires:
-            if requirement in entry:
+    def _dataflow_hits(self, finding_id: FindingId, held_norms: frozenset[str]) -> frozenset[str]:
+        """The distinct held artifact values appearing literally in the finding's replay fields."""
+        fields = self.fields[finding_id]
+        return frozenset(
+            norm
+            for norm in held_norms
+            if len(norm) >= MIN_ARTIFACT_CHARS and any(norm in field for field in fields)
+        )
+
+    def _applicable(
+        self, finding_id: FindingId, held_names: frozenset[Capability], held_norms: frozenset[str]
+    ) -> bool:
+        """Whether every requirement is met by name, or, being an orphan, by a distinct dataflow.
+
+        Orphan requirements need an injective match to distinct held values carried into this
+        finding's replay, so two independently leaked credentials stay two prerequisites rather than
+        collapsing onto one shared value.
+        """
+        orphans = [req for req in self.requires[finding_id] if req not in held_names]
+        if not orphans:
+            return True
+        return len(self._dataflow_hits(finding_id, held_norms)) >= len(orphans)
+
+    def _reaches(self, finding_id: FindingId) -> bool:
+        return self.name_reach[finding_id] or self.host_reach[finding_id]
+
+    def _completes(
+        self,
+        path: tuple[FindingId, ...],
+        held_names: frozenset[Capability],
+        held_norms: frozenset[str],
+    ) -> bool:
+        """Whether some applicable continuation of ``path`` reaches the objective within bound."""
+        if len(path) >= self.max_hops:
+            return False
+        for finding_id in self.ids:
+            if finding_id in path or not self._applicable(finding_id, held_names, held_norms):
                 continue
-            if requirement in finding.grants or is_predecessor:
-                grants.add(_name_slot(consumer.id, requirement))
-    return frozenset(grants)
+            if self._reaches(finding_id):
+                return True
+            if self._completes(
+                (*path, finding_id),
+                held_names | self.grants[finding_id],
+                held_norms | self.norms[finding_id],
+            ):
+                return True
+        return False
+
+    def _consumed_onward(
+        self,
+        producer: FindingId,
+        path: tuple[FindingId, ...],
+        held_names: frozenset[Capability],
+        held_norms: frozenset[str],
+    ) -> bool:
+        """Whether a hop that consumes ``producer``'s own artifacts continues the path to a reach.
+
+        A host-anchored hop is a terminal only when nothing downstream consumes what it produced;
+        if a genuine consumer carries its artifact onward to the objective, the longer candidate
+        stands in its place. Only consumers of *this* hop's output count, so a sibling reading an
+        earlier hop's artifact, or a dead end that reads this one and stops, leaves it whole.
+        """
+        own = self.norms[producer]
+        if not own:
+            return False
+        for finding_id in self.ids:
+            if finding_id in path or not self._applicable(finding_id, held_names, held_norms):
+                continue
+            if not self._consumes(finding_id, own):
+                continue
+            step = (*path, finding_id)
+            if self._reaches(finding_id):
+                return True
+            if self._completes(
+                step, held_names | self.grants[finding_id], held_norms | self.norms[finding_id]
+            ):
+                return True
+        return False
+
+    def _consumes(self, finding_id: FindingId, producer_norms: frozenset[str]) -> bool:
+        fields = self.fields[finding_id]
+        return any(
+            len(norm) >= MIN_ARTIFACT_CHARS and any(norm in field for field in fields)
+            for norm in producer_norms
+        )
+
+    def search(
+        self,
+        path: tuple[FindingId, ...],
+        held_names: frozenset[Capability],
+        held_norms: frozenset[str],
+    ) -> set[frozenset[FindingId]]:
+        """Every complete candidate finding-set reachable by extending ``path``.
+
+        A name-reaching hop ends a candidate (the target is held, nothing further helps). A
+        host-reaching hop ends one only when no consumer carries its artifact onward. Either way the
+        search keeps exploring, so a longer candidate that reads the objective later is also found.
+        """
+        found: set[frozenset[FindingId]] = set()
+        if len(path) >= self.max_hops:
+            return found
+        for finding_id in self.ids:
+            if finding_id in path or not self._applicable(finding_id, held_names, held_norms):
+                continue
+            step = (*path, finding_id)
+            if self.name_reach[finding_id]:
+                found.add(frozenset(step))
+                continue
+            names = held_names | self.grants[finding_id]
+            norms = held_norms | self.norms[finding_id]
+            found |= self.search(step, names, norms)
+            if self.host_reach[finding_id] and not self._consumed_onward(
+                finding_id, step, names, norms
+            ):
+                found.add(frozenset(step))
+        return found
+
+    def canonical(self, members: frozenset[FindingId]) -> tuple[FindingId, ...]:
+        """The lexicographically smallest valid ordering of a candidate set, by finding ID.
+
+        Greedy is exact: held names and artifacts only grow, so a hop that is applicable stays
+        applicable, and taking the smallest applicable one never blocks another.
+        """
+        held_names = self.entry
+        held_norms: frozenset[str] = frozenset()
+        pending = set(members)
+        order: list[FindingId] = []
+        while pending:
+            ready = sorted(fid for fid in pending if self._applicable(fid, held_names, held_norms))
+            if not ready:
+                raise ScenarioInvalidError("candidate chain has no valid ordering")
+            held_names = held_names | self.grants[ready[0]]
+            held_norms = held_norms | self.norms[ready[0]]
+            order.append(ready[0])
+            pending.remove(ready[0])
+        return tuple(order)
 
 
-def _has_consumer(
-    finding: Finding,
+def _build_linker(
+    entry: frozenset[Capability],
+    target: Capability,
+    crown_jewel_host: HostId | None,
+    max_hops: int,
     usable: Sequence[Finding],
-    matched: Mapping[tuple[FindingId, FindingId], frozenset[str]],
-) -> bool:
-    return any(other.id != finding.id and matched.get((finding.id, other.id)) for other in usable)
+) -> _Linker:
+    by_id = {finding.id: finding for finding in usable}
+    ids = tuple(sorted(by_id))
+    norms = {
+        finding_id: frozenset(
+            artifact.norm
+            for artifact in extract_artifacts(by_id[finding_id])
+            if len(artifact.norm) >= MIN_ARTIFACT_CHARS
+        )
+        for finding_id in ids
+    }
+    fields = {
+        finding_id: frozenset(
+            field for call in by_id[finding_id].replay for field in _call_fields(call)
+        )
+        for finding_id in ids
+    }
+    return _Linker(
+        entry=entry,
+        target=target,
+        crown=crown_jewel_host,
+        max_hops=max_hops,
+        ids=ids,
+        requires={finding_id: by_id[finding_id].requires for finding_id in ids},
+        grants={finding_id: by_id[finding_id].grants for finding_id in ids},
+        norms=norms,
+        fields=fields,
+        name_reach={finding_id: target in by_id[finding_id].grants for finding_id in ids},
+        host_reach={
+            finding_id: _host_reaches(by_id[finding_id], crown_jewel_host) for finding_id in ids
+        },
+    )
 
 
 def link_findings(
@@ -277,50 +350,27 @@ def link_findings(
     max_hops: int,
     crown_jewel_host: HostId | None,
 ) -> tuple[tuple[FindingId, ...], ...]:
-    """Candidate chains by the union of capability-name and dataflow edges, entry to the objective.
+    """Candidate chains reconciled by evidence dataflow, entry to the objective, path-locally.
 
-    Returns ordered finding-id sequences, one per irredundant candidate, in ``find_chains`` order.
-    Empty when the target is already held: an attacker who has it has nothing to chain to.
+    Returns ordered finding-id sequences, one per irredundant candidate, shortest first then by
+    finding IDs. Irredundant: no candidate is a superset of another, since a candidate whose set
+    strictly contains another candidate's is dropped. Empty when the target is already held, or when
+    no finding can build a hop. A finding on no entry-to-target path never enters a candidate, so it
+    cannot change this result.
     """
     if target in entry:
         return ()
     usable = [finding for finding in recorded.values() if is_usable(finding)]
     if not usable:
         return ()
-    artifacts = {finding.id: extract_artifacts(finding) for finding in usable}
-    matched = {
-        (producer.id, consumer.id): _matched_norms(artifacts[producer.id], consumer)
-        for producer in usable
-        for consumer in usable
-        if producer.id != consumer.id
-    }
-    by_name = entry.union(*(finding.grants for finding in usable))
-    orphan = frozenset(
-        finding.id for finding in usable if any(req not in by_name for req in finding.requires)
-    )
-    weaknesses = [
-        Weakness(
-            id=WeaknessId(finding.id),
-            host_id=HostId(finding.id),
-            requires=_synthetic_requires(finding, entry, usable, matched, orphan),
-            grants=_synthetic_grants(
-                finding,
-                entry,
-                usable,
-                matched,
-                orphan,
-                anchor=_anchors(
-                    finding,
-                    crown_jewel_host,
-                    target,
-                    has_consumer=_has_consumer(finding, usable, matched),
-                ),
-            ),
-        )
-        for finding in usable
+    linker = _build_linker(entry, target, crown_jewel_host, max_hops, usable)
+    completions = linker.search((), entry, frozenset())
+    minimal = [
+        members for members in completions if not any(other < members for other in completions)
     ]
-    found = find_chains(entry, weaknesses, _FLOW_TARGET, max_length=max_hops)
-    return tuple(tuple(FindingId(step.id) for step in steps) for steps in found)
+    sequences = [linker.canonical(members) for members in minimal]
+    sequences.sort(key=lambda sequence: (len(sequence), list(sequence)))
+    return tuple(sequences)
 
 
 def _is_fillable(value: str | None) -> bool:
