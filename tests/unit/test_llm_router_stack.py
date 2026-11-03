@@ -68,15 +68,16 @@ async def stack(
 
 async def test_shipped_config_prices_real_responses_and_reports_them() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=anthropic_body())
+        return httpx.Response(200, json=openai_body())
 
     client, ledger = await stack(handler)
 
     response = await client.complete(request(), Host)
 
-    assert response.model == "claude-haiku-5-5"
-    assert response.usage.cost_usd == pytest.approx((1000 * 0.10 + 100 * 0.50) / 1_000_000)
-    assert (await ledger.snapshot(RUN)).spent_usd == pytest.approx(0.00015)
+    # Hero config: recon's primary is now OpenAI gpt-6.1-sol, so the real response is priced there.
+    assert response.model == "gpt-6.1-sol"
+    assert response.usage.cost_usd == pytest.approx((1000 * 2.00 + 100 * 10.00) / 1_000_000)
+    assert (await ledger.snapshot(RUN)).spent_usd == pytest.approx(0.003)
 
 
 async def test_shipped_config_shifts_a_real_429_storm_to_the_other_provider() -> None:
@@ -84,19 +85,21 @@ async def test_shipped_config_shifts_a_real_429_storm_to_the_other_provider() ->
 
     def handler(req: httpx.Request) -> httpx.Response:
         hosts.append(req.url.host)
-        if req.url.host == "api.anthropic.com":
+        # Hero config: recon's primary provider is OpenAI now, so the real outage is on OpenAI.
+        if req.url.host == "api.openai.com":
             # Longer than any backoff, so traffic moves at once and nothing really sleeps.
             headers = {"retry-after": "3600"}
             return httpx.Response(429, headers=headers, json={"error": {"message": "slow"}})
-        return httpx.Response(200, json=openai_body())
+        return httpx.Response(200, json=anthropic_body())
 
     client, ledger = await stack(handler)
 
     response = await client.complete(request(), Host)
 
-    assert response.provider is Provider.OPENAI
-    assert response.model == "gpt-6-luna"
-    assert hosts == ["api.anthropic.com", "api.openai.com"]
+    # A real OpenAI (primary) outage must shift recon to its Anthropic cross-provider fallback.
+    assert response.provider is Provider.ANTHROPIC
+    assert response.model == "claude-opus-5-5"
+    assert hosts == ["api.openai.com", "api.anthropic.com"]
     assert (await ledger.snapshot(RUN)).reserved_usd == 0.0
 
 
@@ -119,10 +122,14 @@ async def test_shipped_config_sends_no_fallback_or_bypass_on_any_role() -> None:
     assert len(bodies) == len(ModelRole)
     assert not any({"fallbacks", "fallback_credit_token"} & set(body) for body in bodies)
     assert not any("anthropic-beta" in header for header in headers)
-    tool_choices = {b["model"]: b["tool_choice"]["type"] for b in bodies if "tools" in b}
-    # claude-opus-5-5 is failover-only now, so no role calls it as a primary here.
-    assert "claude-opus-5-5" not in tool_choices
-    assert tool_choices["claude-haiku-5-5"] == "tool"
+    # Hero config: every primary is OpenAI, so structured output rides response_format.json_schema
+    # on the two OpenAI primaries; no Anthropic is a primary, so no body carries a tool_choice.
+    structured = {b["model"]: b["response_format"]["json_schema"] for b in bodies}
+    assert set(structured) == {"gpt-6.1-sol", "gpt-6-luna"}
+    assert all(
+        js["name"] == "structured_output" and js["strict"] is True for js in structured.values()
+    )
+    assert not any("tool_choice" in body or "tools" in body for body in bodies)
 
 
 @pytest.mark.parametrize(
@@ -137,11 +144,19 @@ async def test_shipped_config_sends_no_fallback_or_bypass_on_any_role() -> None:
         ),
     ],
 )
-async def test_real_refusal_never_reaches_the_other_provider(refused: dict[str, Any]) -> None:
+async def test_real_anthropic_refusal_on_the_failover_path_is_terminal(
+    refused: dict[str, Any],
+) -> None:
     hosts: list[str] = []
 
+    # Hero config: Anthropic is no longer any role's primary, so to exercise an Anthropic refusal we
+    # storm recon's OpenAI primary (429) to force failover onto the Anthropic fallback, then make it
+    # refuse. The refusal must be terminal and never bounce onward to another provider.
     def handler(req: httpx.Request) -> httpx.Response:
         hosts.append(req.url.host)
+        if req.url.host == "api.openai.com":
+            headers = {"retry-after": "3600"}
+            return httpx.Response(429, headers=headers, json={"error": {"message": "slow"}})
         return httpx.Response(200, json=refused)
 
     client, ledger = await stack(handler)
@@ -149,9 +164,11 @@ async def test_real_refusal_never_reaches_the_other_provider(refused: dict[str, 
     with pytest.raises(ModelRefusedError) as caught:
         await client.complete(request(), Host)
 
-    assert hosts == ["api.anthropic.com"]
-    assert caught.value.usage.cost_usd == pytest.approx(0.00015)
-    assert (await ledger.snapshot(RUN)).spent_usd == pytest.approx(0.00015)
+    # Failover reached Anthropic, it refused, and nothing was tried after the refusal.
+    assert hosts == ["api.openai.com", "api.anthropic.com"]
+    # recon's Anthropic fallback is claude-opus-5-5, so the refusal is priced at the opus rate.
+    assert caught.value.usage.cost_usd == pytest.approx((1000 * 4.00 + 100 * 20.00) / 1_000_000)
+    assert (await ledger.snapshot(RUN)).spent_usd == pytest.approx(0.006)
 
 
 async def test_real_openai_refusal_never_reaches_the_other_provider() -> None:
