@@ -69,6 +69,14 @@ exactly as revealed: fill the token field with the credential's value when you k
 leave the token field an empty string so a later trusted step supplies the value. Use the path \
 exactly as revealed; never guess a path. Its requires names that credential, written kind:value by \
 the convention above, and its grants is the access the endpoint would yield, claimed as usual.
+When the shared discovered-intel view already carries a credential's concrete value together with \
+the endpoint host, port, and path it authenticates to, and you have not yet read that endpoint, \
+issue a use_token action now, carrying that exact token value in the token field and addressing \
+that exact host, port, and path, before you report anything. This reads the protected resource \
+live during the run, and its output is new evidence: examine it and report every further host, \
+service, credential, or weakness it reveals, each citing that call's evidence_id. A credential you \
+hold plus the endpoint it authenticates to means issue that use_token action now; do not merely \
+record it and stop.
 When a service denies your request because it names a credential you do not have, that denial is \
 itself a weakness worth recording: a credential-gated access. Record a weakness finding for it. \
 Its requires names that credential, written kind:value by the convention above. Its grants is the \
