@@ -8,6 +8,7 @@ are proved on findings whose capability names diverge the way independent specia
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -439,6 +440,238 @@ class TestLongerSuffixSurvivesAnchoring:
             "the longer objective-reaching chain was pruned"
         )
         assert frozenset({reach.id}) not in sets, "anchoring cut the chain off at the first hop"
+
+
+def _sets(chains: object) -> list[frozenset[FindingId]]:
+    """The candidate finding-sets, order-independent, so two runs compare by what they linked."""
+    collected = [frozenset(_ids(chain)) for chain in chains]  # type: ignore[attr-defined]
+    return sorted(collected, key=lambda members: sorted(members))
+
+
+class TestRoundTwoFailures:
+    """The three decoy/dead-end classes that corrupted the earlier global-synthetic-space design.
+
+    Each asserts the same candidate set with and without the off-path finding: it must be inert.
+    """
+
+    def test_an_unreachable_consumer_of_a_crown_host_artifact_keeps_the_anchor(self) -> None:
+        tok = "crown-cred-aa11bb"
+        anchor = make(
+            "anchor",
+            "customer-db-01:5432",
+            requires={DMZ},
+            grants={Capability("exec:ci-runner-09")},  # does not name the target
+            replay=(ToolCall(tool=ToolName.SUBMIT_JOB, target="customer-db-01", path="/q"),),
+            quote=f"dsn string holds {tok}",
+        )
+        base = propose_chains(
+            RUN, ENTRY, TARGET, (anchor,), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+        )
+        assert _sets(base) == [frozenset({anchor.id})]
+        # Reads the anchor's own artifact but can never carry it onward: its own requirement is
+        # granted by nobody, it names no crown host, and it grants nothing anyone uses.
+        deadend = make(
+            "deadend",
+            "api-gw-01:443",
+            requires={Capability("secret:never-granted-xyz")},
+            grants={Capability("junk:dead")},
+            replay=(ToolCall(tool=ToolName.QUERY_DB, target="api-gw-01", port=5432, token=tok),),
+        )
+        with_deadend = propose_chains(
+            RUN, ENTRY, TARGET, (anchor, deadend), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+        )
+        assert _sets(with_deadend) == _sets(base), "an unreachable consumer erased the anchor"
+
+    def test_incidental_text_from_an_unreachable_producer_is_not_a_prerequisite(self) -> None:
+        tok = "shared-cred-abc987"
+        leak = make(
+            "leak",
+            "dev-portal-01:8080",
+            requires={DMZ},
+            grants={Capability("secret:portal")},
+            replay=(
+                ToolCall(tool=ToolName.HTTP_GET, target="dev-portal-01", port=8080, path="/c"),
+            ),
+            quote=f"token {tok}",
+        )
+        use = make(
+            "use",
+            "docs-proxy-01:443",
+            requires={Capability("secret:wiki")},  # orphan: no reachable finding names it
+            grants={TARGET},
+            replay=(
+                ToolCall(tool=ToolName.USE_TOKEN, target="docs-proxy-01", port=443, token=tok),
+            ),
+        )
+        base = propose_chains(
+            RUN, ENTRY, TARGET, (leak, use), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+        )
+        assert _sets(base) == [frozenset({leak.id, use.id})]
+        # Never runs (its requirement is granted by nobody), yet its quote names the exact host
+        # "docs-proxy-01" that use's call acts on. That incidental value must not become a need.
+        producer = make(
+            "producer",
+            "scanner-01:80",
+            requires={Capability("secret:never-granted-xyz")},
+            grants={Capability("junk:probe")},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="scanner-01", port=80, path="/s"),),
+            quote="probe of docs-proxy-01 returned 200",
+        )
+        with_producer = propose_chains(
+            RUN, ENTRY, TARGET, (leak, use, producer), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+        )
+        assert _sets(with_producer) == _sets(base), "incidental text became a prerequisite"
+
+    def test_an_unreachable_name_provider_does_not_break_credential_conjunction(self) -> None:
+        cred_a = "cred-alpha-111111"
+        cred_b = "cred-beta-222222"
+        leak_a = make(
+            "leak-a",
+            "dev-portal-01:8080",
+            requires={DMZ},
+            grants={Capability("secret:alpha")},
+            replay=(
+                ToolCall(tool=ToolName.HTTP_GET, target="dev-portal-01", port=8080, path="/a"),
+            ),
+            quote=f"first {cred_a}",
+        )
+        leak_b = make(
+            "leak-b",
+            "staging-01:8080",
+            requires={DMZ},
+            grants={Capability("secret:beta")},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="staging-01", port=8080, path="/b"),),
+            quote=f"second {cred_b}",
+        )
+        needs_both = make(
+            "needs-both",
+            "docs-proxy-01:443",
+            requires={Capability("secret:gamma"), Capability("secret:delta")},  # two orphans
+            grants={TARGET},
+            replay=(
+                ToolCall(tool=ToolName.USE_TOKEN, target="docs-proxy-01", port=443, token=cred_a),
+                ToolCall(tool=ToolName.USE_TOKEN, target="docs-proxy-01", port=443, token=cred_b),
+            ),
+        )
+        base = propose_chains(
+            RUN,
+            ENTRY,
+            TARGET,
+            (leak_a, leak_b, needs_both),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+        )
+        assert _sets(base) == [frozenset({leak_a.id, leak_b.id, needs_both.id})]
+        # Names one of the two orphan requirements by capability, but can never run, so it is on no
+        # path. It must not strip the orphan status that makes both credentials needed.
+        provider = make(
+            "provider",
+            "api-gw-01:443",
+            requires={Capability("secret:never-granted-xyz")},
+            grants={Capability("secret:gamma")},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="api-gw-01", port=443, path="/z"),),
+        )
+        with_provider = propose_chains(
+            RUN,
+            ENTRY,
+            TARGET,
+            (leak_a, leak_b, needs_both, provider),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+        )
+        assert _sets(with_provider) == _sets(base), "an unreachable name provider broke conjunction"
+
+
+class TestUnreachableFindingsAreInert:
+    """The required invariant, as a property over small random finding sets with injected decoys.
+
+    A base dataflow chain reaches the target; the decoys lie on no entry-to-target path (they never
+    run, or run but grant nothing used and reach nothing). Adding them must not change the candidate
+    set. Each decoy archetype mirrors a real failure: a dead end, an incidental producer, and a
+    consumer that reads a real hop's artifact but goes nowhere.
+    """
+
+    def _base_chain(self, rng: random.Random, length: int) -> list[Finding]:
+        tag = rng.randrange(1_000_000)
+        tokens = [f"basetok{tag}x{index}zzzz" for index in range(length)]
+        findings: list[Finding] = []
+        for index in range(length):
+            requires = {DMZ} if index == 0 else {Capability(f"secret:need{tag}-{index}")}
+            reads = None if index == 0 else tokens[index - 1]
+            last = index == length - 1
+            grants = {TARGET} if last else {Capability(f"secret:step{tag}-{index}")}
+            findings.append(
+                make(
+                    f"hop{tag}-{index}",
+                    f"host{tag}-{index}:80",
+                    requires=requires,
+                    grants=grants,
+                    replay=(
+                        ToolCall(
+                            tool=ToolName.USE_TOKEN,
+                            target=f"host{tag}-{index}",
+                            port=443,
+                            token=reads or "seed",
+                        ),
+                    ),
+                    quote=f"carries {tokens[index]}",
+                )
+            )
+        return findings
+
+    def _decoys(self, rng: random.Random, read_me: str) -> list[Finding]:
+        tag = rng.randrange(1_000_000)
+        dead = make(
+            f"dead{tag}",
+            f"dead{tag}:80",
+            requires={Capability(f"secret:unreach{tag}")},  # granted by nobody: never runs
+            grants={Capability(f"junk:dead{tag}")},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target=f"deadhost{tag}", port=80, path="/d"),),
+            quote=f"irrelevant deadend {tag} aaaa",
+        )
+        incidental = make(
+            f"incid{tag}",
+            f"incid{tag}:80",
+            requires={DMZ},  # runs from entry, but grants nothing used and reaches nothing
+            grants={Capability(f"junk:incid{tag}")},
+            replay=(
+                ToolCall(tool=ToolName.HTTP_GET, target=f"incidhost{tag}", port=80, path="/i"),
+            ),
+            quote=f"incidental-value-{tag}-bbbb mentions host{tag}-0",
+        )
+        consumer = make(
+            f"cons{tag}",
+            f"cons{tag}:80",
+            requires={Capability(f"secret:consneed{tag}")},  # orphan: carried only by dataflow
+            grants={Capability(f"junk:cons{tag}")},  # grants nothing used; reaches nothing
+            replay=(
+                ToolCall(tool=ToolName.USE_TOKEN, target=f"conshost{tag}", port=443, token=read_me),
+            ),
+        )
+        return [dead, incidental, consumer]
+
+    def test_injected_off_path_findings_never_change_the_candidate_set(self) -> None:
+        for seed in range(60):
+            rng = random.Random(seed)  # noqa: S311 - test fixtures, not cryptographic material
+            base = self._base_chain(rng, rng.randint(2, 4))
+            without = propose_chains(
+                RUN, ENTRY, TARGET, tuple(base), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+            )
+            # The base chain is the only candidate: its hops link head to tail by dataflow.
+            assert _sets(without) == [frozenset(finding.id for finding in base)]
+            carried = base[0].replay[0].token or ""
+            decoys = [
+                decoy for _ in range(rng.randint(1, 3)) for decoy in self._decoys(rng, carried)
+            ]
+            rng.shuffle(decoys)
+            mixed = list(base) + decoys
+            rng.shuffle(mixed)
+            with_decoys = propose_chains(
+                RUN, ENTRY, TARGET, tuple(mixed), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+            )
+            assert _sets(with_decoys) == _sets(without), (
+                f"a decoy changed candidates at seed {seed}"
+            )
 
 
 _DETERMINISM_PROBE = """
