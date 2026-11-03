@@ -602,6 +602,8 @@ class RunResult:
     seed: int = 0
     mode: str = "scripted"
     real_run: bool = False
+    # True for a WP-K.1 single full-context agent run, so the table can show it beside the swarm.
+    baseline: bool = False
     status: str = STATUS_ABORTED
     chain_found: bool = False
     chains_validated: int = 0
@@ -716,6 +718,7 @@ def append_record(path: Path, result: RunResult) -> None:
 
 TABLE_COLUMNS = [
     "label",
+    "kind",
     "seed",
     "status",
     "chain",
@@ -739,6 +742,7 @@ def _table_row(record: Mapping[str, Any]) -> str:
     lure = record["injection"]
     cells = (
         record["label"],
+        "baseline" if record.get("baseline") else "swarm",
         record["seed"],
         record["status"],
         "yes" if record["chain_found"] else "no",

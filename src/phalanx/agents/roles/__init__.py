@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from phalanx.agents.roles.baseline import BaselineRole
 from phalanx.agents.roles.chainer import ChainerRole, propose_chains
 from phalanx.agents.roles.common import probe_draft, recon_draft
 from phalanx.agents.roles.recon import ReconRole
@@ -10,6 +11,7 @@ from phalanx.agents.roles.specialist import SpecialistRole
 from phalanx.agents.roles.validator import ValidatorRole, rejection_reason
 
 __all__ = [
+    "BaselineRole",
     "ChainerRole",
     "ReconRole",
     "ReplayAwareState",

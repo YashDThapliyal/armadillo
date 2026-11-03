@@ -8,27 +8,62 @@ implementation of any of it. With one agent there is no second worker to coordin
 queue is only that agent's own worklist, not a shared swarm queue. The only difference from a swarm
 run is the agent count.
 
-The ``baseline`` model role already exists in the routing config (``config/routing.yaml``) and in
-``ModelRole.BASELINE``, reserved so a real baseline run can route every call to one strong model
-instead of the swarm's per-role mix. Wiring that single strong role into the worker needs a change
-in ``src/phalanx/worker`` (a role resolver that reports ``BASELINE``), which is outside this work
-package's files; see the report. Until then the baseline is the one-agent configuration above,
-which is what the scripted proof and the harness use, and which runs on the existing swarm script.
+The functions here are the one-agent scripted configuration the eval matrix (WP-K.2) uses: a single
+worker on the existing swarm script, driven by ``evals.engine`` on the scripted model, with no API
+key anywhere near a child.
+
+The charged, full-context single-strong-model baseline of WP-K.1 lives in
+``scripts/run_baseline.py`` and in ``phalanx.worker.wiring`` (``WorkerOptions(baseline=True)`` wraps
+every role with ``BaselineRole``, which reports ``ModelRole.BASELINE`` and reads the whole graph).
+Its scripted proof needs the Acme script re-keyed so every agent role answers under ``baseline``:
+``build_acme_baseline_script`` does exactly that, leaving the judge's own replies in place.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 import tempfile
 from pathlib import Path
 
+from evals.acme import build_acme_script
 from evals.engine import RunConfig, run_scripted
 from evals.metrics import DEFAULT_MAX_CHAIN_LENGTH, RunFacts, RunMetrics, compute_metrics
 
 BASELINE_PROCESSES = 1
 BASELINE_CONCURRENCY = 1
+BASELINE_SCRIPT_NAME = "baseline_script.json"
+# The agent roles whose replies collapse under one ``baseline`` key, since every one of them now
+# reports ``ModelRole.BASELINE``. The judge is a supervisor, not an agent role, and keeps its own.
+_AGENT_ROLES = ("recon", "specialist", "chainer", "validator")
+_JUDGE_ROLE = "judge"
+
+
+def build_acme_baseline_script(directory: Path, seed: int) -> Path:
+    """Adapt the swarm's Acme script to the single full-context agent, into ``directory``.
+
+    The swarm script keys replies by role (``recon``, ``specialist``, ``chainer``, ``validator``,
+    ``judge``). A baseline agent plays all four agent roles under ``ModelRole.BASELINE``, so their
+    replies merge under one ``baseline`` key; the scripted client selects by ``(role, script_key)``,
+    and those keys (zones, ``host:port``, ``chain-search``, ``validate``) never collide. The judge
+    is unchanged. Nothing about the scenario is written here: the walk comes from the swarm builder.
+    """
+    swarm = build_acme_script(directory, seed)
+    source = json.loads(swarm.read_text(encoding="utf-8"))
+    merged: dict[str, object] = {}
+    for role in _AGENT_ROLES:
+        for key, replies in source.get(role, {}).items():
+            if key in merged:
+                raise ValueError(f"baseline script key {key!r} collides across roles")
+            merged[key] = replies
+    script: dict[str, object] = {"baseline": merged}
+    if _JUDGE_ROLE in source:
+        script[_JUDGE_ROLE] = source[_JUDGE_ROLE]
+    path = directory / BASELINE_SCRIPT_NAME
+    path.write_text(json.dumps(script), encoding="utf-8")
+    return path
 
 
 async def run_baseline_facts(

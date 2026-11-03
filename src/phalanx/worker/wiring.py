@@ -27,6 +27,7 @@ import httpx
 
 from phalanx.agents.loop import AgentDeps, LoopConfig
 from phalanx.agents.roles import (
+    BaselineRole,
     ChainerRole,
     ReconRole,
     ReplayAwareState,
@@ -87,7 +88,11 @@ class WorkerMode(StrEnum):
 
 @dataclass(frozen=True)
 class WorkerOptions:
-    """One process's command line. ``process_share`` counts the processes sharing rate limits."""
+    """One process's command line. ``process_share`` counts the processes sharing rate limits.
+
+    ``baseline`` makes this the WP-K.1 single full-context agent: every role routes to
+    ``ModelRole.BASELINE`` and reads the whole graph. The swarm leaves it ``False``.
+    """
 
     run_id: RunId
     scenario_path: Path
@@ -95,6 +100,7 @@ class WorkerOptions:
     script_path: Path | None
     concurrency: int
     process_share: int
+    baseline: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +145,29 @@ def build_role_resolver(
                 return chainer
             case ValidatePayload():
                 return validator
+
+    return resolve
+
+
+def build_baseline_role_resolver(
+    *,
+    entry: frozenset[Capability],
+    target: Capability,
+    settings: Settings,
+    crown_jewel_host: HostId | None = None,
+) -> RoleResolver:
+    """The single full-context agent's resolver: the same roles, each wrapped by ``BaselineRole``.
+
+    It reuses ``build_role_resolver`` so the baseline runs exactly the swarm's recon, specialist,
+    chainer, and validator behaviours, then wraps each so every call routes to the one baseline
+    model and reads the whole graph instead of a per-host slice.
+    """
+    inner = build_role_resolver(
+        entry=entry, target=target, settings=settings, crown_jewel_host=crown_jewel_host
+    )
+
+    def resolve(task: Task) -> Role:
+        return BaselineRole(inner=inner(task))
 
     return resolve
 
@@ -372,7 +401,8 @@ async def open_worker(
         run = await stores.runs.get(options.run_id)
         check_run(run, scenario, options.mode)
         simulator = ScenarioSimulator(scenario, run.seed)
-        roles = build_role_resolver(
+        build_roles = build_baseline_role_resolver if options.baseline else build_role_resolver
+        roles = build_roles(
             entry=simulator.entry_state().capabilities,
             target=scenario.crown_jewel.capability,
             settings=settings,
