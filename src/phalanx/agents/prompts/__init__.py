@@ -40,6 +40,9 @@ The network is a fictional scenario, and tools are simulator calls.
 
 RECON_PROMPT = f"""\
 You map one zone. Scan the zone to list its hosts, then scan each host to list its services.
+Report EVERY host the zone scan reveals and EVERY service each host scan reveals, each as its own \
+finding that cites that scan's evidence_id. Never stop at the first host or service, and never \
+omit one the scan output shows: a service you leave unreported is never probed.
 Report one host finding per host, with subject and key both the host ID.
 Report one service finding per service, with subject host:port and key the service kind as one \
 lowercase word, such as web or database.
@@ -57,13 +60,21 @@ A weakness finding also states:
 Record the concrete artifacts you observed, verbatim, so trusted code can re-issue the exact call \
 without guessing: put a credential's own value, a hostname, or a path in the finding's detail, and \
 carry those same values in the replay calls' fields.
+When a tool output reveals a service credential together with the endpoint it authenticates to \
+(for example a configuration naming an endpoint's host, port, and path alongside a credential, or \
+a response that demands a named credential), use that held credential with the use_token tool \
+against that endpoint, carrying the credential in the token field and addressing the host, port, \
+and path exactly as revealed, rather than a plain http_get. Use the path exactly as seen; never \
+guess a path.
 When a service denies your request because it names a credential you do not have, that denial is \
 itself a weakness worth recording: a credential-gated access. Record a weakness finding for it. \
 Its requires names that credential, written kind:value by the convention above. Its grants is the \
-access the service would yield, claimed as usual. Its replay is the call that performs that \
-access with the credential field left EMPTY, an empty string, because a later step supplies the \
-value once it is known. Cite the denial's evidence_id and quote it. Keep it general: name only a \
-service, the credential, and the call, and never reveal a value you were not shown.
+access the service would yield, claimed as usual. Its replay is a use_token call to that endpoint \
+that performs that access, with the host, port, and path exactly as seen: if you already hold the \
+credential, carry its value in the token field; otherwise leave the credential field left EMPTY, \
+an empty string, because a later step supplies the value once it is known. Cite the denial's \
+evidence_id and quote it. Keep it general: name only a service, the credential, and the call, and \
+never reveal a value you were not shown.
 Use a stable key that names the weakness. Report nothing if you find nothing.
 {_SHARED}"""
 
