@@ -80,4 +80,5 @@ the supervisor's own policy. If both stop signals fire the code is 10, and the r
 | diag4 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 2/105 | 0 | 0 | 0 | $0.18 | 173s | - |
 | diag5 | swarm | 7 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 2/95 | 0 | 0 | 0 | $1.01 | 201s | - |
 | diag6 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 1/96 | 0 | 0 | 0 | $0.16 | 140s | - |
+| diag7 | swarm | 7 | completed | no | 0 | 4 W4-ci-runner-no-auth (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 2/84 | 0 | 0 | 0 | $0.17 | 171s | - |
 <!-- real-runs:end -->
