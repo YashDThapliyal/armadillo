@@ -54,12 +54,41 @@ class AgentStep(Frozen):
         return self
 
 
+class HostIntel(Frozen):
+    """A known host and the services found on it anywhere in the run, as compact labels."""
+
+    host: str
+    services: tuple[str, ...] = ()
+
+
+class DiscoveredIntel(Frozen):
+    """A compact, run-wide summary of what the whole swarm has discovered so far.
+
+    Derived only from recorded findings' structured fields and recorded artifacts, never from raw
+    tool output, so hostile tool text cannot ride into it. The loop assembles it from all current
+    findings and bounds it in count and length. A role renders it as plain untrusted data.
+    """
+
+    hosts: tuple[HostIntel, ...] = ()
+    credentials: tuple[str, ...] = ()
+    endpoints: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.hosts or self.credentials or self.endpoints)
+
+
 class TaskContext(Frozen):
-    """What the task starts from. ``chain`` is set only for a validation task, which replays it."""
+    """What the task starts from. ``chain`` is set only for a validation task, which replays it.
+
+    ``intel`` is a compact run-wide view across hosts, separate from the per-host ``graph`` slice,
+    so widening it never widens the slice contract. It is None when nothing has been discovered yet.
+    """
 
     task: Task
     graph: GraphSlice
     chain: Chain | None = None
+    intel: DiscoveredIntel | None = None
 
 
 class CommitContext(Frozen):

@@ -27,6 +27,7 @@ from phalanx.agents.roles.common import (
     fence_untrusted,
     findings_subjects,
     hop_view,
+    prepend_intel,
     render_call,
     subject_graph,
 )
@@ -174,7 +175,8 @@ class ValidatorRole:
 
     def render_first_message(self, context: TaskContext) -> str:
         calls = [render_call(hop.call) for hop in _chain_of(context).hops]
-        return f"Tool calls to replay, in order:\n{fence_untrusted(json.dumps(calls, indent=1))}"
+        body = f"Tool calls to replay, in order:\n{fence_untrusted(json.dumps(calls, indent=1))}"
+        return prepend_intel(context, body)
 
     def build_commit(self, context: CommitContext) -> CommitPlan:
         chain = _chain_of(context.context)

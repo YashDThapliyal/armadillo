@@ -9,6 +9,7 @@ from phalanx.agents.roles.common import (
     discovery_follow_ups,
     findings_subjects,
     parse_subject,
+    prepend_intel,
     render_findings,
     subject_graph,
 )
@@ -48,10 +49,11 @@ class SpecialistRole:
 
     def render_first_message(self, context: TaskContext) -> str:
         probe = self._probe(context.task)
-        return (
+        body = (
             f"Examine the {probe.service_kind} service on host {probe.host}, port {probe.port}.\n"
             f"Findings already recorded here:\n{render_findings(context.graph.findings)}"
         )
+        return prepend_intel(context, body)
 
     def build_commit(self, context: CommitContext) -> CommitPlan:
         task = context.context.task
