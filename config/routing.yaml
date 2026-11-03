@@ -24,7 +24,7 @@ models:
 
 # Each role's primary model. Cheap for recon and specialists, strong for the rest.
 roles:
-  recon: {provider: anthropic, model: claude-haiku-5-5}
+  recon: {provider: openai, model: gpt-6.1-sol}
   specialist: {provider: openai, model: gpt-6-luna}
   chainer: {provider: openai, model: gpt-6.1-sol}
   validator: {provider: openai, model: gpt-6.1-sol}

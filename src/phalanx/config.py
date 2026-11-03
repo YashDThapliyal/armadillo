@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     queue_max_burials_per_claim: PositiveInt = 50
 
     # Agents and budgets
-    agent_step_limit: PositiveInt = 20
+    agent_step_limit: PositiveInt = 30
     max_concurrent_agents: PositiveInt = 100
     run_budget_usd: Dollars = 5.0
     # Total spend across a whole eval or stress matrix, separate from the per-run cap above.
