@@ -200,3 +200,4 @@ class TestSpecialistCredentialUseRule:
         assert "make the request to that endpoint now" in lowered
         assert "new evidence" in lowered
         assert "before you report" in lowered
+        assert "every secret you hold has been tried" in lowered
