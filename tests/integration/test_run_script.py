@@ -119,6 +119,20 @@ def dry_run(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 
 class TestDryRunOnAcme:
+    def test_it_writes_a_replay_script_that_loads_and_covers_the_roles(
+        self, dry_run: dict[str, Any]
+    ) -> None:
+        """A saved run must be replayable with no model calls: a valid script of what was said."""
+        from phalanx.llm.scripted import ScriptedModelClient
+        from phalanx.orchestrator.replay_capture import REPLAY_SCRIPT_NAME
+
+        script = dry_run["directory"] / "logs" / REPLAY_SCRIPT_NAME
+        assert script.exists(), "a run must save a replay script"
+        ScriptedModelClient.from_file(script)  # it loads as a valid script for the replay engine
+        captured = json.loads(script.read_text(encoding="utf-8"))
+        for role in ("recon", "specialist", "chainer", "validator"):
+            assert role in captured, f"the replay script is missing {role} replies"
+
     def test_it_finishes_clean(self, dry_run: dict[str, Any]) -> None:
         done = dry_run["done"]
         assert done.returncode == run.EXIT_OK, done.stdout + done.stderr

@@ -86,6 +86,7 @@ from phalanx.llm.budget import PostgresBudgetLedger
 from phalanx.llm.router import RoutingConfigError, load_routing_config
 from phalanx.migrations import migrate
 from phalanx.orchestrator.invariants_postgres import PostgresSnapshotLoader
+from phalanx.orchestrator.replay_capture import write_replay_script
 from phalanx.orchestrator.trace import (
     DenialEntry,
     ExecutionEntry,
@@ -766,6 +767,9 @@ def emit_trace(plan: RunPlan, facts: RunFacts, result: RunResult) -> None:
         )
         json_path, _ = write_trace(plan.log_dir, trace)
         logger.info("wrote diagnosis trace %s", json_path)
+        replay = write_replay_script(plan.log_dir)
+        if replay is not None:
+            logger.info("wrote replay script %s", replay)
     except (OSError, ValueError, TypeError, KeyError, PhalanxError) as error:
         logger.warning("diagnosis trace not written for run %s: %s", plan.run_id, error)
 
@@ -920,6 +924,7 @@ def worker_argv(plan: RunPlan) -> tuple[str, ...]:
         *("--mode", "real" if plan.real else "scripted"),
         *script,
         *("--concurrency", str(plan.concurrency)),
+        *("--capture-dir", str(plan.log_dir)),
         *("--process-share", str(plan.processes)),
     )
 

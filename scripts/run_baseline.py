@@ -46,6 +46,7 @@ from typing import Any
 from phalanx.config import InvalidSettingsError, load_settings
 from phalanx.core.errors import PhalanxError
 from phalanx.core.types import RunId
+from phalanx.llm.recording import RecordingModelClient
 from phalanx.sim.loader import load_scenario
 from phalanx.worker.__main__ import serve
 from phalanx.worker.wiring import WorkerMode, WorkerOptions
@@ -87,6 +88,7 @@ def _worker_parser() -> argparse.ArgumentParser:
     parser.add_argument("--script", type=Path)
     parser.add_argument("--concurrency", type=int, default=BASELINE_CONCURRENCY)
     parser.add_argument("--process-share", type=int, default=BASELINE_PROCESSES)
+    parser.add_argument("--capture-dir", type=Path)
     return parser
 
 
@@ -106,13 +108,18 @@ def _worker_main(argv: Sequence[str]) -> int:
     """One baseline worker: the whole graph, the baseline model, the larger step budget."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     args = _worker_parser().parse_args(list(argv))
+    wrap_model = lambda model: model  # noqa: E731
+    if args.capture_dir is not None:
+        args.capture_dir.mkdir(parents=True, exist_ok=True)
+        path = args.capture_dir / f"replies-{os.getpid()}.jsonl"
+        wrap_model = lambda model, _p=path: RecordingModelClient(model, _p)  # noqa: E731
     try:
         settings = load_settings()
         settings = settings.model_copy(
             update={"agent_step_limit": max(settings.agent_step_limit, BASELINE_STEP_LIMIT)}
         )
         reason = asyncio.run(
-            serve(_baseline_options(args), settings=settings, wrap_model=lambda model: model)
+            serve(_baseline_options(args), settings=settings, wrap_model=wrap_model)
         )
     except (InvalidSettingsError, PhalanxError) as error:
         print(f"baseline worker refusing or failing: {error}", file=sys.stderr)

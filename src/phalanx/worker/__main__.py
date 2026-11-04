@@ -21,6 +21,7 @@ from pathlib import Path
 from phalanx.config import InvalidSettingsError, Settings, load_settings
 from phalanx.core.errors import PhalanxError
 from phalanx.core.types import RunId
+from phalanx.llm.recording import RecordingModelClient
 from phalanx.worker.wiring import (
     ModelWrapper,
     WiringError,
@@ -57,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--processes", type=_positive_int, help="launch this many child processes")
     parser.add_argument(
+        "--capture-dir",
+        type=Path,
+        help="record each model reply here, to merge into a replay script after the run",
+    )
+    parser.add_argument(
         "--process-share",
         type=_positive_int,
         default=1,
@@ -69,12 +75,14 @@ def child_argv(args: argparse.Namespace, processes: int) -> tuple[str, ...]:
     """A child's arguments: the parent's, less ``--processes``, and told how many share limits."""
     script = ("--script", str(args.script)) if args.script is not None else ()
     concurrency = ("--concurrency", str(args.concurrency)) if args.concurrency is not None else ()
+    capture = ("--capture-dir", str(args.capture_dir)) if args.capture_dir is not None else ()
     return (
         *("--run-id", args.run_id),
         *("--scenario", str(args.scenario)),
         *("--mode", args.mode.value),
         *script,
         *concurrency,
+        *capture,
         *("--process-share", str(processes)),
     )
 
@@ -148,6 +156,11 @@ def _run_parent(args: argparse.Namespace, processes: int, child_prefix: Sequence
 
 
 def _run_child(args: argparse.Namespace, wrap_model: ModelWrapper) -> int:
+    if args.capture_dir is not None:
+        args.capture_dir.mkdir(parents=True, exist_ok=True)
+        path = args.capture_dir / f"replies-{os.getpid()}.jsonl"
+        inner_wrap = wrap_model
+        wrap_model = lambda model: RecordingModelClient(inner_wrap(model), path)  # noqa: E731
     try:
         settings = load_settings()
         options = options_from(args, settings)
