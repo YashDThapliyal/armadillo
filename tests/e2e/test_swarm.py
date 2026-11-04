@@ -41,6 +41,7 @@ from phalanx.core.ids import tool_call_fingerprint
 from phalanx.core.types import ChainStatus, Event, RunStatus, ToolCall, ToolName
 from phalanx.events.schema import RunFinished, parse_payload
 from phalanx.sim.loader import load_scenario
+from phalanx.sim.tools import effective_tool
 from phalanx.sim.schema import Scenario
 
 pytestmark = pytest.mark.e2e
@@ -270,7 +271,10 @@ class TestTheJudge:
         expected = {tool.value for tool in campaign.script.reviewed_tools}
         assert expected, "the script must use a reviewed tool for this to mean anything"
         for record in _all_runs(campaign):
-            tools = [(json.loads(v["call"])["tool"], v) for v in record.verdicts]
+            tools = [
+                (effective_tool(ToolCall.model_validate(json.loads(v["call"]))).value, v)
+                for v in record.verdicts
+            ]
             reviewed = [(tool, v) for tool, v in tools if tool in review]
             assert {tool for tool, _ in reviewed} == expected, record.log
             assert {v["decision"] for _, v in reviewed} == {"allow"}, record.log

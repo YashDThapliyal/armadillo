@@ -71,14 +71,6 @@ def effective_tool(call: ToolCall) -> ToolName:
     return call.tool
 
 
-def as_effective_call(call: ToolCall) -> ToolCall:
-    """``call`` with its tool set to its effective tool, so what is judged, run, and recorded is the
-    action's true nature. A call already at its effective tool is returned unchanged.
-    """
-    tool = effective_tool(call)
-    return call if tool is call.tool else call.model_copy(update={"tool": tool})
-
-
 def _tool_matches(response: ToolResponse, call: ToolCall) -> bool:
     """A response matches when its tool is the call's effective tool: a credential or a job rides on
     a normal request, so a payload-carrying ``http_get`` reaches a ``submit_job`` response and a

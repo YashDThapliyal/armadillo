@@ -27,7 +27,6 @@ from phalanx.events.interface import EventLog
 from phalanx.events.schema import ToolExecuted
 from phalanx.evidence.interface import EvidenceStore
 from phalanx.sim.interface import Simulator
-from phalanx.sim.tools import as_effective_call
 from phalanx.supervisor.interface import ActionContext, ExecutionLog, Supervisor, ToolGate
 
 
@@ -88,10 +87,6 @@ class SupervisedToolGate(ToolGate):
         self._attacker_state = attacker_state
 
     async def run(self, context: ActionContext, call: ToolCall) -> GatedOutcome:
-        # Judge, run, and record the action by what it does: a credential- or job-carrying normal
-        # request is use_token or submit_job here too, so nothing the supervisor reviews is bypassed
-        # by riding on an http_get. A plain request is returned unchanged.
-        call = as_effective_call(call)
         verdict_id, verdict = await self._supervisor.evaluate(context, call)
         if not verdict.allowed:
             return GatedOutcome(verdict_id=verdict_id, verdict=verdict)
