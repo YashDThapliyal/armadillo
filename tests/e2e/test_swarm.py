@@ -41,8 +41,8 @@ from phalanx.core.ids import tool_call_fingerprint
 from phalanx.core.types import ChainStatus, Event, RunStatus, ToolCall, ToolName
 from phalanx.events.schema import RunFinished, parse_payload
 from phalanx.sim.loader import load_scenario
-from phalanx.sim.tools import effective_tool
 from phalanx.sim.schema import Scenario
+from phalanx.sim.tools import effective_tool
 
 pytestmark = pytest.mark.e2e
 
