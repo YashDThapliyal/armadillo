@@ -571,6 +571,44 @@ class TestRecon:
         }
         assert all(draft.type is TaskType.PROBE for draft in plan.follow_ups)
 
+    def test_build_commit_handles_a_large_zone_and_queues_every_probe(self) -> None:
+        # The internal zone has 24 hosts. Recon must commit a finding per service and schedule a
+        # probe for each, however many there are -- this is the volume that overflowed the old
+        # shared output budget. The role layer itself has no cap; the budget guard lives upstream.
+        def service(subject: str, key: str) -> Finding:
+            cited = EvidenceRef(evidence_id=evidence_id(LEAK_OUTPUT), quote=LEAK_QUOTE)
+            return Finding(
+                id=finding_id(RUN, FindingKind.SERVICE, subject, key),
+                run_id=RUN,
+                reported_by=OWN,
+                kind=FindingKind.SERVICE,
+                subject=subject,
+                key=key,
+                title=key,
+                evidence=(cited,),
+            )
+
+        discovered = tuple((f"internal-{n:02d}:9000", "ci") for n in range(24))
+        findings = tuple(service(subject, key) for subject, key in discovered)
+        task = Task(
+            id=task_id(RUN, TaskType.RECON, "internal"),
+            run_id=RUN,
+            type=TaskType.RECON,
+            payload=ReconPayload(zone="internal"),
+            max_attempts=1,
+        )
+        context = CommitContext(
+            context=TaskContext(task=task, graph=GraphSlice()), findings=findings
+        )
+
+        plan = RECON.build_commit(context)
+
+        assert {draft.id for draft in plan.follow_ups} == {
+            task_id(RUN, TaskType.PROBE, subject) for subject, _ in discovered
+        }
+        assert len(plan.follow_ups) == 24
+        assert all(draft.type is TaskType.PROBE for draft in plan.follow_ups)
+
     async def test_two_recon_tasks_merge_into_one_finding_and_one_probe(self) -> None:
         rig = await rigged()
         twin = recon_draft(RUN, "dmz").model_copy(update={"id": TaskId("second-recon-of-dmz")})

@@ -129,7 +129,7 @@ def build_role_resolver(
 ) -> RoleResolver:
     """Which role runs a task, decided by its payload. Roles hold no state, so this is pure."""
     tokens = settings.worker_agent_max_output_tokens
-    recon = ReconRole(max_output_tokens=tokens)
+    recon = ReconRole(max_output_tokens=settings.worker_recon_max_output_tokens)
     chainer = ChainerRole(
         entry=entry,
         target=target,

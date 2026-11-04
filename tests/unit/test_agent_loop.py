@@ -429,6 +429,17 @@ async def test_a_full_task_commits_everything_with_valid_events() -> None:
     assert rig.events(EventType.TASK_COMPLETED)[0].payload["new_findings"] == 1
 
 
+async def test_the_configured_output_budget_reaches_the_actual_model_request() -> None:
+    # The fix lives in config/wiring, but it only matters if the role's budget lands on the real
+    # ModelRequest the adapter sends. Drive a task with a role carrying a distinctive budget and
+    # confirm every model call carries exactly it -- not the config default, not a hard-coded value.
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    model = script(act(), final(draft()))
+    await run_clean(rig.deps(model), claimed, FakeRole(plan=node_plan, max_output_tokens=9001))
+    assert model.requests, "the agent made at least one model call"
+    assert all(request.max_output_tokens == 9001 for request in model.requests)
+
+
 async def test_only_the_named_subjects_are_loaded_and_host_port_must_be_asked_for() -> None:
     rig, claimed = await rigged()
     found = (

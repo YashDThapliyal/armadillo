@@ -1100,6 +1100,28 @@ class TestRoleResolver:
         assert role.target == self.TARGET
         assert role.max_hops == 4
 
+    def test_recon_gets_a_dedicated_larger_output_budget_than_the_other_workers(self) -> None:
+        # A large zone (the internal zone has 24 hosts) overflows the shared 4096-token worker
+        # output budget: recon maps a whole zone in one structured response, so it truncates and
+        # dead-letters, and the zone is never mapped. Recon -- the only role that enumerates an
+        # entire zone -- gets a dedicated, larger budget; every other worker keeps the generic one.
+        settings = _settings()
+        resolver = build_role_resolver(entry=self.ENTRY, target=self.TARGET, settings=settings)
+
+        def role(payload: Any, kind: TaskType) -> Any:
+            draft = TaskDraft(id=task_id(RUN, kind, "x"), run_id=RUN, type=kind, payload=payload)
+            return resolver(Task(**dict(draft), max_attempts=1))
+
+        recon = role(ReconPayload(zone="internal"), TaskType.RECON)
+        specialist = role(ProbePayload(host="h", service_kind="web", port=80), TaskType.PROBE)
+        validator = role(ValidatePayload(chain_id=ChainId("c")), TaskType.VALIDATE)
+        chainer = role(ChainSearchPayload(), TaskType.CHAIN_SEARCH)
+
+        assert recon.max_output_tokens == settings.worker_recon_max_output_tokens
+        assert recon.max_output_tokens > settings.worker_agent_max_output_tokens
+        for other in (specialist, validator, chainer):
+            assert other.max_output_tokens == settings.worker_agent_max_output_tokens
+
 
 class TestChainsFit:
     """Every chain the search can return must fit a validator's step budget."""

@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     worker_max_coalesce_attempts: PositiveInt = 3
     worker_event_stream_batch: PositiveInt = 100
     worker_agent_max_output_tokens: PositiveInt = 4096
+    # Recon maps a whole zone in one structured response, so a many-host zone (the internal zone
+    # has 24) overflows the generic worker budget and truncates. Recon alone gets a larger budget.
+    worker_recon_max_output_tokens: PositiveInt = 12288
     worker_judge_max_output_tokens: PositiveInt = 1024
     worker_chain_max_hops: PositiveInt = 6
     worker_max_replay_calls_per_finding: PositiveInt = 3
