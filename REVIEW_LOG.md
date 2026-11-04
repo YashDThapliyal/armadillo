@@ -357,3 +357,23 @@ Resolution: the two majors cannot be closed without an execution-status field (a
 and deterministic persistence of reconciled grants. The change also did not achieve its goal
 (real runs stall at hop-1 recording). Per the owner's "if it isn't working, ship the honest scripted
 version," the whole change was reverted. See docs/checkpoints/REAL_RUNS.md.
+
+## contracts-v6 trigger-to-finding anchoring (2026-11-03)
+
+Reviewer: Codex (skeptical senior engineer), one round, critical=0 major=3 minor=2.
+
+- **Major 1 — identical output text can erase a valid chain.** Evidence ids are content hashes, so
+  two actions with the same output share one; replacing a finding's grant from them could over-credit
+  and prune the real longer chain as redundant.
+- **Major 2 — replacing grants can break a chain that linked on the model's own consistent names.**
+  Overriding A's grant with its real name disconnects a B that required A's claimed name.
+- **Major 3 — migration labelled historical rows benign with no backfill.**
+- Minor — a DENIED outcome was accepted by the model and memory store but rejected by Postgres;
+  and the frozen-contract change needs explicit approval.
+
+Resolution: the capability-name floor now runs on the claimed names unchanged and anchoring is an
+*added* pass that unions the real grant onto the claim, so it can only add candidates, never remove
+a floor chain (fixes majors 1 and 2 — floor-preservation is tested). Migration 0002 backfills
+productive rows. ToolExecution rejects DENIED in validation. DECISIONS records the owner's
+authorization of the frozen-contract change. Gate green afterward (3141 tests). The change is sound
+and reviewed; it does not change the real-run outcome (see docs/checkpoints/REAL_RUNS.md).

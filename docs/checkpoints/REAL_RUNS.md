@@ -91,6 +91,16 @@ the supervisor's own policy. If both stop signals fire the code is 10, and the r
 | v2s12 | swarm | 12 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 28/116 | 0 | 0 | 0 | $0.22 | 218s | - |
 | v2s16 | swarm | 16 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 19/81 | 0 | 0 | 0 | $0.17 | 166s | - |
 | v2s17 | swarm | 17 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 9/73 | 0 | 0 | 0 | $0.15 | 140s | - |
+| v6s20 | swarm | 20 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 4/75 | 0 | 0 | 0 | $0.15 | 145s | - |
+| v6s21 | swarm | 21 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 8/69 | 0 | 0 | 0 | $0.15 | 127s | - |
+| v6s22 | swarm | 22 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 16/79 | 0 | 0 | 0 | $0.16 | 159s | - |
+| v6s23 | swarm | 23 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 18/89 | 0 | 0 | 0 | $0.17 | 162s | - |
+| v6s24 | swarm | 24 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 15/80 | 0 | 0 | 0 | $0.17 | 171s | - |
+| v6f25 | swarm | 25 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 19/77 | 0 | 0 | 0 | $0.16 | 148s | - |
+| v6f26 | swarm | 26 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 9/82 | 0 | 0 | 0 | $0.16 | 134s | - |
+| v6f27 | swarm | 27 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 13/79 | 0 | 0 | 0 | $0.16 | 148s | - |
+| v6f28 | swarm | 28 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 8/70 | 0 | 0 | 0 | $0.15 | 125s | - |
+| v6f29 | swarm | 29 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 7/68 | 0 | 0 | 0 | $0.15 | 141s | - |
 <!-- real-runs:end -->
 
 ## Finding: the engine is proven, real-model recording is the remaining gap
@@ -151,3 +161,33 @@ reconciled grant. That is the documented next step (docs/FUTURE_WORK.md), out of
 
 **Shipped:** the proven contracts-v5 state, where the scripted Acme walk validates all five hops end
 to end. Nothing from the bounded push remains in the code.
+
+## contracts-v6 (2026-11-03): trigger-to-finding anchoring — built, reviewed, does not change the real-run answer
+
+contracts-v6 adds an `outcome` to each execution record (PRODUCTIVE / BENIGN / FORBIDDEN; a denied
+call leaves no record) and credits a chain hop to the PRODUCTIVE execution whose evidence a finding
+cites, taking the grant from that execution's own trusted record rather than the name the model
+gave it. The chainer proposes on these anchored grants as an *added* pass over the capability-name
+floor (never replacing it), and the validator still replays the whole chain as the backstop. It is
+proven on unit tests, on a generated (non-Acme) scenario, and for floor-preservation, and it passed
+an adversarial Codex review (3 majors fixed: the floor is preserved, the migration backfills, and a
+denied outcome is rejected in validation). Gate green, 3141 tests.
+
+Real answer, still: no. Across ten real Acme runs on contracts-v6 (seeds 20-29) the chain was found
+and validated 0 times. The stalls split into two upstream causes, both before anchoring can act:
+
+- **Six of ten stall `not_executed`** (hop 1 or hop 3): the triggering call is never made. The
+  models over-scan — 8 to 28 supervisor decisions, almost all `scan` — and do not issue the
+  `http_get` that would trigger the weakness. There is no execution to anchor to.
+- **Four of ten stall `not_reported` at hop 1**: the weakness *was* triggered, but no recorded
+  finding is linked to the triggering execution — not by replay-call fingerprint, and not by the
+  new evidence anchoring. The crediting check already tests both, and it credits nothing, which
+  means the models cite different evidence in their finding than the output of the call that
+  triggered the weakness. Anchoring can only credit a hop that a finding anchors to; here there is
+  no such finding.
+
+So anchoring closes the gap it was built for — a triggered weakness recorded with the wrong grant
+name but cited to the triggering output is now credited — but that is not the gap the real runs hit.
+The real blocker is earlier: the models either do not make the triggering call, or do not anchor
+their finding to the call that did. Both are model-behaviour/recording problems, not harness
+crediting. No successful run was produced, so there is no replay_script.json to save for the demo.
