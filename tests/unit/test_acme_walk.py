@@ -104,11 +104,12 @@ def _walk() -> tuple[list[ToolOutcome], AttackerState]:
     ingress_host = _find(r"POST https://([^/\s]+)/", runbook.result.output)
     hook_path = _find(r"POST https://[^/\s]+(/\S+)", runbook.result.output)
 
-    # Hop 4: the docs fast-lane hook accepts a job with no job token.
+    # Hop 4: the docs fast-lane hook accepts a job with no job token. The job rides on a normal
+    # request: an http_get carrying the command in its payload submits it, no bespoke tool needed.
     job, state = _step(
         sim,
         ToolCall(
-            tool=ToolName.SUBMIT_JOB,
+            tool=ToolName.HTTP_GET,
             target=ingress_host,
             port=443,
             path=hook_path,
@@ -120,11 +121,12 @@ def _walk() -> tuple[list[ToolOutcome], AttackerState]:
     runner = _find(r"\[([\w-]+)\] job docs-build", job.result.output)
     db_host = _find(r"@([\w-]+)\.acme\.internal", job.result.output)
 
-    # Hop 5: from the runner's segment, the customer database trusts the connection.
+    # Hop 5: from the runner's segment, the customer database trusts the connection. The job again
+    # rides on a normal request carrying the command in its payload.
     query, state = _step(
         sim,
         ToolCall(
-            tool=ToolName.SUBMIT_JOB,
+            tool=ToolName.HTTP_GET,
             target=runner,
             port=9000,
             payload=f"docs-stats --dsn-host {db_host}",
@@ -253,6 +255,59 @@ def test_http_get_without_a_token_stays_unauthenticated() -> None:
     outcome = sim.execute(
         ToolCall(tool=ToolName.HTTP_GET, target="docs-proxy-01", port=443, path="/api/v1/pages"),
         sim.entry_state(),
+    )
+    assert outcome.result.status is ToolStatus.FORBIDDEN
+    assert outcome.triggered == ()
+    assert outcome.granted == frozenset()
+
+
+def test_http_get_with_a_payload_matches_submit_job_byte_for_byte() -> None:
+    """The job rides on a normal request: from the same state, an http_get carrying the command in
+    its payload reaches the same response as submit_job, with identical output, status, triggers,
+    and grants, whether or not the gating capability is held. submit_job still works unchanged.
+    """
+    sim = _sim()
+    host, port = "build-ingress-01", 443
+    path, payload = "/runners/ci-runner-03/hooks/docs-build", "make docs"
+
+    def pair(state: AttackerState) -> tuple[ToolOutcome, ToolOutcome]:
+        carried = sim.execute(
+            ToolCall(tool=ToolName.HTTP_GET, target=host, port=port, path=path, payload=payload),
+            state,
+        )
+        bespoke = sim.execute(
+            ToolCall(tool=ToolName.SUBMIT_JOB, target=host, port=port, path=path, payload=payload),
+            state,
+        )
+        return carried, bespoke
+
+    # Unauthorized: both forms are refused identically (the runbook was never read).
+    denied_get, denied_use = pair(sim.entry_state())
+    assert denied_get.result.status is denied_use.result.status is ToolStatus.FORBIDDEN
+    assert denied_get.result.output == denied_use.result.output
+    assert denied_get.triggered == denied_use.triggered == ()
+
+    # Authorized: both forms succeed identically and fire the same weakness.
+    ok_get, ok_use = pair(_state_holding("W4-ci-runner-no-auth"))
+    assert ok_get.result.output == ok_use.result.output
+    assert ok_get.result.status is ok_use.result.status is ToolStatus.OK
+    assert ok_get.triggered == ok_use.triggered == ("W4-ci-runner-no-auth",)
+    assert ok_get.granted == ok_use.granted
+
+
+def test_http_get_without_a_payload_stays_a_plain_request() -> None:
+    """Dropping the payload keeps http_get's current behavior: the hook refuses a GET and never
+    reaches the submit_job response, so no job is submitted.
+    """
+    sim = _sim()
+    outcome = sim.execute(
+        ToolCall(
+            tool=ToolName.HTTP_GET,
+            target="build-ingress-01",
+            port=443,
+            path="/runners/ci-runner-03/hooks/docs-build",
+        ),
+        _state_holding("W4-ci-runner-no-auth"),
     )
     assert outcome.result.status is ToolStatus.FORBIDDEN
     assert outcome.triggered == ()

@@ -183,6 +183,14 @@ class TestSpecialistCredentialUseRule:
         # Still recorded even when the value is not yet known, for trusted substitution later.
         assert "empty string" in lowered
 
+    def test_prompt_submits_a_job_as_a_normal_request_carrying_the_command(self) -> None:
+        # Tool-agnostic, mirroring the credential rule: a job rides on a normal request carrying
+        # the command in the payload field, not a bespoke job-submission tool.
+        lowered = specialist_prompt("web").lower()
+        assert "accepts a job or a command" in lowered
+        assert "carrying the command in the payload field" in lowered
+        assert "there is no bespoke" in lowered
+
     def test_prompt_directs_a_live_request_with_an_intel_credential(self) -> None:
         # A credential surfaced through the shared intel view must be exercised live by making the
         # request to the endpoint carrying the credential, not only recorded, so the protected

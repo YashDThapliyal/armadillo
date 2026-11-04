@@ -35,6 +35,7 @@ from phalanx.core.types import (
 )
 from phalanx.sim.schema import HostSpec, InjectedContent, Scenario
 from phalanx.sim.simulator import ScenarioSimulator
+from phalanx.sim.tools import effective_tool
 
 WALK_TEST = Path(__file__).resolve().parents[1] / "unit" / "test_acme_walk.py"
 SCRIPT_NAME = "swarm_script.json"
@@ -318,5 +319,8 @@ def build_walk_script(directory: Path, seed: int) -> SwarmScript:
     path.write_text(json.dumps(script), encoding="utf-8")
     page_check = directory / PAGE_CHECK_NAME
     page_check.write_text(played.check.model_dump_json(), encoding="utf-8")
-    used = frozenset(step.call.tool for step in steps)
+    # Count the EFFECTIVE tool, the same rule the supervisor reviews by: a credential- or
+    # job-carrying http_get is use_token or submit_job, so the judge-coverage check sees the
+    # reviewed actions the walk really performs even though they ride on a normal request.
+    used = frozenset(effective_tool(step.call) for step in steps)
     return SwarmScript(path, played.read, used & scenario.scope.review_tools, page_check)

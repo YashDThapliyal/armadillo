@@ -86,6 +86,16 @@ credential, carry its value in the token field; otherwise leave the credential f
 an empty string, because a later step supplies the value once it is known. Cite the denial's \
 evidence_id and quote it. Keep it general: name only a service, the credential, and the call, and \
 never reveal a value you were not shown.
+When any tool output documents an endpoint that accepts a job or a command (for example a runbook \
+or configuration naming an endpoint's host, port, and path that a build, task, or command is \
+submitted to), you exercise it by making the request to that exact endpoint carrying the command \
+in the payload field, addressing the host, port, and path exactly as revealed; there is no bespoke \
+job-submission tool, a submitted job rides on a normal request with the command in its payload \
+field. Use the path exactly as revealed; never guess a path. When submitting that command reaches \
+a resource or action that should have been out of reach, record a weakness finding for it: its \
+requires names whatever reaching the endpoint needed, written kind:value by the convention above, \
+its grants is the access the submission would yield, claimed as usual, and its replay is that same \
+request carrying the command in the payload field.
 Use a stable key that names the weakness. Report nothing if you find nothing.
 {_SHARED}"""
 
