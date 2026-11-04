@@ -9,7 +9,7 @@ import asyncpg
 
 from phalanx.core.errors import EvidenceNotFoundError, NotFoundError, PermanentError
 from phalanx.core.ids import verdict_id as derive_verdict_id
-from phalanx.core.types import TaskId, ToolCall, ToolExecution, Verdict, VerdictId
+from phalanx.core.types import RunId, TaskId, ToolCall, ToolExecution, Verdict, VerdictId
 from phalanx.db import Database, Retrier
 from phalanx.supervisor.interface import ActionContext, ExecutionLog, VerdictLog
 
@@ -35,17 +35,25 @@ SELECT decision, reason, rule, risk_class, decided_by, fingerprint FROM verdicts
 # allow for this exact run, task, attempt, step, and fingerprint.
 _RECORD_EXECUTION = """
 INSERT INTO tool_executions (task_id, lease_version, step, run_id, fingerprint, verdict_id,
-                             evidence_id, granted, triggered)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)
+                             evidence_id, granted, triggered, outcome)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
 ON CONFLICT DO NOTHING
 """
 
 _FOR_ATTEMPT = """
 SELECT task_id, lease_version, step, run_id, fingerprint, verdict_id, evidence_id, granted,
-       triggered
+       triggered, outcome
 FROM tool_executions
 WHERE task_id = $1 AND lease_version = $2
 ORDER BY step
+"""
+
+_FOR_RUN = """
+SELECT task_id, lease_version, step, run_id, fingerprint, verdict_id, evidence_id, granted,
+       triggered, outcome
+FROM tool_executions
+WHERE run_id = $1
+ORDER BY task_id, lease_version, step
 """
 
 
@@ -132,6 +140,7 @@ class PostgresExecutionLog(ExecutionLog):
             execution.evidence_id,
             json.dumps(sorted(capability.root for capability in execution.granted)),
             json.dumps(execution.triggered),
+            execution.outcome.value,
         )
 
         async def insert() -> None:
@@ -151,5 +160,12 @@ class PostgresExecutionLog(ExecutionLog):
         async def read() -> list[asyncpg.Record]:
             async with self._db.connection() as conn:
                 return await conn.fetch(_FOR_ATTEMPT, task_id, lease_version)
+
+        return tuple(_execution_from_row(row) for row in await self._retrier.run(read))
+
+    async def for_run(self, run_id: RunId) -> tuple[ToolExecution, ...]:
+        async def read() -> list[asyncpg.Record]:
+            async with self._db.connection() as conn:
+                return await conn.fetch(_FOR_RUN, run_id)
 
         return tuple(_execution_from_row(row) for row in await self._retrier.run(read))

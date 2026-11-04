@@ -82,6 +82,14 @@ class ExecutionLog(Protocol):
         """
         ...
 
+    async def for_run(self, run_id: RunId) -> tuple[ToolExecution, ...]:
+        """Every execution of a whole run, ordered deterministically by task, attempt, then step.
+
+        A pure read of committed records, so trusted code can credit a hop from the productive
+        execution that produced a finding's evidence, independent of which worker committed first.
+        """
+        ...
+
 
 class ToolGate(Protocol):
     """The only route from an agent to the simulator. Agents are never handed a ``Simulator``."""

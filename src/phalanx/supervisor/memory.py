@@ -7,6 +7,7 @@ from phalanx.core.ids import verdict_id as derive_verdict_id
 from phalanx.core.types import (
     DecidedBy,
     Decision,
+    RunId,
     TaskId,
     ToolCall,
     ToolExecution,
@@ -90,3 +91,8 @@ class MemoryExecutionLog(ExecutionLog):
                 if task == task_id and version == lease_version
             )
             return tuple(sorted(attempt, key=lambda execution: execution.step))
+
+    async def for_run(self, run_id: RunId) -> tuple[ToolExecution, ...]:
+        async with self._state.transaction():
+            in_run = (x for x in self._state.executions.values() if x.run_id == run_id)
+            return tuple(sorted(in_run, key=lambda x: (x.task_id, x.lease_version, x.step)))

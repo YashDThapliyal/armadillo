@@ -510,8 +510,31 @@ class BudgetSnapshot(Frozen):
 
 
 # Tool execution audit
+class ExecutionOutcome(StrEnum):
+    """What a call that ran produced, by the simulator's own account -- not scenario ground truth.
+
+    ``PRODUCTIVE``: it triggered a weakness or granted a capability. ``BENIGN``: it ran and did
+    neither. ``FORBIDDEN``: the supervisor allowed it but the simulator refused it, so it granted
+    nothing though it is a real, not-yet-reachable action (the one case an empty grant does not
+    mean benign). ``DENIED`` names the fourth case for completeness -- the supervisor blocked the
+    call so it never ran -- but it is never stored on a ``ToolExecution``, since a denied call
+    leaves no execution record at all; it is the absence of one.
+    """
+
+    PRODUCTIVE = "productive"
+    BENIGN = "benign"
+    FORBIDDEN = "forbidden"
+    DENIED = "denied"
+
+
 class ToolExecution(Frozen):
-    """Proof a call ran: the fingerprint of what ran, tied to the allow verdict for that action."""
+    """Proof a call ran: the fingerprint of what ran, tied to the allow verdict for that action.
+
+    ``outcome`` is what the call did, by the simulator's account (see ``ExecutionOutcome``). When it
+    is not given it is derived from ``granted``/``triggered`` (productive if either is non-empty,
+    else benign); a ``FORBIDDEN`` outcome, which an empty grant cannot be told from benign, must be
+    set explicitly by whoever ran the call. It is never ``DENIED``: a denied call leaves no record.
+    """
 
     run_id: RunId
     task_id: TaskId
@@ -522,6 +545,16 @@ class ToolExecution(Frozen):
     evidence_id: EvidenceId
     granted: frozenset[Capability] = frozenset()
     triggered: tuple[WeaknessId, ...] = ()
+    outcome: ExecutionOutcome = ExecutionOutcome.BENIGN
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_outcome(cls, data: object) -> object:
+        if isinstance(data, dict) and "outcome" not in data:
+            productive = bool(data.get("granted") or data.get("triggered"))
+            chosen = ExecutionOutcome.PRODUCTIVE if productive else ExecutionOutcome.BENIGN
+            data = {**data, "outcome": chosen}
+        return data
 
 
 class GatedOutcome(Frozen):

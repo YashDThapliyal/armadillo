@@ -148,6 +148,7 @@ def propose_chains(
     *,
     max_hops: int,
     crown_jewel_host: HostId | None = None,
+    anchored: Mapping[FindingId, frozenset[Capability]] | None = None,
 ) -> tuple[Chain, ...]:
     """Every irredundant candidate chain, by capability-name and by evidence dataflow, deduped.
 
@@ -159,7 +160,15 @@ def propose_chains(
     raises from the dataflow pass. Hop calls have empty or placeholder fields filled from earlier
     hops. The validator still decides truth from execution.
     """
-    recorded = {finding.id: finding for finding in findings}
+    anchored = anchored or {}
+    # Trust the grant a productive execution established over the name the model gave the finding.
+    credited = tuple(
+        finding.model_copy(update={"grants": anchored[finding.id]})
+        if finding.id in anchored
+        else finding
+        for finding in findings
+    )
+    recorded = {finding.id: finding for finding in credited}
     sequences = _candidate_sequences(
         entry, target, recorded, max_hops=max_hops, crown_jewel_host=crown_jewel_host
     )
@@ -227,7 +236,12 @@ class ChainerRole:
     def slice_subjects(self, task: Task) -> tuple[str, ...] | None:
         return None
 
-    def _search(self, run_id: RunId, findings: Iterable[Finding]) -> tuple[Chain, ...]:
+    def _search(
+        self,
+        run_id: RunId,
+        findings: Iterable[Finding],
+        anchored: Mapping[FindingId, frozenset[Capability]],
+    ) -> tuple[Chain, ...]:
         return propose_chains(
             run_id,
             self.entry,
@@ -235,10 +249,11 @@ class ChainerRole:
             findings,
             max_hops=self.max_hops,
             crown_jewel_host=self.crown_jewel_host,
+            anchored=anchored,
         )
 
     def render_first_message(self, context: TaskContext) -> str:
-        chains = self._search(context.task.run_id, context.graph.findings)
+        chains = self._search(context.task.run_id, context.graph.findings, context.anchored_grants)
         if not chains:
             return prepend_intel(
                 context, "The search found no chain. Answer with an empty findings list."
@@ -257,7 +272,7 @@ class ChainerRole:
     def build_commit(self, context: CommitContext) -> CommitPlan:
         run_id = context.context.task.run_id
         recorded = context.context.graph.findings
-        chains = self._search(run_id, recorded)
+        chains = self._search(run_id, recorded, context.context.anchored_grants)
         by_id = {finding.id: finding for finding in recorded}
         return CommitPlan(
             chains=chains,

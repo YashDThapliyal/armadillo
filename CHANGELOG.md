@@ -1,5 +1,22 @@
 # Changelog
 
+## contracts-v6 — trigger-to-finding anchoring
+
+`ToolExecution` gains an `outcome` field (`ExecutionOutcome`: PRODUCTIVE, BENIGN, FORBIDDEN; a
+denied call still leaves no record, the fourth case). It is derived in the gate from the
+simulator's own result — forbidden, else productive if it triggered or granted, else benign — and
+distinguishes a FORBIDDEN gated action from a benign one, which an empty grant alone cannot. The
+`tool_executions` table gains an `outcome` column (migration 0002) and `ExecutionLog` gains a
+run-wide `for_run` read.
+
+With it, a chain hop is credited to the PRODUCTIVE execution whose evidence a finding cites, and the
+granted capability is taken from that execution's own trusted record, never from the name the model
+gave the finding (`core/anchoring.py`). The chainer proposes on these anchored grants; the validator
+still replays the whole chain to the crown jewel as the backstop, so a wrong anchor cannot validate.
+Anchoring is a pure function of committed executions and findings/evidence, so it credits the same
+hops regardless of which worker committed first, and it reads no scenario ground truth.
+
+
 ## contracts-v5
 
 - Realism: a job submission now rides on a normal request with a body. Submitting a job or command

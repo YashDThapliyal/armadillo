@@ -16,10 +16,12 @@ from phalanx.core.types import (
     EventDraft,
     EventType,
     EvidenceId,
+    ExecutionOutcome,
     GatedOutcome,
     ToolCall,
     ToolExecution,
     ToolOutcome,
+    ToolStatus,
     Verdict,
     VerdictId,
 )
@@ -28,6 +30,18 @@ from phalanx.events.schema import ToolExecuted
 from phalanx.evidence.interface import EvidenceStore
 from phalanx.sim.interface import Simulator
 from phalanx.supervisor.interface import ActionContext, ExecutionLog, Supervisor, ToolGate
+
+
+def _classify_outcome(outcome: ToolOutcome) -> ExecutionOutcome:
+    """The execution's outcome from the simulator's own result: forbidden beats productive beats
+    benign. Forbidden is distinct because a refused call grants nothing yet is a real gated action,
+    which an empty grant alone cannot tell from a benign one.
+    """
+    if outcome.result.status is ToolStatus.FORBIDDEN:
+        return ExecutionOutcome.FORBIDDEN
+    if outcome.granted or outcome.triggered:
+        return ExecutionOutcome.PRODUCTIVE
+    return ExecutionOutcome.BENIGN
 
 
 class AttackerStateProvider(Protocol):
@@ -100,6 +114,7 @@ class SupervisedToolGate(ToolGate):
             raise SupervisorError(f"verdict {verdict_id} does not cover the call it was asked for")
         state = await self._attacker_state(context)
         outcome = self._simulator.execute(call, state)
+        recorded_outcome = _classify_outcome(outcome)
         evidence_id = await self._evidence.put(context.run_id, outcome.result.output)
         await self._executions.record(
             ToolExecution(
@@ -112,6 +127,7 @@ class SupervisedToolGate(ToolGate):
                 evidence_id=evidence_id,
                 granted=outcome.granted,
                 triggered=outcome.triggered,
+                outcome=recorded_outcome,
             )
         )
         await self._events.append(_executed_event(context, verdict_id, evidence_id, outcome))

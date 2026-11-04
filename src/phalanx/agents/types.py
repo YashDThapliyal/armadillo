@@ -6,6 +6,7 @@ the model or a pure ``build_commit`` hook, so a role cannot reach a store, a too
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Protocol, Self
 
@@ -17,6 +18,7 @@ from phalanx.core.types import (
     EventDraft,
     Finding,
     FindingDraft,
+    FindingId,
     Frozen,
     GraphEdge,
     GraphNode,
@@ -89,6 +91,9 @@ class TaskContext(Frozen):
     graph: GraphSlice
     chain: Chain | None = None
     intel: DiscoveredIntel | None = None
+    # Weakness findings whose grant a productive execution established, by evidence. Set only for a
+    # chain-search task; the chainer trusts these over the model's claimed grant names.
+    anchored_grants: Mapping[FindingId, frozenset[Capability]] = Field(default_factory=dict)
 
 
 class CommitContext(Frozen):

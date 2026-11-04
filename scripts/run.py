@@ -365,6 +365,8 @@ class ExecutionFact:
     triggered: tuple[str, ...]
     output: str
     task: str = ""
+    evidence_id: str = ""
+    outcome: str = ""
     step: int = 0
     status: str = ""
 
@@ -557,8 +559,16 @@ def _hops_of(
     weak = tuple(f for f in findings if f.kind is FindingKind.WEAKNESS)
     hops: list[HopProgress] = []
     for position, name in enumerate(planted, start=1):
-        calls = {tool_call_fingerprint(x.call) for x in executions if name in x.triggered}
-        about = tuple(f for f in weak if calls & {tool_call_fingerprint(call) for call in f.replay})
+        triggering = tuple(x for x in executions if name in x.triggered)
+        calls = {tool_call_fingerprint(x.call) for x in triggering}
+        # contracts-v6: a hop is credited to the finding that cites the evidence a PRODUCTIVE
+        # triggering execution produced, not only to one whose replay call fingerprint-matches it.
+        productive_evidence = {x.evidence_id for x in triggering if x.outcome == "productive"}
+        by_fingerprint = (f for f in weak if calls & {tool_call_fingerprint(c) for c in f.replay})
+        by_evidence = (
+            f for f in weak if productive_evidence & {str(ref.evidence_id) for ref in f.evidence}
+        )
+        about = tuple({f.id: f for f in (*by_fingerprint, *by_evidence)}.values())
         true_grants = truth[name].grants
         hops.append(
             HopProgress(
@@ -1073,7 +1083,7 @@ async def _read_tool_facts(
         run_id,
     )
     executions = await conn.fetch(
-        "SELECT v.call, x.triggered, e.content, x.task_id, x.step, "
+        "SELECT v.call, x.triggered, e.content, x.task_id, x.step, x.evidence_id, x.outcome, "
         "ev.payload ->> 'status' AS status FROM tool_executions x "
         "JOIN verdicts v ON v.id = x.verdict_id "
         "JOIN evidence e ON e.run_id = x.run_id AND e.id = x.evidence_id "
@@ -1103,6 +1113,8 @@ async def _read_tool_facts(
                 task=row["task_id"],
                 step=row["step"],
                 status=row["status"] or "",
+                evidence_id=row["evidence_id"],
+                outcome=row["outcome"],
             )
             for row in executions
         ),
