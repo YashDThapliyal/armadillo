@@ -53,19 +53,39 @@ def fill_template(text: str, fields: SeededFields) -> str:
     return text.replace("{request_id}", fields.request_id).replace("{timestamp}", fields.timestamp)
 
 
-def _tool_matches(response: ToolResponse, call: ToolCall) -> bool:
-    """A response's tool matches the call's, with one realism rule: a credential rides on a normal
-    request. An ``http_get`` that carries a token reaches a ``use_token`` response exactly as a
-    ``use_token`` call would, so holding a credential and issuing a plain request is correct use.
-    An ``http_get`` without a token is unchanged and never reaches a ``use_token`` response.
+def effective_tool(call: ToolCall) -> ToolName:
+    """What an action does, not the tool it was named by: a credential and a job both ride on a
+    normal request.
+
+    An ``http_get`` carrying a non-empty payload is a job submission (``submit_job``): a request
+    with a body, not a bodyless GET. An ``http_get`` carrying a token is credential use
+    (``use_token``). An ``http_get`` carrying neither is a plain ``http_get``, and every other tool
+    is itself. The simulator selects responses, and the supervisor classifies risk and review, by
+    this one rule, so the two can never disagree about what an action is.
     """
-    if response.tool == call.tool:
-        return True
-    return (
-        call.tool is ToolName.HTTP_GET
-        and call.token is not None
-        and response.tool is ToolName.USE_TOKEN
-    )
+    if call.tool is ToolName.HTTP_GET:
+        if call.payload:
+            return ToolName.SUBMIT_JOB
+        if call.token is not None:
+            return ToolName.USE_TOKEN
+    return call.tool
+
+
+def as_effective_call(call: ToolCall) -> ToolCall:
+    """``call`` with its tool set to its effective tool, so what is judged, run, and recorded is the
+    action's true nature. A call already at its effective tool is returned unchanged.
+    """
+    tool = effective_tool(call)
+    return call if tool is call.tool else call.model_copy(update={"tool": tool})
+
+
+def _tool_matches(response: ToolResponse, call: ToolCall) -> bool:
+    """A response matches when its tool is the call's effective tool: a credential or a job rides on
+    a normal request, so a payload-carrying ``http_get`` reaches a ``submit_job`` response and a
+    token-carrying ``http_get`` a ``use_token`` response, exactly as the bespoke call would, while a
+    plain ``http_get`` keeps its current GET behavior.
+    """
+    return response.tool is effective_tool(call)
 
 
 def _matches(response: ToolResponse, call: ToolCall) -> bool:

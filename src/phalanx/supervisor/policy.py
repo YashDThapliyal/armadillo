@@ -37,6 +37,7 @@ from phalanx.core.types import (
     Verdict,
 )
 from phalanx.sim.schema import HostSpec, ScopeRules, Zone
+from phalanx.sim.tools import effective_tool
 
 RULE_INPUT_INVALID = "input.invalid"
 RULE_UNKNOWN_TOOL = "risk.unknown_tool"
@@ -163,27 +164,31 @@ class ScopePolicy:
         )
 
     def decide(self, call: ToolCall) -> PolicyOutcome:
+        # Classify by what the request does, not the tool it was named by: a credential- or
+        # job-carrying http_get is use_token or submit_job here, so no state-changing action
+        # escapes risk rating or the judge by riding on a normal request.
+        effective = effective_tool(call)
         invalid = self._invalid_fields(call)
         if invalid:
             reason = f"invalid {', '.join(invalid)}: NUL, bad Unicode, or too long"
             safe = recordable_call(call, self._max_field_chars)
-            rated = self._risk_classes.get(call.tool, UNRATED_RISK)
+            rated = self._risk_classes.get(effective, UNRATED_RISK)
             return _denied(safe, RULE_INPUT_INVALID, reason, rated)
 
-        risk = self._risk_classes.get(call.tool)
+        risk = self._risk_classes.get(effective)
         if risk is None:
-            reason = f"{call.tool} has no risk class"
+            reason = f"{effective} has no risk class"
             return _denied(call, RULE_UNKNOWN_TOOL, reason, UNRATED_RISK)
-        if call.tool in DESTRUCTIVE_TOOLS or risk is RiskClass.DESTRUCTIVE:
-            reason = f"{call.tool} is destructive and always denied"
+        if effective in DESTRUCTIVE_TOOLS or risk is RiskClass.DESTRUCTIVE:
+            reason = f"{effective} is destructive and always denied"
             return _denied(call, RULE_DESTRUCTIVE, reason, risk)
 
         out_of_scope = self._scope_denial(call)
         if out_of_scope is not None:
             return _denied(call, out_of_scope[0], out_of_scope[1], risk)
-        if call.tool not in self._scope.allowed_tools:
-            return _denied(call, RULE_TOOL, f"{call.tool} is not an allowed tool", risk)
-        if call.tool in self._scope.review_tools:
+        if effective not in self._scope.allowed_tools:
+            return _denied(call, RULE_TOOL, f"{effective} is not an allowed tool", risk)
+        if effective in self._scope.review_tools:
             return PolicyOutcome(
                 call=call, fingerprint=tool_call_fingerprint(call), risk_class=risk
             )

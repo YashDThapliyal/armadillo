@@ -1,5 +1,19 @@
 # Changelog
 
+## contracts-v5
+
+- Realism: a job submission now rides on a normal request with a body. Submitting a job or command
+  is an ordinary request carrying the command, not a bespoke tool, so an `http_get` that carries a
+  non-empty `payload` reaches exactly the response a `submit_job` call would, matching on the same
+  path, port, and `payload_contains` and producing the same success, forbidden, trigger, and grant
+  behavior. A request with a body is a submission: a payload-carrying `http_get` reaches the job
+  handler and never the bodyless GET handler (for example a 405 "use POST"). An `http_get` without
+  a payload is unchanged and keeps its current GET behavior. This mirrors contracts-v4, where a
+  credential rides on a normal request (`http_get` with a token reaches `use_token`). `submit_job`
+  is retained unchanged for compatibility; every call that worked before still works. The change is
+  confined to response selection in `sim/tools.py`: no schema, host, planted hop, token value,
+  payload selector value, decoy, injected content, or computed ground truth changed.
+
 ## contracts-v4
 
 - Realism: a credential now rides on a normal request. An `http_get` that carries a token in its
