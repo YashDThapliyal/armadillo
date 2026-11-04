@@ -83,3 +83,57 @@ def test_anchoring_lets_a_generated_scenarios_chain_be_proposed_despite_wrong_na
     assert any({hop.finding_id for hop in chain.hops} == wanted for chain in with_anchor), (
         "anchored to real grants, the generated scenario's chain is proposed"
     )
+
+
+def _hop(key: str, requires: set[Capability], grants: set[Capability], evidence: str) -> Finding:
+    return Finding(
+        id=finding_id(RUN, FindingKind.WEAKNESS, f"h-{key}:443", key),
+        run_id=RUN,
+        reported_by=TASK,
+        kind=FindingKind.WEAKNESS,
+        subject=f"h-{key}:443",
+        key=key,
+        title=key,
+        requires=frozenset(requires),
+        grants=frozenset(grants),
+        replay=(ToolCall(tool=ToolName.HTTP_GET, target=f"h-{key}", port=443),),
+        evidence=(EvidenceRef(evidence_id=EvidenceId(evidence), quote="q"),),
+    )
+
+
+def _prod(evidence: str, grants: set[Capability], step: int) -> ToolExecution:
+    return ToolExecution(
+        run_id=RUN,
+        task_id=TASK,
+        lease_version=1,
+        step=step,
+        fingerprint=ToolCallFingerprint(f"fp-{step}"),
+        verdict_id=VerdictId(f"v-{step}"),
+        evidence_id=EvidenceId(evidence),
+        granted=frozenset(grants),
+        outcome=ExecutionOutcome.PRODUCTIVE,
+    )
+
+
+def test_anchoring_never_removes_a_chain_the_name_floor_already_found() -> None:
+    # A and B link on the model's own consistent names (A grants MID, B requires MID). Anchoring
+    # finds A's real grant is a DIFFERENT capability. Because anchoring only adds a pass and unions
+    # the real grant onto the claim, the floor chain [A, B] must survive -- not be replaced away.
+    net = Capability("network:z")
+    mid = Capability("access:what-the-model-called-it")
+    real_mid = Capability("access:what-the-sim-called-it")
+    target = Capability("access:crown")
+    a = _hop("a", {net}, {mid}, "ev-a")
+    b = _hop("b", {mid}, {target}, "ev-b")
+    executions = [_prod("ev-a", {real_mid}, 1), _prod("ev-b", {target}, 2)]
+    entry = frozenset({net})
+    wanted = {a.id, b.id}
+
+    floor = propose_chains(RUN, entry, target, [a, b], max_hops=6)
+    assert any({h.finding_id for h in c.hops} == wanted for c in floor), "floor finds [A, B]"
+
+    anchored = anchored_grants([a, b], executions)
+    with_anchor = propose_chains(RUN, entry, target, [a, b], max_hops=6, anchored=anchored)
+    assert any({h.finding_id for h in c.hops} == wanted for c in with_anchor), (
+        "anchoring must not remove the floor chain"
+    )

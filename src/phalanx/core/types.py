@@ -556,6 +556,12 @@ class ToolExecution(Frozen):
             data = {**data, "outcome": chosen}
         return data
 
+    @model_validator(mode="after")
+    def _outcome_is_a_run_outcome(self) -> Self:
+        if self.outcome is ExecutionOutcome.DENIED:
+            raise ValueError("a recorded execution ran, so its outcome is never DENIED")
+        return self
+
 
 class GatedOutcome(Frozen):
     """What the gate returns to an agent: all of it may be shown to a model.

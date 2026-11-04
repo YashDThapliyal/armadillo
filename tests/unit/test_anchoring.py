@@ -90,3 +90,10 @@ def test_only_the_shared_evidence_links_a_finding_to_a_grant() -> None:
     finding = _finding("hop-1", {WRONG}, ["ev-other"])  # cites different evidence
     execution = _execution(str(EV), {REAL}, ExecutionOutcome.PRODUCTIVE)
     assert anchored_grants([finding], [execution]) == {}  # no shared evidence, no credit
+
+
+def test_denied_is_rejected_on_a_recorded_execution() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="never DENIED"):
+        _execution(str(EV), set(), ExecutionOutcome.DENIED)

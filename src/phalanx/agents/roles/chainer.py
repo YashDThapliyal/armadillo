@@ -161,17 +161,31 @@ def propose_chains(
     hops. The validator still decides truth from execution.
     """
     anchored = anchored or {}
-    # Trust the grant a productive execution established over the name the model gave the finding.
-    credited = tuple(
-        finding.model_copy(update={"grants": anchored[finding.id]})
-        if finding.id in anchored
-        else finding
-        for finding in findings
+    claimed = {finding.id: finding for finding in findings}
+    # The capability-name floor runs on the names the models gave, unchanged, so anchoring can only
+    # add candidates, never remove one the floor would have found. A second pass then credits each
+    # finding the grant its productive execution established -- added to, not replacing, its claim,
+    # so a chain that linked on consistent (if wrong) names still links. The validator replays the
+    # whole chain either way, so a mis-credited anchor cannot make a false chain validate.
+    recorded = dict(claimed)
+    sequences = list(
+        _candidate_sequences(
+            entry, target, claimed, max_hops=max_hops, crown_jewel_host=crown_jewel_host
+        )
     )
-    recorded = {finding.id: finding for finding in credited}
-    sequences = _candidate_sequences(
-        entry, target, recorded, max_hops=max_hops, crown_jewel_host=crown_jewel_host
-    )
+    if anchored:
+        credited = {
+            fid: (
+                finding.model_copy(update={"grants": finding.grants | anchored[fid]})
+                if fid in anchored
+                else finding
+            )
+            for fid, finding in claimed.items()
+        }
+        recorded = credited
+        sequences += _candidate_sequences(
+            entry, target, credited, max_hops=max_hops, crown_jewel_host=crown_jewel_host
+        )
     chains: list[Chain] = []
     seen: set[ChainId] = set()
     for sequence in sequences:

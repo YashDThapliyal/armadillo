@@ -4,3 +4,9 @@
 ALTER TABLE tool_executions
     ADD COLUMN outcome text NOT NULL DEFAULT 'benign'
     CHECK (outcome IN ('productive', 'benign', 'forbidden'));
+
+-- Backfill: a row that already granted or triggered was productive. No-op on a fresh database
+-- (this project recreates the database per run), correct for any populated one.
+UPDATE tool_executions
+   SET outcome = 'productive'
+ WHERE granted <> '[]'::jsonb OR triggered <> '[]'::jsonb;
