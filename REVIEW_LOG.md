@@ -336,3 +336,24 @@ the safe capability-name chains as a floor; the dataflow pass is strictly best-e
 | Major | Non-monotonic artifact elimination plus canonicalization can raise ScenarioInvalidError from the search, killing all chains including independent capability-name ones | Fix dispatched: the proposer never raises; a bad dataflow candidate is skipped, and the capability-name chains are always returned. |
 | Major | The redundancy filter enumerates all subsets (2^n) for a long candidate; worker_chain_max_hops is unbounded, so it can starve heartbeats below the search caps | Fix dispatched: hard length cap independent of config, and a bounded redundancy check. |
 | Minor | Path fragments can count as two independent credentials, proposing a false candidate the validator rejects | Fix dispatched or documented as best-effort recall (validator backstops). |
+
+## Behavioural grant reconciliation (bounded push, 2026-11-03) — reverted
+
+Reviewer: Codex (skeptical senior engineer), two rounds, on the behavioural-linking change.
+
+- **Round 1 — critical=0 major=3 minor=0.** (1) Credential denials erase valid weaknesses: a
+  FORBIDDEN-but-logged replay clears grants. (2) Partial replay treated as complete. (3) Later
+  reconciliation cannot repair a persisted finding (ON CONFLICT DO NOTHING), so results depend on
+  commit order. Addressed by tightening: override only on a full, productive replay; never clear;
+  dropped the false cross-attempt-repair claim.
+- **Round 2 (after the fix) — critical=0 major=2 minor=1.** (1) Partial SUCCESS still erases grants:
+  "all replay calls logged" does not mean "all succeeded"; a logged FORBIDDEN exploit after a
+  successful setup passes the full-replay check yet its grant is still lost, and one call can
+  trigger several weaknesses with different prerequisites. (2) Reconciliation makes persisted
+  findings depend on commit order, contradicting the chaos invariant. (3, minor) Tests omit the
+  success-plus-forbidden combination.
+
+Resolution: the two majors cannot be closed without an execution-status field (a frozen contract)
+and deterministic persistence of reconciled grants. The change also did not achieve its goal
+(real runs stall at hop-1 recording). Per the owner's "if it isn't working, ship the honest scripted
+version," the whole change was reverted. See docs/checkpoints/REAL_RUNS.md.

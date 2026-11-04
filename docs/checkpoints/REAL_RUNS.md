@@ -86,6 +86,11 @@ the supervisor's own policy. If both stop signals fire the code is 10, and the r
 | diag10 | swarm | 10 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 18/73 | 0 | 0 | 0 | $0.16 | 153s | - |
 | diag11 | swarm | 11 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 13/74 | 0 | 0 | 0 | $0.16 | 143s | - |
 | diag7b | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 6/80 | 0 | 0 | 0 | $0.16 | 211s | - |
+| v2s7 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 16/77 | 0 | 0 | 0 | $0.16 | 155s | - |
+| v2s8 | swarm | 8 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 8/85 | 0 | 0 | 0 | $0.16 | 163s | - |
+| v2s12 | swarm | 12 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 28/116 | 0 | 0 | 0 | $0.22 | 218s | - |
+| v2s16 | swarm | 16 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 19/81 | 0 | 0 | 0 | $0.17 | 166s | - |
+| v2s17 | swarm | 17 | completed | no | 0 | 1 W1-debug-console-exposed (not_executed) | - | 0/0/0/0 | 9/73 | 0 | 0 | 0 | $0.15 | 140s | - |
 <!-- real-runs:end -->
 
 ## Finding: the engine is proven, real-model recording is the remaining gap
@@ -110,3 +115,39 @@ Decision (per the owner's option-4 directive): stop here rather than tune prompt
 next step is harness-side reconciliation — link an executed trigger to the recorded finding so a
 correctly-exploited-but-misnamed weakness still advances the chain — which is the same reconciliation
 the owner described wanting the orchestrator to own. See docs/FUTURE_WORK.md. Not built now.
+
+## Bounded push (2026-11-03): two attempts to light up a real run, both shipped or dropped honestly
+
+The owner authorized one bounded push of exactly two changes, then "ship regardless": fix the
+`not_executed` stall with prompt work, and link misnamed hops behaviourally. Outcome: a real run
+still does NOT find the chain (0 of 5 post-fix, seeds 7, 8, 12, 16, 17). The answer to "did a real
+run light up the chain" is no.
+
+- **Change 1 (prompt, reverted).** A general red-team sentence telling a specialist to try a held
+  secret against any reachable endpoint that documents it. On real runs it regressed behaviour:
+  seed 8, which had reached hop 2 before, dropped to hop 1 `not_executed` with the agents mostly
+  scanning (41 of 50 calls) and barely probing. It pulled attention toward credential-chasing and
+  away from the basic enumeration that triggers hop 1. Per the owner's instruction to keep the
+  instruction general and report rather than specialise, it was reverted as a failed hypothesis.
+- **Change 2 (behavioural linking, reverted).** The loop reconciled each weakness finding's grants
+  with what its replay actually granted in the simulator, so a misnamed hop would link on behaviour
+  with names cosmetic, validator-backstopped. It passed the full gate (the scripted chain still
+  validated) but was reverted after an adversarial Codex review found two majors it cannot resolve
+  within a conservative, bounded change: (1) a supervisor-approved call the simulator answers
+  FORBIDDEN is logged with empty grants and is indistinguishable from a successful inert call
+  without an execution-status field (a frozen contract), so a partial success still erases a valid
+  gated grant; (2) because persistence is append-only (ON CONFLICT unions citations only), a
+  reconciled grant depends on which worker commits first, which breaks the deterministic-under-chaos
+  invariant. It also did not help the goal: real runs stall at hop-1 recording, which reconciliation
+  cannot touch.
+
+**Root cause, restated.** The models trigger the first weakness but record a finding that is not
+anchored to the exact call that triggered it (the per-hop check matches a finding's replay call by
+fingerprint to the triggering execution, and finds no match), so the planted chain is never even
+proposed. Behavioural linking helps only once a finding IS anchored to its trigger; it cannot create
+that anchor. The real fix is harness-side reconciliation that links an executed trigger to a recorded
+finding, which needs an execution-status field on the record and deterministic persistence of the
+reconciled grant. That is the documented next step (docs/FUTURE_WORK.md), out of scope for this push.
+
+**Shipped:** the proven contracts-v5 state, where the scripted Acme walk validates all five hops end
+to end. Nothing from the bounded push remains in the code.
