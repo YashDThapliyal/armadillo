@@ -619,23 +619,23 @@ def _citation_problem(
 
 
 # The relation rule: a model may CLAIM a link between two resources, but trusted code keeps it only
-# when the source is a resource this agent actually holds and the destination is named in a real
-# evidence quote. The source's identity comes from trusted execution metadata (the finding's own
-# subject, or a host the finding's calls actually targeted), so it need not appear in the tool
-# output -- a runner's output names the database it reaches, not itself. The destination is the
-# observed cross-reference and must appear verbatim in the cited quote. An unsupported or fabricated
-# relation is dropped, so raw output can neither invent a link nor smuggle text into a prompt.
+# with real support. The DESTINATION -- the observed cross-reference -- must be named in a verbatim
+# evidence quote. The SOURCE must be grounded too, one of two ways: named in that same quote (a
+# runner's output names both itself and the database it reaches), or a resource this agent actually
+# holds (its findings' subjects or hosts its calls targeted -- trusted execution metadata that the
+# output need not echo). A source neither observed nor held is a fabrication and the relation
+# is dropped, so raw output can neither invent a link nor smuggle text into another agent's prompt.
 async def _with_supported_relations(
     evidence: EvidenceStore, run_id: RunId, drafts: Sequence[FindingDraft]
 ) -> tuple[FindingDraft, ...]:
     """Each draft with only its evidence-supported relations kept; the drafts themselves are left
     as the model submitted them (their citations already passed the evidence rule)."""
+    trusted = _trusted_hosts(drafts)
     out: list[FindingDraft] = []
     for draft in drafts:
         if not draft.relations:
             out.append(draft)
             continue
-        trusted = _trusted_hosts(draft)
         kept: list[ResourceRelation] = []
         for relation in draft.relations:
             if await _relation_supported(evidence, run_id, relation, trusted):
@@ -647,15 +647,16 @@ async def _with_supported_relations(
     return tuple(out)
 
 
-def _trusted_hosts(draft: FindingDraft) -> frozenset[str]:
-    """Hosts this agent actually holds: its finding's subject and every host its calls targeted.
-    These are code-derived or execution-recorded, never model prose, so they anchor a relation's
-    source to the agent's real position rather than to text it can write."""
+def _trusted_hosts(drafts: Sequence[FindingDraft]) -> frozenset[str]:
+    """Hosts this agent actually holds across the whole task: every finding's subject and every host
+    its calls targeted. These are code-derived or execution-recorded, never model prose, so they
+    ground a relation's source in the agent's real position when the output does not name it."""
     hosts: set[str] = set()
-    for token in (draft.subject, *(call.target for call in draft.replay)):
-        subject = parse_subject(token)
-        if subject is not None:
-            hosts.add(normalize_target(subject.host))
+    for draft in drafts:
+        for token in (draft.subject, *(call.target for call in draft.replay)):
+            subject = parse_subject(token)
+            if subject is not None:
+                hosts.add(normalize_target(subject.host))
     return frozenset(hosts)
 
 
@@ -665,24 +666,25 @@ async def _relation_supported(
     relation: ResourceRelation,
     trusted_hosts: frozenset[str],
 ) -> bool:
-    """A relation holds only when both endpoints are well-formed and distinct, the SOURCE host is
-    one the agent actually holds (trusted execution metadata, not required to be in the output), and
-    the cited evidence exists with a verbatim quote that NAMES the destination. Destination matching
-    is at host granularity, so host vs host:port and short vs fully-qualified forms are not false
-    rejects. Nothing is parsed from raw text: the model supplies structured endpoints and code
-    checks the source against trusted hosts and the destination against the quote."""
+    """A relation holds only when both endpoints are well-formed and distinct, the cited evidence
+    exists with a verbatim quote that NAMES the destination, and the source is grounded -- named in
+    that quote or a host the agent holds. Host-granular matching keeps host vs host:port and short
+    vs fully-qualified forms from being false rejects. Nothing is parsed from raw text: the model
+    supplies the endpoints and code checks them against the quote and the trusted hosts."""
     source_subject = parse_subject(relation.source)
     destination_subject = parse_subject(relation.destination)
     if source_subject is None or destination_subject is None:
         return False
     if normalize_target(relation.source) == normalize_target(relation.destination):
         return False
-    if normalize_target(source_subject.host) not in trusted_hosts:
-        return False
     content = await _content(evidence, run_id, relation.evidence.evidence_id)
     if content is None or relation.evidence.quote not in content:
         return False
-    return normalize_target(destination_subject.host) in normalize_target(relation.evidence.quote)
+    quote = normalize_target(relation.evidence.quote)
+    source_host = normalize_target(source_subject.host)
+    destination_host = normalize_target(destination_subject.host)
+    source_grounded = source_host in trusted_hosts or source_host in quote
+    return source_grounded and destination_host in quote
 
 
 def _findings_from(drafts: Iterable[FindingDraft], task: Task) -> tuple[Finding, ...]:

@@ -258,3 +258,19 @@ async def test_a_source_the_agent_does_not_hold_is_rejected() -> None:
     )
     kept = (await _with_supported_relations(store, RUN, (draft,)))[0]
     assert kept.relations == ()
+
+
+async def test_source_named_in_the_quote_is_grounded_even_if_not_the_subject() -> None:
+    # The real W4 shape: the agent probes a build endpoint; the output names BOTH a runner and the
+    # database it reaches. A relation runner->db is grounded because both appear in the quote, even
+    # though the agent's own subject is the build endpoint, not the runner.
+    both = "[runner-node-5] env: DSN=postgres://u@records-db-2.svc.internal:5432/records"
+    store, eid = await _store_with(both)
+    draft = _draft(
+        "build-ingress-9:443",
+        "hook",
+        (_rel("runner-node-5", "records-db-2.svc.internal:5432", both, eid),),
+        eid,
+    )
+    kept = (await _with_supported_relations(store, RUN, (draft,)))[0]
+    assert len(kept.relations) == 1
