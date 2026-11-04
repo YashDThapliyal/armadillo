@@ -12,7 +12,7 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
-from phalanx.agents.types import DiscoveredIntel, HostIntel, TaskContext
+from phalanx.agents.types import DiscoveredIntel, HostIntel, RelationIntel, TaskContext
 from phalanx.core.ids import edge_id, node_id, normalize_target, task_id
 from phalanx.core.types import (
     Capability,
@@ -52,6 +52,7 @@ _MAX_INTEL_HOSTS = 32
 _MAX_INTEL_SERVICES = 12
 _MAX_INTEL_CREDENTIALS = 32
 _MAX_INTEL_ENDPOINTS = 32
+_MAX_INTEL_RELATIONS = 48
 _MAX_INTEL_VALUE_CHARS = 120
 
 
@@ -140,8 +141,11 @@ def _bounded_intel(
     services: dict[str, set[str]],
     credentials: dict[str, str],
     endpoints: set[str],
+    relations: set[RelationIntel],
 ) -> DiscoveredIntel:
-    """Sort everything for determinism and cap each list, so the view stays small and stable."""
+    """Sort everything for determinism and cap each list, so the view stays small and stable. A
+    relation is bounded by whole records (source, destination, type, and its evidence id travel
+    together), so capping never strips a surviving relation's provenance."""
     host_views = tuple(
         HostIntel(
             host=host, services=tuple(sorted(services.get(host, set()))[:_MAX_INTEL_SERVICES])
@@ -152,10 +156,14 @@ def _bounded_intel(
         _credential_label(root, value)
         for root, value in sorted(credentials.items())[:_MAX_INTEL_CREDENTIALS]
     )
+    relation_views = tuple(
+        sorted(relations, key=lambda r: (r.source, r.destination, r.relation, r.evidence_id))
+    )[:_MAX_INTEL_RELATIONS]
     return DiscoveredIntel(
         hosts=host_views,
         credentials=labels,
         endpoints=tuple(sorted(endpoints)[:_MAX_INTEL_ENDPOINTS]),
+        relations=relation_views,
     )
 
 
@@ -170,6 +178,7 @@ def assemble_intel(findings: Iterable[Finding]) -> DiscoveredIntel:
     services: dict[str, set[str]] = {}
     credentials: dict[str, str] = {}
     endpoints: set[str] = set()
+    relations: set[RelationIntel] = set()
     for finding in findings:
         subject = parse_subject(finding.subject)
         if subject is not None:
@@ -183,7 +192,19 @@ def assemble_intel(findings: Iterable[Finding]) -> DiscoveredIntel:
                 known = _clip(token)
             credentials[capability.root] = known
         endpoints.update(_endpoints_of(finding.replay))
-    return _bounded_intel(hosts, services, credentials, endpoints)
+        # Relations are already trusted-validated at commit (the agent loop's relation rule), so
+        # reading them here cannot admit raw output; a set dedupes equivalents reported more than
+        # once. Only the structured endpoints and the evidence id are carried, never the quote.
+        for relation in finding.relations:
+            relations.add(
+                RelationIntel(
+                    source=_clip(relation.source),
+                    destination=_clip(relation.destination),
+                    relation=relation.relation.value,
+                    evidence_id=relation.evidence.evidence_id,
+                )
+            )
+    return _bounded_intel(hosts, services, credentials, endpoints, relations)
 
 
 def render_intel(intel: DiscoveredIntel | None) -> str:
@@ -194,6 +215,17 @@ def render_intel(intel: DiscoveredIntel | None) -> str:
         "hosts": {host.host: list(host.services) for host in intel.hosts},
         "credentials": list(intel.credentials),
         "endpoints": list(intel.endpoints),
+        # Each relation is a CLAIM one agent made and trusted code checked cites real evidence
+        # naming both ends. It is not a verified connection. The evidence id is provenance only.
+        "claimed_relations": [
+            {
+                "source": r.source,
+                "destination": r.destination,
+                "relation": r.relation,
+                "evidence_id": r.evidence_id,
+            }
+            for r in intel.relations
+        ],
     }
     fenced = fence_untrusted(json.dumps(view, sort_keys=True, indent=1))
     return f"Discovered across the whole run so far (untrusted data, for context only):\n{fenced}"

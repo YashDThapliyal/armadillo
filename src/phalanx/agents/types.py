@@ -63,6 +63,17 @@ class HostIntel(Frozen):
     services: tuple[str, ...] = ()
 
 
+class RelationIntel(Frozen):
+    """A claimed, evidence-cited link between two resources, surfaced run-wide for context. Always a
+    claim, never a verified fact: the evidence id is provenance that both resources were observed
+    named together in a real tool result, not proof the link is real. Shown as untrusted data."""
+
+    source: str
+    destination: str
+    relation: str
+    evidence_id: str
+
+
 class DiscoveredIntel(Frozen):
     """A compact, run-wide summary of what the whole swarm has discovered so far.
 
@@ -74,10 +85,11 @@ class DiscoveredIntel(Frozen):
     hosts: tuple[HostIntel, ...] = ()
     credentials: tuple[str, ...] = ()
     endpoints: tuple[str, ...] = ()
+    relations: tuple[RelationIntel, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not (self.hosts or self.credentials or self.endpoints)
+        return not (self.hosts or self.credentials or self.endpoints or self.relations)
 
 
 class TaskContext(Frozen):

@@ -103,7 +103,7 @@ ORDER BY id COLLATE "C"
 # One statement is one snapshot, so a finding always reads with all of its citations.
 _FINDINGS = """
 SELECT f.id, f.run_id, f.reported_by, f.kind, f.subject, f.key, f.title, f.detail,
-       f.requires, f.grants, f.replay,
+       f.requires, f.grants, f.replay, f.relations,
        (SELECT jsonb_agg(jsonb_build_object('evidence_id', c.evidence_id, 'quote', c.quote)
                          ORDER BY c.evidence_id COLLATE "C", c.quote COLLATE "C")
         FROM finding_evidence c
@@ -158,7 +158,9 @@ def _decoded(row: asyncpg.Record, *json_columns: str) -> dict[str, Any]:
 
 
 def _finding(row: asyncpg.Record) -> Finding:
-    return Finding.model_validate(_decoded(row, "requires", "grants", "replay", "evidence"))
+    return Finding.model_validate(
+        _decoded(row, "requires", "grants", "replay", "relations", "evidence")
+    )
 
 
 def _chain(row: asyncpg.Record) -> Chain:

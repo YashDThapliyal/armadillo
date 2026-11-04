@@ -77,8 +77,8 @@ WHERE stored.id IS NULL OR strpos(stored.content, cited.quote) = 0
 # No conflict target: see graph/postgres.py for the race a target would let through.
 _INSERT_FINDING = """
 INSERT INTO findings (id, run_id, kind, subject, key, title, detail, requires, grants, replay,
-                      reported_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11)
+                      relations, reported_by)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb, $12)
 ON CONFLICT DO NOTHING
 RETURNING id
 """
@@ -213,6 +213,7 @@ async def _write_finding(conn: DbConnection, finding: Finding) -> bool:
         _capabilities_json(finding.requires),
         _capabilities_json(finding.grants),
         json.dumps([call.model_dump(mode="json") for call in finding.replay]),
+        json.dumps([relation.model_dump(mode="json") for relation in finding.relations]),
         finding.reported_by,
     )
     if inserted is None and await conn.fetchval(_SAME_FINDING, *identity) is None:

@@ -242,6 +242,39 @@ class EvidenceRef(Frozen):
     quote: str = Field(min_length=1, max_length=MAX_QUOTE_CHARS)
 
 
+class RelationType(StrEnum):
+    """A constrained link between two discovered resources. Narrow on purpose: a model may claim
+    only one of these, never free-form prose, so an observed relationship cannot smuggle text that
+    reads as an instruction. ``references`` is the weakest (A's evidence merely names B); the
+    stronger kinds are still only *claims* unless a trusted execution confirms them."""
+
+    REFERENCES = "references"
+    CONNECTS_TO = "connects_to"
+    DEPENDS_ON = "depends_on"
+
+
+class ResourceRelation(Frozen):
+    """A claimed, evidence-cited link from one resource to another -- e.g. a CI runner whose output
+    names a database. The model proposes it; trusted code keeps it only when the cited evidence
+    quote exists, is verbatim, and contains BOTH resource identifiers (the relation rule in the
+    agent loop). It is never marked verified: a quote naming two hosts is provenance that they were
+    observed together, not proof the link is real. Surfaced in shared intel as an untrusted claim
+    with its evidence id, so knowledge is preserved without raw output becoming an instruction."""
+
+    source: str = Field(
+        min_length=1,
+        max_length=MAX_KEY_CHARS,
+        description="The resource this is about (host or host:port).",
+    )
+    destination: str = Field(
+        min_length=1,
+        max_length=MAX_KEY_CHARS,
+        description="The other resource its evidence names (host or host:port).",
+    )
+    relation: RelationType = RelationType.REFERENCES
+    evidence: EvidenceRef
+
+
 class FindingKind(StrEnum):
     HOST = "host"
     SERVICE = "service"
@@ -266,6 +299,7 @@ class FindingDraft(Frozen):
     requires: frozenset[Capability] = frozenset()
     grants: frozenset[Capability] = frozenset()
     replay: tuple[ToolCall, ...] = ()
+    relations: tuple[ResourceRelation, ...] = ()
     evidence: tuple[EvidenceRef, ...] = Field(min_length=1)
 
 
