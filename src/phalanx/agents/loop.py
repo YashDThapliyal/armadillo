@@ -42,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -123,6 +124,7 @@ type Sleep = Callable[[float], Awaitable[None]]
 
 MAX_REASON_CHARS = 300
 MAX_STEP_SUMMARY_CHARS = 200
+MS_PER_SECOND = 1000.0
 REFUSED_PREFIX = "model_refused"
 _FENCE = "untrusted-tool-output"
 
@@ -404,8 +406,12 @@ async def _reason_and_act(
     steps = 0
     rejections = 0
     for turn in itertools.count():
-        reply = await _ask(deps.model, claimed.task, role, transcript)
-        await _log_step(deps, claimed, role, turn, reply.rationale, config)
+        reply, model_latency_ms, provider, model = await _ask(
+            deps.model, claimed.task, role, transcript
+        )
+        await _log_step(
+            deps, claimed, role, turn, reply.rationale, config, model_latency_ms, provider, model
+        )
         said = Message(role="assistant", content=reply.model_dump_json())
         if reply.action is not None:
             if steps >= config.max_steps:
@@ -457,11 +463,23 @@ async def _log_step(
     turn: int,
     rationale: str,
     config: LoopConfig,
+    model_latency_ms: float = 0.0,
+    provider: str = "",
+    model: str = "",
 ) -> None:
-    """Keyed by task, lease version, and turn. Failing here costs the viewer a line and no more."""
+    """Keyed by task, lease version, and turn. Failing here costs the viewer a line and no more.
+
+    Carries this step's model-call latency and the provider/model that served it, so a run's time
+    can be attributed rather than guessed. These are telemetry only and never gate anything."""
     task, lease = claimed.task, claimed.lease
     payload = AgentStepped(
-        task_id=task.id, role=role.model_role.value, step=turn, summary=_step_summary(rationale)
+        task_id=task.id,
+        role=role.model_role.value,
+        step=turn,
+        summary=_step_summary(rationale),
+        model_latency_ms=model_latency_ms,
+        provider=provider,
+        model=model,
     )
     draft = EventDraft(
         run_id=task.run_id,
@@ -499,7 +517,8 @@ def _action_context(claimed: ClaimedTask, role: Role, step: int, rationale: str)
 
 async def _ask(
     model: ModelClient, task: Task, role: Role, transcript: tuple[Message, ...]
-) -> AgentStep:
+) -> tuple[AgentStep, float, str, str]:
+    """The reply plus telemetry: how long the model call took and which provider/model served it."""
     request = ModelRequest(
         run_id=task.run_id,
         role=role.model_role,
@@ -509,7 +528,9 @@ async def _ask(
         script_key=role.script_key(task),
     )
     try:
+        started = time.monotonic()
         response = await model.complete(request, AgentStep)
+        latency_ms = (time.monotonic() - started) * MS_PER_SECOND
     except Exception as error:
         sizes = [len(m.content) for m in transcript]
         logger.warning(
@@ -527,7 +548,7 @@ async def _ask(
             error,
         )
         raise
-    return response.output
+    return response.output, latency_ms, response.provider.value, response.model
 
 
 def _steps_left_note(remaining: int) -> str:

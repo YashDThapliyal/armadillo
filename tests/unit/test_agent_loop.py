@@ -837,10 +837,15 @@ async def test_every_model_step_is_logged_with_its_rationale() -> None:
     outcome = await run_clean(rig.deps(script(said("look first"), final())), claimed)
     assert outcome.status is OutcomeStatus.COMMITTED
     steps = rig.events(EventType.AGENT_STEP)
-    assert [parse_payload(event).model_dump() for event in steps] == [
-        {"task_id": claimed.task.id, "role": "recon", "step": 0, "summary": "look first"},
-        {"task_id": claimed.task.id, "role": "recon", "step": 1, "summary": "done"},
+    payloads = [parse_payload(event).model_dump() for event in steps]
+    assert [(p["task_id"], p["role"], p["step"], p["summary"]) for p in payloads] == [
+        (claimed.task.id, "recon", 0, "look first"),
+        (claimed.task.id, "recon", 1, "done"),
     ]
+    # Telemetry fields ride along (Phase 5): provider/model named, latency non-negative.
+    assert all(
+        p["provider"] == "scripted" and p["model"] and p["model_latency_ms"] >= 0 for p in payloads
+    )
     assert [event.dedupe_key for event in steps] == [
         f"agent_step:{claimed.task.id}:{claimed.lease.lease_version}:{step}" for step in (0, 1)
     ]
@@ -1062,3 +1067,16 @@ def test_the_step_schema_survives_strict_mode_and_empty_findings_is_an_answer() 
 def test_a_bad_config_is_refused(bad: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match=r"must|cannot"):
         dataclasses.replace(CONFIG, **bad)
+
+
+async def test_agent_step_events_carry_model_timing_telemetry() -> None:
+    # Phase 5 observability: each step's event attributes its time to the model call and names the
+    # provider/model, so a run's latency can be measured rather than guessed. Telemetry only.
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    await run_clean(rig.deps(script(act(), final(draft()))), claimed, FakeRole(plan=node_plan))
+    steps = rig.events(EventType.AGENT_STEP)
+    assert steps, "the agent made at least one logged step"
+    for event in steps:
+        assert event.payload["provider"] == "scripted"
+        assert event.payload["model"]
+        assert event.payload["model_latency_ms"] >= 0

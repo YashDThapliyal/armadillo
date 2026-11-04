@@ -94,6 +94,12 @@ class AgentStep(Frozen):
     role: str
     step: int = Field(ge=0)
     summary: str
+    # Observability (additive, defaulted): how long this step's model call took and which
+    # provider/model served it, so a run's time can be attributed to model latency per step rather
+    # than guessed. Judge latency is already on SupervisorDecision; queue wait is a separate add.
+    model_latency_ms: float = Field(ge=0, default=0.0)
+    provider: str = ""
+    model: str = ""
 
 
 class ToolExecuted(Frozen):
