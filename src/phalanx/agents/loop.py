@@ -65,7 +65,7 @@ from phalanx.core.errors import (
     StepBudgetExceededError,
     TransientError,
 )
-from phalanx.core.ids import finding_id, task_id
+from phalanx.core.ids import finding_id, task_id, tool_call_fingerprint
 from phalanx.core.types import (
     Capability,
     ChainSearchPayload,
@@ -78,6 +78,7 @@ from phalanx.core.types import (
     Finding,
     FindingDraft,
     FindingId,
+    FindingKind,
     Frozen,
     GatedOutcome,
     GraphEdge,
@@ -91,6 +92,7 @@ from phalanx.core.types import (
     TaskDraft,
     TaskId,
     TaskType,
+    ToolExecution,
     ValidatePayload,
     Verdict,
 )
@@ -584,6 +586,50 @@ def _findings_from(drafts: Iterable[FindingDraft], task: Task) -> tuple[Finding,
 
 
 # The commit
+def _reconcile_grants(
+    findings: tuple[Finding, ...], executions: tuple[ToolExecution, ...]
+) -> tuple[Finding, ...]:
+    """Set each weakness finding's grants to what its replay calls actually granted in the sim.
+
+    A finding's ``grants`` is only the model's claim and its name may be wrong. The execution log is
+    the simulator's own record of what a call produced, keyed by the exact call fingerprint. For a
+    weakness whose replay calls were run this attempt, we replace the claimed grants with the union
+    of what those calls actually granted, so chain search links hops on behaviour, not on the name
+    the model happened to choose. A finding whose replay never ran successfully (for example one
+    recorded from a denial, before the credential is held) has no such record and keeps its claim,
+    which a later attempt that does run it will reconcile. ``requires`` is left untouched. The
+    validator still replays the whole chain against the simulator, so a reconciled grant can only
+    help a real chain surface, never make a false one validate.
+    """
+    by_fingerprint: dict[object, frozenset[Capability]] = {}
+    for execution in executions:
+        prior = by_fingerprint.get(execution.fingerprint, frozenset())
+        by_fingerprint[execution.fingerprint] = prior | execution.granted
+    reconciled: list[Finding] = []
+    for finding in findings:
+        if finding.kind is not FindingKind.WEAKNESS or not finding.replay:
+            reconciled.append(finding)
+            continue
+        ran = [call for call in finding.replay if tool_call_fingerprint(call) in by_fingerprint]
+        if not ran:
+            # The replay never executed this attempt (for example a weakness recorded from a
+            # denial, before the credential is held): behaviour is unknown, so keep the claim for
+            # a later attempt that does run it to reconcile.
+            reconciled.append(finding)
+            continue
+        # The replay ran, so its grants are known: the union of what those calls actually produced,
+        # even when that is empty. A finding that ran but granted nothing then grants nothing and
+        # cannot link, which is how a genuinely-wrong claim is dropped rather than chained on.
+        actual = frozenset[Capability]().union(
+            *(by_fingerprint[tool_call_fingerprint(call)] for call in ran)
+        )
+        if actual != finding.grants:
+            reconciled.append(finding.model_copy(update={"grants": actual}))
+        else:
+            reconciled.append(finding)
+    return tuple(reconciled)
+
+
 async def _build_commit(
     deps: AgentDeps,
     context: TaskContext,
@@ -597,6 +643,7 @@ async def _build_commit(
     lease, task = claimed.lease, claimed.task
     findings = _findings_from(drafts, task)
     executions = await deps.executions.for_attempt(task.id, lease.lease_version)
+    findings = _reconcile_grants(findings, executions)
     granted = frozenset[Capability]().union(*(x.granted for x in executions))
     plan = role.build_commit(
         CommitContext(context=context, findings=findings, granted=granted, executions=executions)
