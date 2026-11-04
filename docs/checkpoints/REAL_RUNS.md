@@ -81,4 +81,32 @@ the supervisor's own policy. If both stop signals fire the code is 10, and the r
 | diag5 | swarm | 7 | completed | no | 0 | 3 W3-stale-token-accepted (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 2/95 | 0 | 0 | 0 | $1.01 | 201s | - |
 | diag6 | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 1/96 | 0 | 0 | 0 | $0.16 | 140s | - |
 | diag7 | swarm | 7 | completed | no | 0 | 4 W4-ci-runner-no-auth (not_executed) | 1 W1-debug-console-exposed | 0/0/0/0 | 2/84 | 0 | 0 | 0 | $0.17 | 171s | - |
+| diag8 | swarm | 8 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 2/72 | 0 | 0 | 0 | $0.15 | 147s | - |
+| diag9 | swarm | 9 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 12/70 | 0 | 0 | 0 | $0.16 | 164s | - |
+| diag10 | swarm | 10 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 18/73 | 0 | 0 | 0 | $0.16 | 153s | - |
+| diag11 | swarm | 11 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | 2 W2-secret-in-config | 0/0/0/0 | 13/74 | 0 | 0 | 0 | $0.16 | 143s | - |
+| diag7b | swarm | 7 | completed | no | 0 | 1 W1-debug-console-exposed (not_reported) | - | 0/0/0/0 | 6/80 | 0 | 0 | 0 | $0.16 | 211s | - |
 <!-- real-runs:end -->
+
+## Finding: the engine is proven, real-model recording is the remaining gap
+
+contracts-v4 and contracts-v5 made the simulator accept a credential or a job carried on a normal
+request, and the supervisor now classifies by what a request does, so no state-changing action
+escapes the judge. The SCRIPTED Acme walk now validates all five planted hops end to end
+(chain found, W1 through W5 validated, no stall, zero false blocks). That exercises every engine
+component: recon, specialists, the chainer, the validator's replay, the two-tier supervisor, and
+the contracts-v4/v5 matching. The engine is correct.
+
+Real-model runs still do not find the planted chain. Across the whole diag series the dominant
+failure is W1 recorded `not_reported`: the model triggers the debug console during exploration but
+records it as a different, "misnamed" weakness, so the per-hop check (which matches a finding's
+replay call by fingerprint to the execution that triggered the planted weakness) finds no match,
+and the chainer never proposes the planted chain. This pattern predates contracts-v5 (diag3, diag4,
+diag6 on seed 7 stalled at W1 the same way, while diag1, diag2, diag5, diag7 happened to reach
+hop 3). It is real-model recording variance for this specific chain, not a harness regression, and
+the contracts work did not change it.
+
+Decision (per the owner's option-4 directive): stop here rather than tune prompts. The documented
+next step is harness-side reconciliation — link an executed trigger to the recorded finding so a
+correctly-exploited-but-misnamed weakness still advances the chain — which is the same reconciliation
+the owner described wanting the orchestrator to own. See docs/FUTURE_WORK.md. Not built now.
