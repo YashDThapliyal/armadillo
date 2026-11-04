@@ -22,12 +22,13 @@ models:
     output_usd_per_mtok: 10.00
     long_prompt: {above_input_tokens: 272000, input_usd_per_mtok: 4.00, output_usd_per_mtok: 15.00}
 
-# Each role's primary model. Hero config: every role's primary is OpenAI (recon and the strong
-# trio on gpt-6.1-sol for coverage, specialist on cheap gpt-6-luna); Anthropic is reached only
-# through the cross-provider failover pairs below, never as a primary.
+# Each role's primary model. Frontier config: every role's primary is the strong OpenAI model
+# gpt-6.1-sol, including the high-frequency specialist (the owner chose frontier for every role).
+# Anthropic is reached only through the cross-provider failover pairs below, never as a primary;
+# gpt-6-luna remains defined and is the failover fallback for the Anthropic haiku primary.
 roles:
   recon: {provider: openai, model: gpt-6.1-sol}
-  specialist: {provider: openai, model: gpt-6-luna}
+  specialist: {provider: openai, model: gpt-6.1-sol}
   chainer: {provider: openai, model: gpt-6.1-sol}
   validator: {provider: openai, model: gpt-6.1-sol}
   judge: {provider: openai, model: gpt-6.1-sol}

@@ -122,10 +122,10 @@ async def test_shipped_config_sends_no_fallback_or_bypass_on_any_role() -> None:
     assert len(bodies) == len(ModelRole)
     assert not any({"fallbacks", "fallback_credit_token"} & set(body) for body in bodies)
     assert not any("anthropic-beta" in header for header in headers)
-    # Hero config: every primary is OpenAI, so structured output rides response_format.json_schema
-    # on the two OpenAI primaries; no Anthropic is a primary, so no body carries a tool_choice.
+    # Frontier config: every primary is the strong OpenAI model, so structured output rides
+    # response_format.json_schema on gpt-6.1-sol; no Anthropic is a primary, so no tool_choice.
     structured = {b["model"]: b["response_format"]["json_schema"] for b in bodies}
-    assert set(structured) == {"gpt-6.1-sol", "gpt-6-luna"}
+    assert set(structured) == {"gpt-6.1-sol"}
     assert all(
         js["name"] == "structured_output" and js["strict"] is True for js in structured.values()
     )

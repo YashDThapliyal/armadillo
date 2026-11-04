@@ -45,28 +45,17 @@ def test_shipped_accounting_reserves_an_upper_bound() -> None:
     assert accounting.framing_margin_tokens > 0
 
 
-def test_shipped_routes_keep_specialist_cheapest_with_openai_primaries() -> None:
+def test_shipped_routes_put_every_role_on_the_frontier_openai_model() -> None:
     config = load_routing_config(ROUTING_YAML)
-    rate = {role: config.models[r.model].output_usd_per_mtok for role, r in config.roles.items()}
 
-    # Hero config: recon is now a strong reasoning role (gpt-6.1-sol for DMZ coverage); only the
-    # high-frequency specialist stays cheap, strictly cheaper than every strong role incl. recon.
-    strong = {
-        rate[ModelRole.RECON],
-        rate[ModelRole.CHAINER],
-        rate[ModelRole.VALIDATOR],
-        rate[ModelRole.JUDGE],
-    }
-    assert rate[ModelRole.SPECIALIST] < min(strong)
-    # Hero config routes every primary to OpenAI; Anthropic is no longer any role's primary.
-    assert {route.provider for route in config.roles.values()} == {Provider.OPENAI}
+    # Frontier config: every role's primary is the strong OpenAI model, the specialist included, so
+    # no role is left on the cheap model. Anthropic is no longer any role's primary.
+    for role in ModelRole:
+        assert config.roles[role].model == "gpt-6.1-sol", role
+        assert config.roles[role].provider is Provider.OPENAI, role
     # Both providers are still used by the system: Anthropic appears across primaries-plus-failover.
     used = {route.provider for role in ModelRole for route in config.routes_for(role)}
     assert used == {Provider.ANTHROPIC, Provider.OPENAI}
-    # Recon is no longer cheap Anthropic haiku; it is the strong OpenAI model, like the judge.
-    assert config.roles[ModelRole.RECON].model == "gpt-6.1-sol"
-    assert config.roles[ModelRole.RECON].provider is Provider.OPENAI
-    assert config.roles[ModelRole.JUDGE].provider is Provider.OPENAI
 
 
 def test_shipped_failover_always_crosses_providers_at_a_similar_tier() -> None:
