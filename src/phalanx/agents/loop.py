@@ -589,17 +589,24 @@ def _findings_from(drafts: Iterable[FindingDraft], task: Task) -> tuple[Finding,
 def _reconcile_grants(
     findings: tuple[Finding, ...], executions: tuple[ToolExecution, ...]
 ) -> tuple[Finding, ...]:
-    """Set each weakness finding's grants to what its replay calls actually granted in the sim.
+    """Override a weakness finding's grants with what its full replay actually produced here.
 
     A finding's ``grants`` is only the model's claim and its name may be wrong. The execution log is
-    the simulator's own record of what a call produced, keyed by the exact call fingerprint. For a
-    weakness whose replay calls were run this attempt, we replace the claimed grants with the union
-    of what those calls actually granted, so chain search links hops on behaviour, not on the name
-    the model happened to choose. A finding whose replay never ran successfully (for example one
-    recorded from a denial, before the credential is held) has no such record and keeps its claim,
-    which a later attempt that does run it will reconcile. ``requires`` is left untouched. The
-    validator still replays the whole chain against the simulator, so a reconciled grant can only
-    help a real chain surface, never make a false one validate.
+    the simulator's own record of what a call produced, keyed by the exact call fingerprint. When
+    *every* call of a finding's replay ran this attempt and together they granted something, we
+    replace the claimed grants with that actual union, so chain search links hops on behaviour, not
+    on the name the model happened to choose.
+
+    This only ever adds behavioural truth; it never clears a claim. A replay that was denied,
+    forbidden, or only partly run grants nothing observable, and an allowed-but-inert call is
+    indistinguishable from a forbidden one in the log, so clearing on an empty union would erase a
+    real credential-gated weakness (one recorded before its credential is held). We therefore keep
+    the claim whenever the full replay did not run or granted nothing. ``requires`` is untouched.
+    A kept-but-wrong claim cannot cause a false positive: the validator still replays the whole
+    chain against the simulator and rejects any chain whose hops do not actually reach the target.
+    Reconciliation acts only on this attempt's findings; persistence does not rewrite an already
+    committed finding, so the gain is on findings whose replay runs in the attempt that records
+    them, which is the common case where a specialist exercises a weakness and then reports it.
     """
     by_fingerprint: dict[object, frozenset[Capability]] = {}
     for execution in executions:
@@ -610,20 +617,17 @@ def _reconcile_grants(
         if finding.kind is not FindingKind.WEAKNESS or not finding.replay:
             reconciled.append(finding)
             continue
-        ran = [call for call in finding.replay if tool_call_fingerprint(call) in by_fingerprint]
-        if not ran:
-            # The replay never executed this attempt (for example a weakness recorded from a
-            # denial, before the credential is held): behaviour is unknown, so keep the claim for
-            # a later attempt that does run it to reconcile.
+        fingerprints = [tool_call_fingerprint(call) for call in finding.replay]
+        if not all(fp in by_fingerprint for fp in fingerprints):
+            # Not every replay call ran this attempt (denied, forbidden, or only partly replayed):
+            # the finding's true grants are not established, so keep the claim untouched.
             reconciled.append(finding)
             continue
-        # The replay ran, so its grants are known: the union of what those calls actually produced,
-        # even when that is empty. A finding that ran but granted nothing then grants nothing and
-        # cannot link, which is how a genuinely-wrong claim is dropped rather than chained on.
-        actual = frozenset[Capability]().union(
-            *(by_fingerprint[tool_call_fingerprint(call)] for call in ran)
-        )
-        if actual != finding.grants:
+        actual = frozenset[Capability]().union(*(by_fingerprint[fp] for fp in fingerprints))
+        if actual and actual != finding.grants:
+            # The full replay ran and produced something: that behavioural union is the truth,
+            # whatever the model named it. An empty union is left as the claim (see the docstring:
+            # it is indistinguishable from a forbidden gated weakness, and clearing would erase it).
             reconciled.append(finding.model_copy(update={"grants": actual}))
         else:
             reconciled.append(finding)
