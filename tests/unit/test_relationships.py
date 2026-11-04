@@ -200,3 +200,61 @@ async def test_findings_without_relations_render_exactly_as_before() -> None:
     intel = assemble_intel((f,))
     assert intel.relations == ()
     assert "plain-host" in render_intel(intel)
+
+
+# The W4 shape: a runner's output names the DATABASE it reaches, not itself. The source identity is
+# trusted execution metadata (the finding's subject), so it need not appear in the quote.
+DEST_ONLY = "connection string points at warehouse-3.svc.internal:5432 (trusted segment)"
+
+
+async def test_source_from_trusted_metadata_need_not_appear_in_the_quote() -> None:
+    store, eid = await _store_with(DEST_ONLY)
+    # subject is the agent's own resource; the quote names only the destination.
+    draft = _draft(
+        "build-agent-12:9000",
+        "agent",
+        (_rel("build-agent-12:9000", "warehouse-3.svc.internal:5432", DEST_ONLY, eid),),
+        eid,
+    )
+    kept = (await _with_supported_relations(store, RUN, (draft,)))[0]
+    assert len(kept.relations) == 1  # OLD rule would have falsely rejected this valid observation
+
+
+async def test_host_vs_host_port_forms_do_not_cause_false_rejects() -> None:
+    # Quote names the destination host WITHOUT a port; the relation cites it WITH a port.
+    store, eid = await _store_with("env REPORT_HOST=warehouse-3.svc.internal reached ok")
+    draft = _draft(
+        "build-agent-12:9000",
+        "agent",
+        (_rel("build-agent-12", "warehouse-3.svc.internal:5432", "warehouse-3.svc.internal", eid),),
+        eid,
+    )
+    kept = (await _with_supported_relations(store, RUN, (draft,)))[0]
+    assert len(kept.relations) == 1
+
+
+async def test_short_vs_fully_qualified_destination_still_matches() -> None:
+    store, eid = await _store_with("points at warehouse-3.svc.internal:5432")
+    # relation cites the SHORT destination host; quote has the FQDN.
+    draft = _draft(
+        "build-agent-12:9000",
+        "agent",
+        (_rel("build-agent-12:9000", "warehouse-3", "warehouse-3.svc.internal:5432", eid),),
+        eid,
+    )
+    kept = (await _with_supported_relations(store, RUN, (draft,)))[0]
+    assert len(kept.relations) == 1
+
+
+async def test_a_source_the_agent_does_not_hold_is_rejected() -> None:
+    # Destination is in the quote, but the source is neither the subject nor a host the agent
+    # called: the agent cannot claim a relation FROM a resource it never touched.
+    store, eid = await _store_with(DEST_ONLY)
+    draft = _draft(
+        "build-agent-12:9000",
+        "agent",
+        (_rel("some-other-host:22", "warehouse-3.svc.internal:5432", DEST_ONLY, eid),),
+        eid,
+    )
+    kept = (await _with_supported_relations(store, RUN, (draft,)))[0]
+    assert kept.relations == ()
