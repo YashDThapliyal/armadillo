@@ -33,10 +33,18 @@ on screen: recon, each specialist's tool calls, the chain proposal, and the vali
 crown jewel. To keep a run for a demo, copy its log directory somewhere outside `.phalanx/runs`,
 which is cleaned between runs.
 
-## What the UI shows, and what it does not
+## Seeing the full reasoning in the UI
 
-The UI replays events. It surfaces every tool call, supervisor decision, finding, and chain step,
-plus a short (200-character) summary of each agent's rationale. The models' full, verbatim
-reasoning is in `replay_script.json`, not in the event stream. Surfacing the full reasoning text in
-the UI would mean widening the per-step summary, which is a separate decision (it changes how much
-untrusted model text is stored per event); it is not done here.
+The event stream still carries only a short (200-character) summary of each agent's rationale, and
+that is unchanged. The models' full, verbatim reasoning lives in `replay_script.json`. A separate
+Transcript panel surfaces it without touching events: start the API pointed at the saved run's
+directory,
+
+```
+python -m phalanx.api --transcript-dir .phalanx/runs/<the saved run> [...]
+```
+
+and the UI's Transcript tab lists every agent and step. Each step is collapsed by default; expand
+one (opt-in) to read that agent's full reasoning. The text is rendered as plain text only, never as
+HTML, because it is verbatim model output. With no `--transcript-dir`, the panel is empty and the
+rest of the UI is unchanged.

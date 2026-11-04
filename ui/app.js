@@ -1,12 +1,13 @@
 // Wiring: source -> event list -> replay(events, pos) -> views. Nothing here knows where the
 // events come from beyond the EventSource-shaped object a source hands it.
-import { fetchConfig } from "./api.js";
+import { fetchConfig, fetchTranscript } from "./api.js";
 import { GraphView } from "./graph.js";
 import { RunControls } from "./runs.js";
 import { createSource, HistorySource, WebSocketSource } from "./sources.js";
 import { parseJsonl, reduce, replay } from "./state.js";
 import {
   nodeSelection, renderChainStrip, renderCounters, renderEvidencePanel, renderFeed, renderReport,
+  renderTranscriptPanel,
 } from "./views.js";
 
 const BASE_TICK_MS = 450;
@@ -52,6 +53,7 @@ function setTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   $("tab-feed").hidden = name !== "feed";
   $("tab-evidence").hidden = name !== "evidence";
+  $("tab-transcript").hidden = name !== "transcript";
 }
 
 function openEvidence(selection) {
@@ -272,6 +274,16 @@ function selectRun(run) {
   url.searchParams.set("run", run.id);
   history.replaceState(null, "", url);
   attach(run.status === "running" ? new WebSocketSource(run.id) : new HistorySource(run.id));
+  loadTranscript(run.id);
+}
+
+async function loadTranscript(runId) {
+  try {
+    renderTranscriptPanel(await fetchTranscript(runId));
+  } catch (err) {
+    console.info(`No transcript for ${runId}: ${err.message}`);
+    renderTranscriptPanel([]);
+  }
 }
 
 async function apiConfig() {

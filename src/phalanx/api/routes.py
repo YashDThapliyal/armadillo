@@ -32,6 +32,7 @@ from phalanx.api.wire import (
 from phalanx.core.errors import NotFoundError, PhalanxError
 from phalanx.core.types import EventCursor, RunId
 from phalanx.events.interface import EventLog
+from phalanx.orchestrator.replay_capture import load_replay_script, reasoning_entries
 
 logger = logging.getLogger("phalanx.api.routes")
 
@@ -115,6 +116,20 @@ def read_routes(deps: ApiDeps) -> APIRouter:
             tail = await deps.catalog.tail(checked)
         reached = page[-1].cursor if page else cursor
         return ok([wire_event(event) for event in page], meta=_page_meta(reached, tail))
+
+    @router.get("/runs/{run_id}/transcript")
+    async def get_transcript(run_id: str) -> dict[str, Any]:
+        """Each agent's full verbatim reasoning for a replayed run, as plain-text entries.
+
+        Sourced from the saved run's ``replay_script.json`` (``--transcript-dir``), never from the
+        event stream, so this adds nothing to what sits in each event. Empty when no transcript is
+        configured or present. The text is verbatim model output; the viewer renders it as text.
+        """
+        parse_run_id(run_id)
+        if config.transcript_dir is None:
+            return ok([])
+        script = load_replay_script(config.transcript_dir)
+        return ok([] if script is None else reasoning_entries(script))
 
     return router
 

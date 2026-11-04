@@ -29,6 +29,8 @@ class StreamConfig:
 class ApiConfig:
     ui_dir: Path
     allowed_hosts: frozenset[str] = LOOPBACK_HOSTS
+    # A saved run's log dir whose replay_script.json feeds the transcript panel; None hides it.
+    transcript_dir: Path | None = None
     db_timeout_s: float = 15.0
     page_limit_default: int = 500
     page_limit_max: int = 1000

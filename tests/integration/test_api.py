@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -419,3 +421,42 @@ class TestStreamCapacity:
             socket = await websockets.connect(_stream_url(limited, run_id))
             await socket.close()
         await _until_streams(limited.server, 0)
+
+
+class TestTranscript:
+    async def test_it_is_empty_when_no_transcript_is_configured(self, rig: Rig) -> None:
+        body = (await rig.client.get("/api/runs/run-a/transcript")).json()
+        assert body["success"] is True
+        assert body["data"] == []
+
+    @pytest.mark.parametrize("run_id", ["", "../x", "run a"])
+    async def test_it_refuses_a_malformed_run_id(self, rig: Rig, run_id: str) -> None:
+        response = await rig.client.get(f"/api/runs/{run_id}/transcript")
+        assert response.json()["success"] is False
+
+    async def test_it_serves_plain_text_reasoning_from_the_saved_replay_script(
+        self, migrated_dsn: str
+    ) -> None:
+        script = {
+            "recon": {"k": [{"output": {"rationale": "I swept the DMZ and found a portal."}}]},
+            "specialist": {"k2": [{"output": {"rationale": "The config leaks a token."}}]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "replay_script.json").write_text(
+                json.dumps(script), encoding="utf-8"
+            )
+            async with database(migrated_dsn) as db:
+                deps = default_deps(
+                    db,
+                    config=ApiConfig(ui_dir=UI, transcript_dir=Path(directory), stream=FAST_STREAM),
+                )
+                async with (
+                    live_server(deps) as server,
+                    httpx.AsyncClient(base_url=server.http, timeout=WAIT_S) as client,
+                ):
+                    body = (await client.get("/api/runs/run-demo/transcript")).json()
+        assert body["success"] is True
+        texts = [entry["text"] for entry in body["data"]]
+        assert "I swept the DMZ and found a portal." in texts
+        assert "The config leaks a token." in texts
+        assert all("<" not in entry["text"] for entry in body["data"])  # plain text

@@ -47,3 +47,36 @@ def write_replay_script(log_dir: Path) -> Path | None:
     destination = log_dir / REPLAY_SCRIPT_NAME
     destination.write_text(json.dumps(script, indent=1, sort_keys=True), encoding="utf-8")
     return destination
+
+
+def load_replay_script(directory: Path) -> dict[str, Any] | None:
+    """The replay script in ``directory`` parsed back to a mapping, or None if there is none."""
+    path = directory / REPLAY_SCRIPT_NAME
+    if not path.is_file():
+        return None
+    parsed: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return parsed
+
+
+def reasoning_entries(script: dict[str, Any]) -> list[dict[str, Any]]:
+    """One plain-text entry per recorded reply, for a transcript panel: role, key, step, text.
+
+    ``text`` is the model's own ``rationale`` string when it has one, else the whole reply output
+    rendered as sorted JSON. It is always a plain string with no markup; a viewer must show it as
+    text, never as HTML, because it is verbatim model output. Ordered by role, then key, then step,
+    so the same script always yields the same transcript.
+    """
+    entries: list[dict[str, Any]] = []
+    for role in sorted(script):
+        by_key = script[role]
+        for key in sorted(by_key):
+            for step, reply in enumerate(by_key[key]):
+                output = reply.get("output") or {}
+                rationale = output.get("rationale")
+                text = (
+                    rationale
+                    if isinstance(rationale, str) and rationale.strip()
+                    else json.dumps(output, indent=1, sort_keys=True)
+                )
+                entries.append({"role": role, "script_key": key, "step": step, "text": text})
+    return entries

@@ -28,3 +28,6 @@ export const killWorker = (runId, requestId) =>
     method: "POST",
     headers: { "idempotency-key": requestId },
   });
+
+export const fetchTranscript = (runId) =>
+  call(`/api/runs/${encodeURIComponent(runId)}/transcript`);

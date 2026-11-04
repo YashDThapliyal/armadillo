@@ -47,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--ui-dir", type=Path, default=Path("ui"))
     parser.add_argument(
+        "--transcript-dir",
+        type=Path,
+        default=None,
+        help="a saved run's log dir; its replay_script.json feeds the UI transcript panel",
+    )
+    parser.add_argument(
         "--allowed-host",
         action="append",
         default=[],
@@ -105,7 +111,9 @@ def _build_deps(
     events = PostgresEventLog(database, retrier=retrier, stream_batch=STREAM_READ_BATCH)
     catalog = PostgresRunCatalog(database, retrier=retrier)
     config = ApiConfig(
-        ui_dir=args.ui_dir, allowed_hosts=LOOPBACK_HOSTS | frozenset(args.allowed_host)
+        ui_dir=args.ui_dir,
+        allowed_hosts=LOOPBACK_HOSTS | frozenset(args.allowed_host),
+        transcript_dir=args.transcript_dir,
     )
     launcher = None
     if args.enable_chaos:

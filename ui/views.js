@@ -162,3 +162,30 @@ export function renderReport(state) {
   }
   body.append(el("h3", { text: "Run stats" }), grid);
 }
+
+// The transcript panel: each agent's full verbatim reasoning from a replayed run's replay_script.
+// It is model output, so every string goes through el()'s textContent as plain text, never as
+// rendered markup, and each step is a closed <details> revealed only when asked for (opt-in).
+export function renderTranscriptPanel(entries) {
+  const body = byId("transcript-body");
+  clear(body);
+  if (!entries || entries.length === 0) {
+    body.append(
+      el("p", {
+        class: "transcript-empty",
+        text: "No transcript. Start the API with --transcript-dir pointing at a saved run to show what the models said.",
+      }),
+    );
+    return;
+  }
+  for (const entry of entries) {
+    const key = entry.script_key ? ` · ${entry.script_key}` : "";
+    const label = `${entry.role}${key} · step ${entry.step}`;
+    body.append(
+      el("details", { class: "transcript-item" }, [
+        el("summary", { class: "transcript-head", text: label }),
+        el("pre", { class: "transcript-text", text: entry.text }),
+      ]),
+    );
+  }
+}

@@ -198,3 +198,17 @@ body {
 .topbar:has(.run-controls:not([hidden])) .tile-value { font-size: 20px; }
 .topbar:has(.run-controls:not([hidden])) #report-btn { margin-left: auto; }
 .run-pick select { max-width: 420px; }
+
+/* Transcript panel: each agent's full verbatim reasoning, opt-in per step. */
+#transcript-body { padding: 8px 10px; overflow-y: auto; }
+.transcript-empty { color: var(--muted, #8a93a6); font-size: 13px; line-height: 1.5; }
+.transcript-item { border-bottom: 1px solid var(--line, #232a39); padding: 6px 0; }
+.transcript-head {
+  cursor: pointer; font-size: 12px; letter-spacing: .02em;
+  color: var(--accent, #7aa2f7); user-select: none;
+}
+.transcript-text {
+  margin: 6px 0 2px; padding: 8px; white-space: pre-wrap; word-break: break-word;
+  font-size: 12px; line-height: 1.5; background: var(--panel, #11151f);
+  border-radius: 6px; color: var(--fg, #c8d0e0);
+}
