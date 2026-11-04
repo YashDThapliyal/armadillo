@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 from phalanx.core.errors import (
     MalformedModelOutputError,
+    ModelContentFlaggedError,
     ModelRateLimitedError,
     ModelRequestError,
     ModelServerError,
@@ -402,6 +403,11 @@ def _status_error(provider: Provider, response: httpx.Response, api_key: SecretS
     if status >= HTTPStatus.INTERNAL_SERVER_ERROR:
         return ModelServerError(f"{provider} returned HTTP {status}")
     detail = _error_detail(response, api_key)
+    low = detail.lower()
+    if "cybersecur" in low or "flagged" in low or "content was flagged" in low:
+        return ModelContentFlaggedError(
+            f"{provider} flagged the request content: HTTP {status}{detail}"
+        )
     return ModelRequestError(f"{provider} rejected the request: HTTP {status}{detail}")
 
 

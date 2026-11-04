@@ -73,6 +73,15 @@ class ModelServerError(TransientError):
     """A model provider returned a 5xx response or dropped the connection."""
 
 
+class ModelContentFlaggedError(TransientError):
+    """A provider's content moderation flagged the request (e.g. OpenAI HTTP 400 "cybersecurity").
+
+    Transient on purpose: the moderation is probabilistic, so the identical request usually passes
+    on a retry or on another provider. It is distinct from ``ModelRequestError``, which is a genuine
+    bad request that will never succeed as written.
+    """
+
+
 class ModelRequestError(PermanentError):
     """A model provider rejected the request itself, for example with a 400 or 401."""
 

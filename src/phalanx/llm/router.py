@@ -42,6 +42,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from phalanx.config import Settings
 from phalanx.core.errors import (
     DatabaseUnavailableError,
+    ModelContentFlaggedError,
     ModelRateLimitedError,
     ModelRequestError,
     ModelServerError,
@@ -78,10 +79,18 @@ from phalanx.llm.ratelimit import TokenBucket
 _LOG = logging.getLogger(__name__)
 
 # What a retry or a failover can fix. Database errors are not here: another provider cannot help.
-_PROVIDER_FAILURES = (ModelTimeoutError, ModelRateLimitedError, ModelServerError)
+_PROVIDER_FAILURES = (
+    ModelTimeoutError,
+    ModelRateLimitedError,
+    ModelServerError,
+    ModelContentFlaggedError,
+)
+_ProviderFailure = (
+    ModelTimeoutError | ModelRateLimitedError | ModelServerError | ModelContentFlaggedError
+)
 # The provider definitely turned these away, so they were not billed. A 5xx is not on this list: it
 # can arrive after the work was done, so it stays charged like any other unknown outcome.
-_NOT_BILLED = (ModelRateLimitedError, ModelRequestError)
+_NOT_BILLED = (ModelRateLimitedError, ModelRequestError, ModelContentFlaggedError)
 
 
 class RoutingConfigError(PermanentError):
@@ -348,7 +357,12 @@ class _MeteredAdapter:
         )
 
     def _retry_delay(
-        self, exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError, attempt: int
+        self,
+        exc: ModelTimeoutError
+        | ModelRateLimitedError
+        | ModelServerError
+        | ModelContentFlaggedError,
+        attempt: int,
     ) -> float | None:
         """How long to wait before retrying, or ``None`` to leave this provider."""
         retry = self._shared.retry
@@ -361,7 +375,12 @@ class _MeteredAdapter:
         return delay if self._breaker.accepting_after(delay) else None
 
     def _report_failure(
-        self, permit: Permit, exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError
+        self,
+        permit: Permit,
+        exc: ModelTimeoutError
+        | ModelRateLimitedError
+        | ModelServerError
+        | ModelContentFlaggedError,
     ) -> None:
         self._breaker.failed(permit)
         retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
