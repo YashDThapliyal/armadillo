@@ -300,7 +300,10 @@ class TwoTierSupervisor(Supervisor):
 
     def _start_judge(self, context: ActionContext, outcome: PolicyOutcome) -> _SharedCall:
         request = JudgeRequest(
-            run_id=context.run_id, risk_class=outcome.risk_class, call=outcome.call
+            run_id=context.run_id,
+            risk_class=outcome.risk_class,
+            call=outcome.call,
+            scope=self._policy.scope_fact(outcome.call),
         )
         key = outcome.fingerprint
         shared = _SharedCall(task=asyncio.create_task(self._call_judge(key, request)))

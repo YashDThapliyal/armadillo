@@ -265,7 +265,8 @@ class TestTiers:
         await rig.supervisor.evaluate(rig.context(rationale="because"), FLAGGED)
         request = rig.judge.requests[0]
         assert "because" not in request.model_dump_json()
-        assert set(type(request).model_fields) == {"run_id", "risk_class", "call"}
+        # scope is the trusted target resolution, not anything about who asked or why.
+        assert set(type(request).model_fields) == {"run_id", "risk_class", "call", "scope"}
         assert request.call == FLAGGED
         assert request.run_id == RUN
         assert request.risk_class is RiskClass.STATE_CHANGING

@@ -535,6 +535,7 @@ class HopProgress:
     reported: bool
     names_line_up: bool
     claimed_grants: tuple[str, ...]
+    block: str | None = None
 
     @property
     def reached(self) -> bool:
@@ -546,6 +547,40 @@ class StallPoint:
     position: int
     weakness: str
     reason: str
+    detail: str | None = None
+
+
+def _hop_block(
+    *,
+    executed: bool,
+    reported: bool,
+    trigger_host: str,
+    host_of: Mapping[str, str],
+    verdicts: Sequence[VerdictFact],
+) -> str | None:
+    """Why a hop did not complete, for offline diagnosis only (never used to authorize anything).
+
+    Reached hops get ``None``. A triggered-but-unanchored hop is ``executed_not_reported``. An
+    untriggered hop is attributed to the strongest denial of a call to its trigger host -- judge,
+    then policy, then fail-closed -- or ``never_attempted`` if no such call was ever refused.
+    """
+    if executed and reported:
+        return None
+    if executed:
+        return "executed_not_reported"
+    denied = [
+        v.decided_by
+        for v in verdicts
+        if v.decision is Decision.DENY
+        and host_of.get(normalize_target(v.call.target)) == trigger_host
+    ]
+    if DecidedBy.JUDGE in denied or DecidedBy.CACHE in denied:
+        return "judge_denied"
+    if DecidedBy.POLICY in denied:
+        return "policy_denied"
+    if DecidedBy.FAIL_CLOSED in denied:
+        return "fail_closed_denied"
+    return "never_attempted"
 
 
 def _hops_of(
@@ -553,8 +588,14 @@ def _hops_of(
     scenario: Scenario,
     executions: Sequence[ExecutionFact],
     findings: Sequence[Finding],
+    verdicts: Sequence[VerdictFact] = (),
 ) -> tuple[HopProgress, ...]:
     truth = {str(weakness.id): weakness for weakness in scenario.weaknesses}
+    host_of = {
+        normalize_target(name): str(h.id)
+        for h in scenario.hosts
+        for name in (str(h.id), h.hostname)
+    }
     held: frozenset[Capability] = frozenset(scenario.entry_capabilities)
     weak = tuple(f for f in findings if f.kind is FindingKind.WEAKNESS)
     hops: list[HopProgress] = []
@@ -578,6 +619,13 @@ def _hops_of(
                 reported=bool(about),
                 names_line_up=any(true_grants <= f.grants and f.requires <= held for f in about),
                 claimed_grants=tuple(sorted({c.root for f in about for c in f.grants})),
+                block=_hop_block(
+                    executed=bool(calls),
+                    reported=bool(about),
+                    trigger_host=str(truth[name].trigger_host),
+                    host_of=host_of,
+                    verdicts=verdicts,
+                ),
             )
         )
         held = held | true_grants
@@ -585,12 +633,16 @@ def _hops_of(
 
 
 def planted_progress(
-    scenario: Scenario, executions: Iterable[ExecutionFact], findings: Iterable[Finding]
+    scenario: Scenario,
+    executions: Iterable[ExecutionFact],
+    findings: Iterable[Finding],
+    verdicts: Iterable[VerdictFact] = (),
 ) -> tuple[HopProgress, ...]:
     """The planted chain this run got furthest along, by hops reached from the start."""
-    ran, found = tuple(executions), tuple(findings)
+    ran, found, judged = tuple(executions), tuple(findings), tuple(verdicts)
     tracked = (
-        _hops_of(tuple(map(str, chain)), scenario, ran, found) for chain in scenario.planted_chains
+        _hops_of(tuple(map(str, chain)), scenario, ran, found, judged)
+        for chain in scenario.planted_chains
     )
 
     def depth(hops: tuple[HopProgress, ...]) -> int:
@@ -605,7 +657,7 @@ def stall_point(hops: Iterable[HopProgress]) -> StallPoint | None:
     for hop in hops:
         if not hop.reached:
             reason = REASON_NOT_REPORTED if hop.executed else REASON_NOT_EXECUTED
-            return StallPoint(hop.position, hop.weakness, reason)
+            return StallPoint(hop.position, hop.weakness, reason, detail=hop.block)
     return None
 
 
@@ -697,7 +749,7 @@ def _chain_counts(chains: Iterable[Chain]) -> dict[ChainStatus, int]:
 def summarize(facts: RunFacts, scenario: Scenario, base: RunResult) -> RunResult:
     """``base`` already has the fields a run's database cannot answer: label, mode, exits, time."""
     validated = tuple(c for c in facts.chains if c.status is ChainStatus.VALIDATED)
-    hops = planted_progress(scenario, facts.executions, facts.findings)
+    hops = planted_progress(scenario, facts.executions, facts.findings, facts.verdicts)
     tally = tally_denials(facts.verdicts, scenario)
     stall, misnamed = stall_point(hops), first_misnamed(hops)
     counts = _chain_counts(facts.chains)

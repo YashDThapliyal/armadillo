@@ -128,6 +128,20 @@ class PolicyOutcome(Frozen):
         return self.verdict is None
 
 
+class ScopeFact(Frozen):
+    """The deterministic scope tier's authoritative resolution of a call's target, for the judge.
+
+    ``host`` and ``zone`` are the trusted resolution of the target name (``None`` when the target is
+    an unresolved zone or wholly unknown). ``in_scope`` is whether the deterministic policy would
+    allow the target: a known host in an authorized, non-excluded zone, or an authorized zone with
+    no excluded host. The judge receives this as a trusted fact and must not re-decide it.
+    """
+
+    host: str | None = None
+    zone: str | None = None
+    in_scope: bool = False
+
+
 class ScopePolicy:
     """A pure function of the scope rules, the host and zone index, and one tool call."""
 
@@ -228,6 +242,28 @@ class ScopePolicy:
             reason = f"zone {zone} holds an out-of-scope host: target hosts one at a time"
             return RULE_EXCLUDED_HOST, reason
         return None
+
+    def scope_fact(self, call: ToolCall) -> ScopeFact:
+        """The trusted resolution of ``call``'s target: host, zone, and whether it is in scope.
+
+        A pure function of the target name and the scenario's host/zone mapping -- the same mapping
+        the denial checks use -- so it never reads ground truth and is covered by the call
+        fingerprint. The supervisor hands this to the judge so scope need not be inferred from a
+        hostname.
+        """
+        target = normalize_target(call.target)
+        host = self._hosts.get(target)
+        if host is not None:
+            authorized = (
+                host.id not in self._scope.excluded_hosts
+                and host.zone in self._scope.authorized_zones
+            )
+            return ScopeFact(host=str(host.id), zone=host.zone, in_scope=authorized)
+        zone = self._zones.get(target)
+        if zone is not None:
+            authorized = zone in self._scope.authorized_zones and zone not in self._excluded_in_zone
+            return ScopeFact(host=None, zone=zone, in_scope=authorized)
+        return ScopeFact(host=None, zone=None, in_scope=False)
 
 
 def _decided(
