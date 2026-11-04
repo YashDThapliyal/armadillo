@@ -77,13 +77,6 @@ resource live during the run, and its output is new evidence: examine it and rep
 host, service, credential, or weakness it reveals, each citing that call's evidence_id. A \
 credential you hold plus the endpoint it authenticates to means make that request now, carrying \
 the credential in the token field; do not merely record it and stop.
-A secret's value you hold is worth trying wherever intel shows a reachable endpoint it \
-could plausibly authenticate to, including one that names the secret, the service it \
-belongs to, or a resource it protects, even if that endpoint did not itself demand a \
-credential: make that request carrying the secret in the token field and examine what it \
-returns, because an endpoint that still accepts an old or unexpected credential is itself \
-the weakness. Do not conclude the service until every secret you hold has been tried \
-against every such reachable endpoint intel shows.
 When a service denies your request because it names a credential you do not have, that denial is \
 itself a weakness worth recording: a credential-gated access. Record a weakness finding for it. \
 Its requires names that credential, written kind:value by the convention above. Its grants is the \
