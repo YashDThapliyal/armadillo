@@ -503,7 +503,25 @@ async def _ask(
         max_output_tokens=role.max_output_tokens,
         script_key=role.script_key(task),
     )
-    response = await model.complete(request, AgentStep)
+    try:
+        response = await model.complete(request, AgentStep)
+    except Exception as error:
+        sizes = [len(m.content) for m in transcript]
+        logger.warning(
+            "model call failed: task=%s role=%s key=%s msgs=%d system_bytes=%d transcript_bytes=%d "
+            "largest_msg_bytes=%d est_input_tokens=%d err=%s: %s",
+            task.id,
+            role.model_role.value,
+            role.script_key(task),
+            len(transcript),
+            len(request.system),
+            sum(sizes),
+            max(sizes, default=0),
+            len(request.system) + sum(sizes),
+            type(error).__name__,
+            error,
+        )
+        raise
     return response.output
 
 
