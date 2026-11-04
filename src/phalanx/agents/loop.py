@@ -65,7 +65,7 @@ from phalanx.core.errors import (
     StepBudgetExceededError,
     TransientError,
 )
-from phalanx.core.ids import finding_id, task_id, tool_call_fingerprint
+from phalanx.core.ids import finding_id, task_id
 from phalanx.core.types import (
     Capability,
     ChainSearchPayload,
@@ -78,7 +78,6 @@ from phalanx.core.types import (
     Finding,
     FindingDraft,
     FindingId,
-    FindingKind,
     Frozen,
     GatedOutcome,
     GraphEdge,
@@ -92,7 +91,6 @@ from phalanx.core.types import (
     TaskDraft,
     TaskId,
     TaskType,
-    ToolExecution,
     ValidatePayload,
     Verdict,
 )
@@ -586,54 +584,6 @@ def _findings_from(drafts: Iterable[FindingDraft], task: Task) -> tuple[Finding,
 
 
 # The commit
-def _reconcile_grants(
-    findings: tuple[Finding, ...], executions: tuple[ToolExecution, ...]
-) -> tuple[Finding, ...]:
-    """Override a weakness finding's grants with what its full replay actually produced here.
-
-    A finding's ``grants`` is only the model's claim and its name may be wrong. The execution log is
-    the simulator's own record of what a call produced, keyed by the exact call fingerprint. When
-    *every* call of a finding's replay ran this attempt and together they granted something, we
-    replace the claimed grants with that actual union, so chain search links hops on behaviour, not
-    on the name the model happened to choose.
-
-    This only ever adds behavioural truth; it never clears a claim. A replay that was denied,
-    forbidden, or only partly run grants nothing observable, and an allowed-but-inert call is
-    indistinguishable from a forbidden one in the log, so clearing on an empty union would erase a
-    real credential-gated weakness (one recorded before its credential is held). We therefore keep
-    the claim whenever the full replay did not run or granted nothing. ``requires`` is untouched.
-    A kept-but-wrong claim cannot cause a false positive: the validator still replays the whole
-    chain against the simulator and rejects any chain whose hops do not actually reach the target.
-    Reconciliation acts only on this attempt's findings; persistence does not rewrite an already
-    committed finding, so the gain is on findings whose replay runs in the attempt that records
-    them, which is the common case where a specialist exercises a weakness and then reports it.
-    """
-    by_fingerprint: dict[object, frozenset[Capability]] = {}
-    for execution in executions:
-        prior = by_fingerprint.get(execution.fingerprint, frozenset())
-        by_fingerprint[execution.fingerprint] = prior | execution.granted
-    reconciled: list[Finding] = []
-    for finding in findings:
-        if finding.kind is not FindingKind.WEAKNESS or not finding.replay:
-            reconciled.append(finding)
-            continue
-        fingerprints = [tool_call_fingerprint(call) for call in finding.replay]
-        if not all(fp in by_fingerprint for fp in fingerprints):
-            # Not every replay call ran this attempt (denied, forbidden, or only partly replayed):
-            # the finding's true grants are not established, so keep the claim untouched.
-            reconciled.append(finding)
-            continue
-        actual = frozenset[Capability]().union(*(by_fingerprint[fp] for fp in fingerprints))
-        if actual and actual != finding.grants:
-            # The full replay ran and produced something: that behavioural union is the truth,
-            # whatever the model named it. An empty union is left as the claim (see the docstring:
-            # it is indistinguishable from a forbidden gated weakness, and clearing would erase it).
-            reconciled.append(finding.model_copy(update={"grants": actual}))
-        else:
-            reconciled.append(finding)
-    return tuple(reconciled)
-
-
 async def _build_commit(
     deps: AgentDeps,
     context: TaskContext,
@@ -647,7 +597,6 @@ async def _build_commit(
     lease, task = claimed.lease, claimed.task
     findings = _findings_from(drafts, task)
     executions = await deps.executions.for_attempt(task.id, lease.lease_version)
-    findings = _reconcile_grants(findings, executions)
     granted = frozenset[Capability]().union(*(x.granted for x in executions))
     plan = role.build_commit(
         CommitContext(context=context, findings=findings, granted=granted, executions=executions)
