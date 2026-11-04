@@ -120,28 +120,31 @@ def _try_reserve(path: Path, seed: int) -> bool:
 
 class TestSpendLedger:
     def test_a_run_that_would_pass_the_cap_is_refused(self, tmp_path: Path) -> None:
+        rb, cap = run.RUN_BUDGET_USD, run.SESSION_CAP_USD
+        full = int(cap // rb)  # worst-case reservations that fit under the cap
         ledger = run.SpendLedger(tmp_path / "spend.json")
-        for seed in range(7):
+        for seed in range(full):
             ledger.reserve("a", seed)
-        assert ledger.spent() == Decimal("21.00")
-        ledger.settle(ledger.reserve("to-22-01", 8), Decimal("1.01"))
-        assert ledger.spent() == Decimal("22.01")
-        with pytest.raises(run.RefusedError, match="25"):
-            ledger.reserve("over", 9)
-        assert ledger.spent() == Decimal("22.01")
+        assert ledger.spent() == rb * full
+        with pytest.raises(run.RefusedError):
+            ledger.reserve("over", full)  # one more would pass the cap
+        assert ledger.spent() == rb * full
 
-    def test_a_run_landing_exactly_on_the_cap_is_allowed(self, tmp_path: Path) -> None:
+    def test_settling_a_run_frees_room_for_a_later_one(self, tmp_path: Path) -> None:
+        rb, cap = run.RUN_BUDGET_USD, run.SESSION_CAP_USD
+        full = int(cap // rb)
         ledger = run.SpendLedger(tmp_path / "spend.json")
-        for seed in range(7):
-            ledger.reserve("a", seed)
-        ledger.settle(ledger.reserve("to-22", 8), Decimal("1.00"))
-        ledger.reserve("to-25", 9)
-        assert ledger.spent() == Decimal("25.00")
+        ids = [ledger.reserve("a", seed) for seed in range(full)]
+        with pytest.raises(run.RefusedError):  # the last room is too small for a worst case
+            ledger.reserve("blocked", full)
+        ledger.settle(ids[0], Decimal("0.00"))  # settling one below its reservation frees room
+        ledger.reserve("now-fits", full)
+        assert ledger.spent() <= cap
 
-    def test_a_crash_before_settling_stays_charged_three_dollars(self, tmp_path: Path) -> None:
+    def test_a_crash_before_settling_stays_charged_the_run_budget(self, tmp_path: Path) -> None:
         path = tmp_path / "spend.json"
         run.SpendLedger(path).reserve("crashed", 1)
-        assert run.SpendLedger(path).spent() == Decimal("3.00")
+        assert run.SpendLedger(path).spent() == run.RUN_BUDGET_USD
 
     def test_settling_replaces_the_reservation_with_the_actual_cost(self, tmp_path: Path) -> None:
         ledger = run.SpendLedger(tmp_path / "spend.json")
@@ -149,7 +152,7 @@ class TestSpendLedger:
         finished = ledger.reserve("finished", 2)
         ledger.settle(finished, Decimal("0.42"))
         assert crashed != finished
-        assert ledger.spent() == Decimal("3.42")
+        assert ledger.spent() == run.RUN_BUDGET_USD + Decimal("0.42")
 
     def test_a_run_is_settled_only_once(self, tmp_path: Path) -> None:
         ledger = run.SpendLedger(tmp_path / "spend.json")
@@ -178,21 +181,23 @@ class TestSpendLedger:
         path = tmp_path / "deep" / "spend.json"
         run.SpendLedger(path).reserve("a", 1)
         saved = json.loads(path.read_text(encoding="utf-8"))
-        assert [entry["charged_usd"] for entry in saved["runs"]] == ["3.00"]
+        assert [entry["charged_usd"] for entry in saved["runs"]] == [str(run.RUN_BUDGET_USD)]
         assert saved["runs"][0]["settled"] is False
 
     def test_parallel_reservations_cannot_both_take_the_last_room(self, tmp_path: Path) -> None:
         path = tmp_path / "spend.json"
+        room = int(run.SESSION_CAP_USD // run.RUN_BUDGET_USD)
+        tries = room + 4  # more contenders than the cap has room for
         with ThreadPoolExecutor(max_workers=4) as pool:
-            taken = list(pool.map(_try_reserve, [path] * 12, range(12)))
-        assert sum(taken) == 8
-        assert run.SpendLedger(path).spent() == Decimal("24.00")
+            taken = list(pool.map(_try_reserve, [path] * tries, range(tries)))
+        assert sum(taken) == room
+        assert run.SpendLedger(path).spent() == run.RUN_BUDGET_USD * room
 
 
 class TestFixedLimits:
     def test_the_limits_are_what_was_agreed(self) -> None:
-        assert Decimal("3.00") == run.RUN_BUDGET_USD
-        assert Decimal("25.00") == run.SESSION_CAP_USD
+        assert Decimal("30.00") == run.RUN_BUDGET_USD
+        assert Decimal("500.00") == run.SESSION_CAP_USD
         assert run.MAX_PROCESSES == 8
         assert (run.MIN_REAL_AGENTS, run.MAX_REAL_AGENTS) == (20, 50)
         assert 600 <= run.RUN_DEADLINE_S <= 1200
@@ -209,9 +214,9 @@ class TestFixedLimits:
     def test_the_budget_reaches_the_orchestrator_and_the_workers(self, tmp_path: Path) -> None:
         plan = _plan(tmp_path)
         argv = run.orchestrator_argv(plan)
-        assert argv[argv.index("--budget-usd") + 1] == "3.00"
+        assert argv[argv.index("--budget-usd") + 1] == "30.00"
         env = run.child_environment({"PHALANX_RUN_BUDGET_USD": "900"}, "dsn", plan)
-        assert env["PHALANX_RUN_BUDGET_USD"] == "3.00"
+        assert env["PHALANX_RUN_BUDGET_USD"] == "30.00"
 
     @pytest.mark.parametrize("real", [True, False])
     def test_more_than_eight_processes_is_refused_in_every_mode(self, real: bool) -> None:

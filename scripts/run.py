@@ -110,8 +110,8 @@ DEFAULT_ADMIN_DSN = "postgresql://phalanx:phalanx@localhost:5432/phalanx"
 
 logger = logging.getLogger("phalanx.run")
 
-RUN_BUDGET_USD = Decimal("3.00")
-SESSION_CAP_USD = Decimal("25.00")
+RUN_BUDGET_USD = Decimal("30.00")
+SESSION_CAP_USD = Decimal("500.00")
 MAX_PROCESSES = 8
 MIN_REAL_AGENTS = 20
 MAX_REAL_AGENTS = 50

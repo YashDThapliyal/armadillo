@@ -173,7 +173,7 @@ class TestDryRunOnAcme:
         record = dry_run["record"]
         assert record["real_run"] is False
         assert record["mode"] == "scripted"
-        assert record["budget_usd"] == "3.00", "read back from the run's own row"
+        assert record["budget_usd"] == "30.00", "read back from the run's own row"
         assert record["cost_usd"] == "0.0"
         assert not dry_run["ledger"].exists()
         assert not dry_run["ledger"].with_name("spend.json.lock").exists()

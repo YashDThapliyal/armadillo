@@ -14,7 +14,7 @@ The baseline is the swarm driver (``scripts/run.py``) with four differences, and
    whole graph rather than a sliced piece.
 
 Differences 2 and 3 are the worker's doing, through ``WorkerOptions(baseline=True)``; this file
-spawns that worker in place of the stock one. Everything else -- the $3 run budget, the $25 session
+spawns that worker in place of the stock one. Everything else -- the $30 run budget, the $500 session
 cap, the one shared ledger file, fresh database per run, child reaping, the wall-clock deadline, the
 stop-signal exit codes, and the result record -- is reused unchanged from ``scripts/run.py``. Real
 mode is charged through that one ledger: the whole budget reserved before, settled to actual after.
