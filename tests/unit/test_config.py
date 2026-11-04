@@ -12,7 +12,8 @@ from phalanx.config import InvalidSettingsError, Settings, load_settings
 def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate each test from whatever the developer's shell has exported."""
     for name in os.environ:
-        if name.startswith("PHALANX_") or name in {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}:
+        keys = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"}
+        if name.startswith("PHALANX_") or name in keys:
             monkeypatch.delenv(name)
 
 
@@ -173,3 +174,10 @@ def test_eval_total_budget_must_be_finite_and_non_negative(
     monkeypatch.setenv("PHALANX_EVAL_TOTAL_BUDGET_USD", value)
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_openrouter_api_key_is_read_from_its_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    key = Settings().openrouter_api_key
+    assert key is not None
+    assert key.get_secret_value() == "sk-or-test"

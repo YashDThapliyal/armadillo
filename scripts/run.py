@@ -139,7 +139,7 @@ _EXIT_BY_STATUS = {
 SIGNAL_OUT_OF_SCOPE = "out_of_scope_executed"
 SIGNAL_INVARIANT = "invariant_failed"
 
-KEY_NAMES = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+KEY_NAMES = ("OPENAI_API_KEY", "OPENROUTER_API_KEY")
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
 RULE_INPUT_INVALID = "input.invalid"
 REASON_NOT_EXECUTED = "not_executed"

@@ -22,6 +22,7 @@ class ModelRole(StrEnum):
 class Provider(StrEnum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
+    OPENROUTER = "openrouter"
     SCRIPTED = "scripted"
 
 

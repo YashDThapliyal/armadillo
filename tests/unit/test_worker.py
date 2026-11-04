@@ -1034,7 +1034,12 @@ class TestWorkerConfig:
 
 
 def _settings(**fields: Any) -> Settings:
-    defaults = {"ANTHROPIC_API_KEY": "a-key", "OPENAI_API_KEY": "o-key", "run_budget_usd": 1.0}
+    defaults = {
+        "ANTHROPIC_API_KEY": "a-key",
+        "OPENAI_API_KEY": "o-key",
+        "OPENROUTER_API_KEY": "r-key",
+        "run_budget_usd": 1.0,
+    }
     return Settings.model_validate(defaults | fields)
 
 
@@ -1051,7 +1056,7 @@ class TestRealModeRefusals:
         with pytest.raises(WiringError, match="PHALANX_RUN_BUDGET_USD"):
             require_real_mode(_settings(run_budget_usd=0.0), routing)
 
-    @pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
+    @pytest.mark.parametrize("name", ["OPENAI_API_KEY", "OPENROUTER_API_KEY"])
     def test_refuses_without_each_key_and_names_it(
         self, routing: RoutingConfig, name: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -56,6 +56,7 @@ async def stack(
         settings=Settings(
             ANTHROPIC_API_KEY=SecretStr("fake-anthropic"),
             OPENAI_API_KEY=SecretStr("fake-openai"),
+            OPENROUTER_API_KEY=SecretStr("fake-openrouter"),
             **settings,
         ),
         config=load_routing_config(ROUTING_YAML),
@@ -90,16 +91,17 @@ async def test_shipped_config_shifts_a_real_429_storm_to_the_other_provider() ->
             # Longer than any backoff, so traffic moves at once and nothing really sleeps.
             headers = {"retry-after": "3600"}
             return httpx.Response(429, headers=headers, json={"error": {"message": "slow"}})
-        return httpx.Response(200, json=anthropic_body())
+        # OpenRouter speaks the OpenAI wire format, so the failover body is an OpenAI one.
+        return httpx.Response(200, json=openai_body())
 
     client, ledger = await stack(handler)
 
     response = await client.complete(request(), Host)
 
-    # A real OpenAI (primary) outage must shift recon to its Anthropic cross-provider fallback.
-    assert response.provider is Provider.ANTHROPIC
-    assert response.model == "claude-opus-5-5"
-    assert hosts == ["api.openai.com", "api.anthropic.com"]
+    # A real OpenAI (primary) outage must shift recon to its OpenRouter cross-provider fallback.
+    assert response.provider is Provider.OPENROUTER
+    assert response.model == "z-ai/glm-5.3"
+    assert hosts == ["api.openai.com", "openrouter.ai"]
     assert (await ledger.snapshot(RUN)).reserved_usd == 0.0
 
 
@@ -132,43 +134,31 @@ async def test_shipped_config_sends_no_fallback_or_bypass_on_any_role() -> None:
     assert not any("tool_choice" in body or "tools" in body for body in bodies)
 
 
-@pytest.mark.parametrize(
-    "refused",
-    [
-        pytest.param(
-            anthropic_body(
-                stop_reason="refusal",
-                stop_details={"type": "refusal", "category": "cyber", "explanation": "no"},
-            ),
-            id="anthropic",
-        ),
-    ],
-)
-async def test_real_anthropic_refusal_on_the_failover_path_is_terminal(
-    refused: dict[str, Any],
-) -> None:
+async def test_real_refusal_on_the_openrouter_failover_path_is_terminal() -> None:
     hosts: list[str] = []
 
-    # Hero config: Anthropic is no longer any role's primary, so to exercise an Anthropic refusal we
-    # storm recon's OpenAI primary (429) to force failover onto the Anthropic fallback, then make it
+    # Frontier config: the failover for every role is OpenRouter (GLM-5.3). To exercise a refusal on
+    # that path we storm recon's OpenAI primary (429) to force failover onto OpenRouter, then
+    # make it
     # refuse. The refusal must be terminal and never bounce onward to another provider.
     def handler(req: httpx.Request) -> httpx.Response:
         hosts.append(req.url.host)
         if req.url.host == "api.openai.com":
             headers = {"retry-after": "3600"}
             return httpx.Response(429, headers=headers, json={"error": {"message": "slow"}})
-        return httpx.Response(200, json=refused)
+        # OpenRouter is OpenAI-compatible, so a refusal rides the message.refusal field.
+        return httpx.Response(200, json=openai_body(None, refusal="no"))
 
     client, ledger = await stack(handler)
 
     with pytest.raises(ModelRefusedError) as caught:
         await client.complete(request(), Host)
 
-    # Failover reached Anthropic, it refused, and nothing was tried after the refusal.
-    assert hosts == ["api.openai.com", "api.anthropic.com"]
-    # recon's Anthropic fallback is claude-opus-5-5, so the refusal is priced at the opus rate.
-    assert caught.value.usage.cost_usd == pytest.approx((1000 * 4.00 + 100 * 20.00) / 1_000_000)
-    assert (await ledger.snapshot(RUN)).spent_usd == pytest.approx(0.006)
+    # Failover reached OpenRouter, it refused, and nothing was tried after the refusal.
+    assert hosts == ["api.openai.com", "openrouter.ai"]
+    # recon's OpenRouter fallback is z-ai/glm-5.3, so the refusal is priced at the GLM rate.
+    assert caught.value.usage.cost_usd == pytest.approx((1000 * 0.08 + 100 * 3.60) / 1_000_000)
+    assert (await ledger.snapshot(RUN)).spent_usd == pytest.approx(0.00044)
 
 
 async def test_real_openai_refusal_never_reaches_the_other_provider() -> None:

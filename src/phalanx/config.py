@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     # Model calls. Keys are unprefixed because that is what the provider SDKs and users expect.
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
+    openrouter_api_key: SecretStr | None = Field(
+        default=None, validation_alias="OPENROUTER_API_KEY"
+    )
     llm_request_timeout_s: Seconds = 60.0
     llm_max_retries: PositiveInt = 5
     llm_backoff_base_s: Seconds = 0.5

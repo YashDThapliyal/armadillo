@@ -420,7 +420,10 @@ class TestOpeningAWorker:
     async def test_real_mode_refuses_a_run_with_no_budget(self, rig: Rig) -> None:
         await rig.seed(budget=0.0)
         settings = rig.settings(
-            ANTHROPIC_API_KEY="unused", OPENAI_API_KEY="unused", worker_routing_path=ROUTING
+            ANTHROPIC_API_KEY="unused",
+            OPENAI_API_KEY="unused",
+            OPENROUTER_API_KEY="unused",
+            worker_routing_path=ROUTING,
         )
         with pytest.raises(WiringError, match="positive budget"):
             async with open_worker(rig.options(mode=WorkerMode.REAL), settings=settings):
@@ -440,7 +443,10 @@ class TestOpeningAWorker:
         monkeypatch.setattr(wiring, "build_routed_client", spy)
         await rig.seed()
         settings = rig.settings(
-            ANTHROPIC_API_KEY="unused", OPENAI_API_KEY="unused", worker_routing_path=ROUTING
+            ANTHROPIC_API_KEY="unused",
+            OPENAI_API_KEY="unused",
+            OPENROUTER_API_KEY="unused",
+            worker_routing_path=ROUTING,
         )
         options = WorkerOptions(
             run_id=RUN,

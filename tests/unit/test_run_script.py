@@ -43,7 +43,7 @@ from phalanx.sim.schema import Scenario
 REPO = Path(__file__).resolve().parents[2]
 ACME = REPO / "scenarios" / "acme_corp.yaml"
 CITE = EvidenceRef(evidence_id=EvidenceId("0" * 64), quote="q")
-FAKE_KEYS = {"ANTHROPIC_API_KEY": "placeholder-value-a", "OPENAI_API_KEY": "placeholder-value-b"}
+FAKE_KEYS = {"OPENAI_API_KEY": "placeholder-value-a", "OPENROUTER_API_KEY": "placeholder-value-b"}
 
 
 def _load() -> ModuleType:

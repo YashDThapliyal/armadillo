@@ -74,7 +74,11 @@ from phalanx.worker.worker import RoleResolver, Worker, WorkerConfig, WorkerDeps
 type ModelWrapper = Callable[[ModelClient], ModelClient]
 
 MAX_HOSTNAME_CHARS = 64
-_KEY_ENV_NAMES = {Provider.ANTHROPIC: "ANTHROPIC_API_KEY", Provider.OPENAI: "OPENAI_API_KEY"}
+_KEY_ENV_NAMES = {
+    Provider.ANTHROPIC: "ANTHROPIC_API_KEY",
+    Provider.OPENAI: "OPENAI_API_KEY",
+    Provider.OPENROUTER: "OPENROUTER_API_KEY",
+}
 
 
 class WiringError(PermanentError):
@@ -187,6 +191,7 @@ def require_real_mode(settings: Settings, routing: RoutingConfig) -> None:
     held = {
         Provider.ANTHROPIC: settings.anthropic_api_key,
         Provider.OPENAI: settings.openai_api_key,
+        Provider.OPENROUTER: settings.openrouter_api_key,
     }
     providers = {route.provider for role in ModelRole for route in routing.routes_for(role)}
     missing = sorted(_KEY_ENV_NAMES[p] for p in providers if held.get(p) is None)

@@ -53,9 +53,11 @@ def test_shipped_routes_put_every_role_on_the_frontier_openai_model() -> None:
     for role in ModelRole:
         assert config.roles[role].model == "gpt-6.1-sol", role
         assert config.roles[role].provider is Provider.OPENAI, role
-    # Both providers are still used by the system: Anthropic appears across primaries-plus-failover.
+    # The active routes are OpenAI primaries plus their OpenRouter failover (GLM-5.3), which is
+    # reached when OpenAI content-flags an offensive-security request. Anthropic is no longer on
+    # any active route (its unused failover pairs stay defined in the price table only).
     used = {route.provider for role in ModelRole for route in config.routes_for(role)}
-    assert used == {Provider.ANTHROPIC, Provider.OPENAI}
+    assert used == {Provider.OPENAI, Provider.OPENROUTER}
 
 
 def test_shipped_failover_always_crosses_providers_at_a_similar_tier() -> None:

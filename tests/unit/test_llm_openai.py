@@ -357,3 +357,26 @@ async def test_key_never_appears_in_any_raised_error(
 async def test_400_with_an_unreadable_body_still_raises_request_error() -> None:
     with pytest.raises(ModelRequestError, match=r"HTTP 400$"):
         await complete(Server(httpx.Response(400, content="<html>bad gateway page</html>")))
+
+
+async def test_base_url_and_provider_params_reach_openrouter_and_report_it() -> None:
+    from phalanx.llm.openai import OPENROUTER_BASE_URL
+
+    server = Server(completion(GOOD))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+        adapter = OpenAIAdapter(
+            client=http,
+            api_key=SecretStr(FAKE_KEY),
+            model=MODEL,
+            timeout=TIMEOUT,
+            deadline_s=DEADLINE_S,
+            base_url=OPENROUTER_BASE_URL,
+            provider=Provider.OPENROUTER,
+        )
+        assert adapter.provider is Provider.OPENROUTER
+        structured = StructuredClient(adapter, prices=PRICES, max_reprompts=2)
+        response = await structured.complete(request("be brief"), Host)
+
+    assert server.requests[0].url.host == "openrouter.ai"
+    assert server.requests[0].headers["authorization"] == f"Bearer {FAKE_KEY}"
+    assert response.provider is Provider.OPENROUTER

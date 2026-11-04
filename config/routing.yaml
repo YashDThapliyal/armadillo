@@ -21,6 +21,12 @@ models:
     input_usd_per_mtok: 2.00
     output_usd_per_mtok: 10.00
     long_prompt: {above_input_tokens: 272000, input_usd_per_mtok: 4.00, output_usd_per_mtok: 15.00}
+  # Reasoning model on OpenRouter. Reached only as gpt-6.1-sol's failover: when OpenAI's content
+  # filter flags an offensive-security request (a probabilistic HTTP 400), retries on sol clear the
+  # light cases and this clears the heavy ones, where the Anthropic alternative hard-refuses.
+  z-ai/glm-5.3:
+    input_usd_per_mtok: 0.08
+    output_usd_per_mtok: 3.60
 
 # Each role's primary model. Frontier config: every role's primary is the strong OpenAI model
 # gpt-6.1-sol, including the high-frequency specialist (the owner chose frontier for every role).
@@ -41,7 +47,7 @@ failover:
   - primary: {provider: openai, model: gpt-6-luna}
     fallback: {provider: anthropic, model: claude-haiku-5-5}
   - primary: {provider: openai, model: gpt-6.1-sol}
-    fallback: {provider: anthropic, model: claude-opus-5-5}
+    fallback: {provider: openrouter, model: z-ai/glm-5.3}
 
 # Request rates for the whole account, across every worker process. Each router takes its part
 # through process_share, so burst must be at least the number of processes. Real limits depend on
@@ -49,6 +55,7 @@ failover:
 rate_limits:
   anthropic: {requests_per_second: 2.0, burst: 8}
   openai: {requests_per_second: 2.0, burst: 8}
+  openrouter: {requests_per_second: 2.0, burst: 8}
 
 circuit_breaker:
   failure_threshold: 5 # consecutive failures before traffic shifts

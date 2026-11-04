@@ -20,6 +20,8 @@ from phalanx.llm.client import (
 from phalanx.llm.interface import Message, Provider, Usage
 
 DEFAULT_BASE_URL = "https://api.openai.com"
+# OpenRouter speaks the OpenAI Chat Completions API; this adapter reaches it by base_url.
+OPENROUTER_BASE_URL = "https://openrouter.ai/api"
 COMPLETIONS_PATH = "/v1/chat/completions"
 OUTPUT_SCHEMA_NAME = "structured_output"
 CONTENT_FILTER_CATEGORY = "content_filter"
@@ -61,6 +63,7 @@ class OpenAIAdapter:
         timeout: httpx.Timeout,
         deadline_s: float,
         base_url: str = DEFAULT_BASE_URL,
+        provider: Provider = Provider.OPENAI,
     ) -> None:
         self._client = client
         self._api_key = checked_api_key(api_key)
@@ -68,10 +71,11 @@ class OpenAIAdapter:
         self._timeout = timeout
         self._deadline_s = checked_deadline(deadline_s)
         self._url = f"{base_url}{COMPLETIONS_PATH}"
+        self._provider = provider
 
     @property
     def provider(self) -> Provider:
-        return Provider.OPENAI
+        return self._provider
 
     @property
     def model(self) -> str:

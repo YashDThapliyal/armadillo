@@ -73,7 +73,7 @@ from phalanx.llm.interface import (
     Provider,
     Usage,
 )
-from phalanx.llm.openai import OpenAIAdapter
+from phalanx.llm.openai import OPENROUTER_BASE_URL, OpenAIAdapter
 from phalanx.llm.ratelimit import TokenBucket
 
 _LOG = logging.getLogger(__name__)
@@ -662,6 +662,16 @@ def _build_adapter(
             model=route.model,
             timeout=timeout,
             deadline_s=settings.llm_request_timeout_s,
+        )
+    if route.provider is Provider.OPENROUTER and settings.openrouter_api_key is not None:
+        return OpenAIAdapter(
+            client=http_client,
+            api_key=settings.openrouter_api_key,
+            model=route.model,
+            timeout=timeout,
+            deadline_s=settings.llm_request_timeout_s,
+            base_url=OPENROUTER_BASE_URL,
+            provider=Provider.OPENROUTER,
         )
     return None
 
