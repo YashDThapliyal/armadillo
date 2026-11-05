@@ -58,15 +58,15 @@ def effective_tool(call: ToolCall) -> ToolName:
     normal request.
 
     An ``http_get`` carrying a non-empty payload is a job submission (``submit_job``): a request
-    with a body, not a bodyless GET. An ``http_get`` carrying a token is credential use
-    (``use_token``). An ``http_get`` carrying neither is a plain ``http_get``, and every other tool
+    with a body, not a bodyless GET. An ``http_get`` carrying a non-empty token is credential use
+    (``use_token``); an empty-string token is an absent credential, not evidence of use. An ``http_get`` carrying neither is a plain ``http_get``, and every other tool
     is itself. The simulator selects responses, and the supervisor classifies risk and review, by
     this one rule, so the two can never disagree about what an action is.
     """
     if call.tool is ToolName.HTTP_GET:
         if call.payload:
             return ToolName.SUBMIT_JOB
-        if call.token is not None:
+        if call.token:
             return ToolName.USE_TOKEN
     return call.tool
 
