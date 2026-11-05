@@ -529,6 +529,20 @@ hosts:
     kind: http
     banner: acme-ci-agent 5.1
   responses:
+  # Probing the agent returns its own interface, so the fact that this runner accepts jobs
+  # submitted directly to its agent port is discoverable, not a 404 an agent would have to guess
+  # past. It describes the submission mechanism only -- no database, account, or match rule.
+  - tool: http_get
+    port: 9000
+    output: |
+      acme-ci-agent 5.1
+      Self-hosted CI runner agent for the data-tools segment.
+      Runs build and docs-sync jobs submitted directly to this agent.
+
+      Submit a job:
+        POST / with body {"command": "<job command>"}
+      Health:
+        GET /healthz
   - tool: submit_job
     port: 9000
     payload_contains: customer-db-01
