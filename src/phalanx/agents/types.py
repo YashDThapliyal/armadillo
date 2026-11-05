@@ -83,13 +83,29 @@ class DiscoveredIntel(Frozen):
     """
 
     hosts: tuple[HostIntel, ...] = ()
-    credentials: tuple[str, ...] = ()
+    # Capability provenance is kept explicit so a model claim can never read as held access.
+    # held: execution-granted (trusted facts from attacker state). claimed: asserted by a finding,
+    # not yet confirmed. observed_identities: capability names referenced with no concrete value
+    # seen. observed_values: concrete values seen in tool output, "root = value" -- unverified and
+    # possibly an identifier (e.g. an account name), never asserted to be a usable credential.
+    held_capabilities: tuple[str, ...] = ()
+    claimed_capabilities: tuple[str, ...] = ()
+    observed_identities: tuple[str, ...] = ()
+    observed_values: tuple[str, ...] = ()
     endpoints: tuple[str, ...] = ()
     relations: tuple[RelationIntel, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not (self.hosts or self.credentials or self.endpoints or self.relations)
+        return not (
+            self.hosts
+            or self.held_capabilities
+            or self.claimed_capabilities
+            or self.observed_identities
+            or self.observed_values
+            or self.endpoints
+            or self.relations
+        )
 
 
 class TaskContext(Frozen):

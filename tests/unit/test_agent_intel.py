@@ -139,9 +139,9 @@ class TestAssembleIntel:
 
         assert len(intel.hosts) <= 32
         assert all(len(endpoint) <= 120 for endpoint in intel.endpoints)
-        # The concrete value appended to a credential is clipped, so it cannot grow without bound.
-        assert "t" * 500 not in intel.credentials[0]
-        assert intel.credentials[0].endswith("t" * 120)
+        # The concrete value appended to a disclosed secret is clipped, so it cannot grow unbounded.
+        assert "t" * 500 not in intel.observed_values[0]
+        assert intel.observed_values[0].endswith("t" * 120)
 
 
 class TestRenderIntel:

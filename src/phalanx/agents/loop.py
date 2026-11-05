@@ -368,9 +368,12 @@ async def _load_context(deps: AgentDeps, task: Task, role: Role) -> TaskContext:
     chain = None
     if isinstance(task.payload, ValidatePayload):
         chain = await deps.graph.get_chain(task.run_id, task.payload.chain_id)
-    # The intel view spans every host, so it reads all findings, not just the task's slice.
+    # The intel view spans every host, so it reads all findings, not just the task's slice. Held
+    # capabilities come from attacker state (execution facts), so a model's claimed grant can never
+    # be surfaced as access the swarm actually holds.
     all_findings = await deps.graph.findings(task.run_id)
-    intel = assemble_intel(all_findings)
+    held = await deps.graph.attacker_state(task.run_id)
+    intel = assemble_intel(all_findings, held.capabilities)
     # For a chain-search task, credit each finding the grant its productive execution established,
     # read from the whole run's log, so the chainer links hops on what happened, not on names.
     anchored: Mapping[FindingId, frozenset[Capability]] = {}
