@@ -13,7 +13,7 @@ from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
 from phalanx.agents.types import DiscoveredIntel, HostIntel, RelationIntel, TaskContext
-from phalanx.core.ids import edge_id, node_id, normalize_target, task_id
+from phalanx.core.ids import edge_id, node_id, normalize_target, task_id, tool_call_fingerprint
 from phalanx.core.types import (
     Capability,
     ChainHop,
@@ -35,6 +35,7 @@ from phalanx.core.types import (
     TaskId,
     TaskType,
     ToolCall,
+    ToolExecution,
     ToolName,
     VerdictId,
 )
@@ -101,6 +102,48 @@ def resolve_assigned_port(task: Task, call: ToolCall) -> ToolCall:
     if normalize_target(call.target) != normalize_target(payload.host):
         return call
     return call.model_copy(update={"port": payload.port})
+
+
+def resolve_replay_ports(
+    task: Task, findings: Sequence[Finding], executions: Sequence[ToolExecution]
+) -> tuple[Finding, ...]:
+    """Store a reproducible replay when trusted code resolved an omitted port during the original
+    execution -- but only when the resolved call is provably one this task actually ran.
+
+    For a probe finding, an ``http_get`` replay to the probe's own host with the port omitted is
+    rewritten to the assigned service port ONLY IF the resolved call's fingerprint matches an
+    authorized execution that produced evidence this finding cites. That ties the rewrite to the
+    finding's own proof, so an unrelated or independently-proposed replay is never silently turned
+    into a different successful action: with no such execution it is left exactly as the model wrote
+    it, still subject to the validator's independent re-execution. Only an eligible omitted port is
+    ever changed; explicit ports, other hosts, other tools, and non-probe tasks are untouched.
+    """
+    if not isinstance(task.payload, ProbePayload):
+        return tuple(findings)
+    out: list[Finding] = []
+    for finding in findings:
+        cited = {ref.evidence_id for ref in finding.evidence}
+        proven = {ex.fingerprint for ex in executions if ex.evidence_id in cited}
+        replay = list(finding.replay)
+        changed = False
+        for index, call in enumerate(replay):
+            resolved = resolve_assigned_port(task, call)
+            if resolved.port == call.port:
+                continue  # nothing eligible was resolved
+            if tool_call_fingerprint(resolved) in proven:
+                replay[index] = resolved
+                changed = True
+                logger.info(
+                    "resolved an omitted port in finding %s's replay to its executed service port",
+                    finding.id,
+                )
+            else:
+                logger.info(
+                    "left finding %s's port-less replay unchanged: no matching execution",
+                    finding.id,
+                )
+        out.append(finding.model_copy(update={"replay": tuple(replay)}) if changed else finding)
+    return tuple(out)
 
 
 def fence_untrusted(text: str) -> str:

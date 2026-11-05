@@ -46,7 +46,12 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from phalanx.agents.roles.common import assemble_intel, parse_subject, resolve_assigned_port
+from phalanx.agents.roles.common import (
+    assemble_intel,
+    parse_subject,
+    resolve_assigned_port,
+    resolve_replay_ports,
+)
 from phalanx.agents.types import (
     AgentStep,
     CommitContext,
@@ -723,6 +728,10 @@ async def _build_commit(
     lease, task = claimed.lease, claimed.task
     findings = _findings_from(drafts, task)
     executions = await deps.executions.for_attempt(task.id, lease.lease_version)
+    # Store a reproducible replay when the original action's omitted port was resolved: a port-less
+    # probe-host http_get is filled to the assigned port only when that resolved call provably ran
+    # and produced the finding's cited evidence. Validation stays independent -- it re-executes.
+    findings = resolve_replay_ports(task, findings, executions)
     granted = frozenset[Capability]().union(*(x.granted for x in executions))
     plan = role.build_commit(
         CommitContext(context=context, findings=findings, granted=granted, executions=executions)
