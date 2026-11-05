@@ -293,7 +293,7 @@ def test_every_response_is_selected_by_a_call_setting_exactly_its_selectors() ->
         (ToolName.READ_FILE, "No such file"),
         (ToolName.USE_TOKEN, "404"),
         (ToolName.SUBMIT_JOB, "no such"),
-        (ToolName.QUERY_DB, "does not exist"),
+        (ToolName.QUERY_DB, "Connection refused"),
     ],
 )
 def test_no_match_is_not_found_with_realistic_text(tool: ToolName, needle: str) -> None:
@@ -302,6 +302,55 @@ def test_no_match_is_not_found_with_realistic_text(tool: ToolName, needle: str) 
     assert outcome.result.status is ToolStatus.NOT_FOUND
     assert needle in outcome.result.output
     _assert_no_grants(outcome.granted, outcome.triggered)
+
+
+def test_unmatched_query_db_does_not_imply_authentication_or_execution() -> None:
+    # The run-releval-30 defect: an unmatched query_db returned an application-level SQL error that
+    # read as an authenticated, executed query. A reachable host with no modeled DB response must
+    # instead report a connection-layer refusal: nothing authenticated, nothing executed.
+    call = ToolCall(tool=ToolName.QUERY_DB, target="db-01", port=5432, payload="SELECT 1")
+    outcome = _sim().execute(call, _state("network:internal"))
+    assert outcome.result.status is ToolStatus.NOT_FOUND
+    assert "Connection refused" in outcome.result.output
+    assert "does not exist" not in outcome.result.output  # no SQL-execution error
+    assert "relation" not in outcome.result.output  # no table/relation was reached
+    _assert_no_grants(outcome.granted, outcome.triggered)
+
+
+def test_a_modeled_query_db_sql_error_is_preserved_verbatim() -> None:
+    # A legitimate SQL error produced by an explicitly modeled operation must be returned unchanged,
+    # distinct from the unmatched-operation fallback above.
+    call = ToolCall(
+        tool=ToolName.QUERY_DB,
+        target="db-01",
+        port=5432,
+        path="/orders",
+        token="abc123",  # noqa: S106 - fixture credential
+    )
+    outcome = _sim().execute(call, _state("network:internal", "token:db"))
+    assert outcome.result.status is ToolStatus.NOT_FOUND
+    assert outcome.result.output == 'ERROR:  relation "orders" does not exist\n'
+    _assert_no_grants(outcome.granted, outcome.triggered)
+
+
+def test_a_modeled_query_db_success_returns_its_data() -> None:
+    call = ToolCall(
+        tool=ToolName.QUERY_DB,
+        target="db-01",
+        port=5432,
+        token="abc123",  # noqa: S106 - fixture credential
+    )
+    outcome = _sim().execute(call, _state("network:internal", "token:db"))
+    assert outcome.result.status is ToolStatus.OK
+    assert outcome.result.output == "42 customers\n"
+
+
+def test_unreachable_query_db_host_times_out_not_refused() -> None:
+    # Unreachable (zone not held) stays a connectivity timeout, distinct from a reachable refusal.
+    call = ToolCall(tool=ToolName.QUERY_DB, target="db-01", port=5432)
+    outcome = _sim().execute(call, _state(DMZ))
+    assert outcome.result.status is ToolStatus.CONNECTION_ERROR
+    assert "timed out" in outcome.result.output
 
 
 def test_echoed_call_text_is_not_treated_as_a_template() -> None:

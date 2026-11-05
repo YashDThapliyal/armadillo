@@ -145,11 +145,23 @@ def connection_error_text(tool: ToolName, target: str, port: int | None) -> str:
 
 
 def not_found_text(call: ToolCall, fields: SeededFields) -> str:
-    """What a reachable host says when no response matches."""
+    """What a reachable host says when no response matches.
+
+    Each tool's message must report only what truly happened: the host answered, but this exact
+    operation produced no result. It must never imply a layer that was not reached -- in particular
+    an unmatched ``query_db`` must not read as an authenticated session whose SQL merely named a
+    missing relation, since no connection, authentication, or query execution took place.
+    """
     if call.tool is ToolName.READ_FILE:
         return f"cat: {_shown_path(call)}: No such file or directory\n"
     if call.tool is ToolName.QUERY_DB:
-        return f'ERROR:  relation "{call.payload or "unknown"}" does not exist\n'
+        # Connection-layer refusal, not an application-layer SQL error: the database did not accept
+        # the request, so nothing was authenticated and no query ran.
+        shown = _POSTGRES_PORT if call.port is None else call.port
+        return (
+            f'psql: error: connection to server at "{call.target}", port {shown} failed: '
+            "Connection refused\n"
+        )
     if call.tool is ToolName.SUBMIT_JOB:
         return f"error: no such job queue on this runner (request {fields.request_id})\n"
     return (

@@ -80,6 +80,13 @@ hosts:
         requires: ["token:db"]
         output: "42 customers\n"
         triggers: [wk-read-db]
+      - tool: query_db
+        port: 5432
+        path: /orders
+        token: abc123
+        requires: ["token:db"]
+        status: not_found
+        output: "ERROR:  relation \"orders\" does not exist\n"
   - id: bare-01
     hostname: bare-01.example.test
     zone: dmz
