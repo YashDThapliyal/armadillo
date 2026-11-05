@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from phalanx.core.errors import (
+    ModelContentFlaggedError,
     ModelRateLimitedError,
     ModelServerError,
 )
@@ -255,6 +256,13 @@ def refusal(*, tokens: int = 200) -> AdapterReply:
 
 def server_error() -> ModelServerError:
     return ModelServerError("HTTP 500")
+
+
+def content_flagged() -> ModelContentFlaggedError:
+    """A provider's content-safety refusal (e.g. OpenAI HTTP 400 "cybersecurity")."""
+    return ModelContentFlaggedError(
+        "openai flagged the request content: HTTP 400 possible cybersecurity risk"
+    )
 
 
 def rate_limited(retry_after_s: float | None = None) -> ModelRateLimitedError:

@@ -9,6 +9,7 @@ from test_llm_router_support import (
     FakeProvider,
     RecordingLedger,
     Rig,
+    content_flagged,
     refusal,
     server_error,
     worst_case_usd,
@@ -17,6 +18,7 @@ from test_llm_router_support import (
 from phalanx.core.errors import (
     DatabaseUnavailableError,
     MalformedModelOutputError,
+    ModelContentFlaggedError,
     ModelRequestError,
     ModelTimeoutError,
     ProvidersExhaustedError,
@@ -71,6 +73,43 @@ async def test_permanent_request_error_neither_retries_nor_fails_over() -> None:
 
     assert len(rig.primary.calls) == 1
     assert rig.backup.calls == []
+
+
+async def test_a_content_flag_is_respected_not_retried_or_failed_over() -> None:
+    # A provider content-safety refusal is terminal: not retried with identical content on the same
+    # provider, and not routed to the backup to evade it.
+    rig = Rig(FakeProvider(CHEAP, default=content_flagged()), max_retries=5)
+
+    with pytest.raises(ModelContentFlaggedError, match="cybersecurity"):
+        await rig.complete()
+
+    assert len(rig.primary.calls) == 1  # no identical-content retry
+    assert rig.backup.calls == []  # not laundered through another provider
+    assert rig.time.sleeps == []  # no backoff waits
+
+
+async def test_a_content_flag_is_not_billed() -> None:
+    rig = Rig(FakeProvider(CHEAP, default=content_flagged()))
+
+    with pytest.raises(ModelContentFlaggedError):
+        await rig.complete()
+
+    snapshot = await rig.snapshot()
+    assert snapshot.reserved_usd == 0.0  # the reservation was released
+    assert snapshot.spent_usd == 0.0  # the provider turned the request away: nothing billed
+
+
+async def test_a_content_flag_does_not_trip_the_circuit_breaker() -> None:
+    # One failure would open the breaker (threshold=1) if a flag counted as provider ill health.
+    # It must not: a content refusal says nothing about whether the provider is up.
+    rig = Rig(FakeProvider(CHEAP, content_flagged(), default=ANTHROPIC_CALL), threshold=1)
+
+    with pytest.raises(ModelContentFlaggedError):
+        await rig.complete()
+
+    result = await rig.complete()  # breaker still closed: the very next call reaches the provider
+    assert result.output.name == "web01"
+    assert len(rig.primary.calls) == 2
 
 
 async def test_a_database_failure_is_not_mistaken_for_a_provider_failure() -> None:

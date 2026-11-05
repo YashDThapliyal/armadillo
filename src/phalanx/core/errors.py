@@ -73,12 +73,13 @@ class ModelServerError(TransientError):
     """A model provider returned a 5xx response or dropped the connection."""
 
 
-class ModelContentFlaggedError(TransientError):
-    """A provider's content moderation flagged the request (e.g. OpenAI HTTP 400 "cybersecurity").
+class ModelContentFlaggedError(PermanentError):
+    """A provider's content moderation refused the request (e.g. OpenAI HTTP 400 "cybersecurity").
 
-    Transient on purpose: the moderation is probabilistic, so the identical request usually passes
-    on a retry or on another provider. It is distinct from ``ModelRequestError``, which is a genuine
-    bad request that will never succeed as written.
+    A respected refusal, not a transient fault: the router does not retry it with identical content
+    nor route it to another provider to evade the refusal. It is distinct from ``ModelRequestError``
+    (a malformed request) and from ``ModelRefusedError`` (the model's own in-band refusal); this one
+    is the provider's moderation turning the request away before the model answers.
     """
 
 

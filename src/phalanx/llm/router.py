@@ -79,15 +79,14 @@ from phalanx.llm.ratelimit import TokenBucket
 _LOG = logging.getLogger(__name__)
 
 # What a retry or a failover can fix. Database errors are not here: another provider cannot help.
+# A content-safety flag is not here either: it is a respected refusal, so retrying it with identical
+# content or routing it to another provider would only try to evade the refusal (see ``complete``).
 _PROVIDER_FAILURES = (
     ModelTimeoutError,
     ModelRateLimitedError,
     ModelServerError,
-    ModelContentFlaggedError,
 )
-_ProviderFailure = (
-    ModelTimeoutError | ModelRateLimitedError | ModelServerError | ModelContentFlaggedError
-)
+_ProviderFailure = ModelTimeoutError | ModelRateLimitedError | ModelServerError
 # The provider definitely turned these away, so they were not billed. A 5xx is not on this list: it
 # can arrive after the work was done, so it stays charged like any other unknown outcome.
 _NOT_BILLED = (ModelRateLimitedError, ModelRequestError, ModelContentFlaggedError)
@@ -358,10 +357,7 @@ class _MeteredAdapter:
 
     def _retry_delay(
         self,
-        exc: ModelTimeoutError
-        | ModelRateLimitedError
-        | ModelServerError
-        | ModelContentFlaggedError,
+        exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError,
         attempt: int,
     ) -> float | None:
         """How long to wait before retrying, or ``None`` to leave this provider."""
@@ -377,10 +373,7 @@ class _MeteredAdapter:
     def _report_failure(
         self,
         permit: Permit,
-        exc: ModelTimeoutError
-        | ModelRateLimitedError
-        | ModelServerError
-        | ModelContentFlaggedError,
+        exc: ModelTimeoutError | ModelRateLimitedError | ModelServerError,
     ) -> None:
         self._breaker.failed(permit)
         retry_after = exc.retry_after_s if isinstance(exc, ModelRateLimitedError) else None
@@ -604,6 +597,12 @@ class RoutedModelClient:
         for route in self._routes[request.role]:
             try:
                 response = await self._client(route, request, tally).complete(request, schema)
+            except ModelContentFlaggedError as exc:
+                # A respected refusal: do not fail over to another provider to evade it.
+                _LOG.warning(
+                    "%s refused content for %s: %s", route.provider, request.role.value, exc
+                )
+                raise
             except (*_PROVIDER_FAILURES, _ProviderSkippedError) as exc:
                 _LOG.warning("%s failed for %s: %s", route.provider, request.role.value, exc)
                 last_failure = exc
