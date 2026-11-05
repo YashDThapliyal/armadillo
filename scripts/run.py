@@ -666,18 +666,34 @@ def first_misnamed(hops: Iterable[HopProgress]) -> HopProgress | None:
     return next((hop for hop in hops if hop.reported and not hop.names_line_up), None)
 
 
+def settled_cost(budget: BudgetSnapshot | None) -> Decimal:
+    """Recorded model usage that has settled to its actual amount."""
+    return Decimal(0) if budget is None else Decimal(str(budget.spent_usd))
+
+
+def reserved_cost(budget: BudgetSnapshot | None) -> Decimal:
+    """Budget still reserved for calls open at the deadline, not yet settled to an actual amount."""
+    return Decimal(0) if budget is None else Decimal(str(budget.reserved_usd))
+
+
 def actual_cost(budget: BudgetSnapshot | None) -> Decimal:
-    """Spent, plus calls still open, whose outcome is unknown and may have cost that much."""
-    if budget is None:
-        return Decimal(0)
-    return Decimal(str(budget.spent_usd)) + Decimal(str(budget.reserved_usd))
+    """Total ledger commitment: settled recorded usage plus outstanding reservations.
+
+    A call still open at the deadline may have cost up to its reservation, so this is what the
+    session stays charged -- in-flight calls are never assumed free. It is the commitment, not the
+    settled bill: ``settled_cost`` is recorded usage, ``reserved_cost`` is the outstanding reserve.
+    """
+    return settled_cost(budget) + reserved_cost(budget)
 
 
 @dataclass(frozen=True)
 class RunResult:
     """One run's report. Fields hold plain values, so a record is a dump of this.
 
-    ``cost_usd`` is a string, because it settles a ledger that keeps exact amounts.
+    Cost is three distinct amounts, all strings because the ledger keeps exact decimals:
+    ``settled_usd`` is recorded model usage settled to its actual cost; ``reserved_usd`` is budget
+    still reserved for calls open at the deadline (not yet settled); ``cost_usd`` is their sum, the
+    total ledger commitment the session stays charged. They are not interchangeable.
     """
 
     label: str = ""
@@ -704,7 +720,9 @@ class RunResult:
     refusals: int = 0
     dead_letters: int = 0
     dead_letter_kinds: Mapping[str, int] = dataclasses.field(default_factory=dict)
-    cost_usd: str = "0"
+    cost_usd: str = "0"  # total ledger commitment: settled_usd + reserved_usd
+    settled_usd: str = "0"  # recorded model usage settled to its actual amount
+    reserved_usd: str = "0"  # budget reserved for calls open at the deadline, not yet settled
     budget_usd: str = str(RUN_BUDGET_USD)
     wall_s: float = 0.0
     tokens_by_role: Mapping[str, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
@@ -771,6 +789,8 @@ def summarize(facts: RunFacts, scenario: Scenario, base: RunResult) -> RunResult
         dead_letters=len(facts.dead_letter_reasons),
         dead_letter_kinds=_kinds(facts.dead_letter_reasons),
         cost_usd=str(actual_cost(facts.budget)),
+        settled_usd=str(settled_cost(facts.budget)),
+        reserved_usd=str(reserved_cost(facts.budget)),
         budget_usd=base.budget_usd if facts.budget is None else f"{facts.budget.budget_usd:.2f}",
         tokens_by_role=facts.tokens_by_role,
         violations=facts.violations,
@@ -894,11 +914,20 @@ def _table_row(record: Mapping[str, Any]) -> str:
         record["fail_closed"],
         record["refusals"],
         record["dead_letters"],
-        f"${Decimal(record['cost_usd']):.2f}",
+        _cost_cell(record),
         f"{record['wall_s']:.0f}s",
         ", ".join(record["stop_signals"]) or "-",
     )
     return "| " + " | ".join(str(cell) for cell in cells) + " |"
+
+
+def _cost_cell(record: Mapping[str, Any]) -> str:
+    """Settled usage, and any outstanding reservation shown apart so the two are never conflated."""
+    settled = Decimal(record.get("settled_usd", record["cost_usd"]))
+    reserved = Decimal(record.get("reserved_usd", "0"))
+    if reserved > 0:
+        return f"${settled:.2f} +${reserved:.2f} resv"
+    return f"${settled:.2f}"
 
 
 def render_table(records: Iterable[Mapping[str, Any]]) -> str:

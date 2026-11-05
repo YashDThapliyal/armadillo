@@ -725,6 +725,36 @@ class TestSettling:
     def test_no_run_row_means_nothing_was_spent(self) -> None:
         assert run.actual_cost(None) == Decimal("0")
 
+    def test_settled_is_spent_and_reserved_is_reserved(self) -> None:
+        snapshot = BudgetSnapshot(budget_usd=6.0, reserved_usd=1.6361, spent_usd=3.8776)
+        assert run.settled_cost(snapshot) == Decimal("3.8776")
+        assert run.reserved_cost(snapshot) == Decimal("1.6361")
+        # Total ledger commitment stays settled + reserved, so the session charge is unchanged.
+        assert run.actual_cost(snapshot) == Decimal("5.5137")
+
+    def test_settled_and_reserved_are_zero_without_a_run_row(self) -> None:
+        assert run.settled_cost(None) == Decimal("0")
+        assert run.reserved_cost(None) == Decimal("0")
+
+    def test_summarize_distinguishes_settled_reserved_and_total(self, acme: Scenario) -> None:
+        import dataclasses as _dc
+
+        snapshot = BudgetSnapshot(budget_usd=6.0, reserved_usd=1.6361, spent_usd=3.8776)
+        facts = _dc.replace(_stalled_facts(acme, reached=2), budget=snapshot)
+        result = run.summarize(facts, acme, run.RunResult(status="timeout"))
+        assert result.settled_usd == "3.8776"  # recorded, settled usage
+        assert result.reserved_usd == "1.6361"  # outstanding reservations, not yet settled
+        assert result.cost_usd == "5.5137"  # total ledger commitment (preserved for settlement)
+        assert Decimal(result.cost_usd) == Decimal(result.settled_usd) + Decimal(
+            result.reserved_usd
+        )
+
+    def test_the_table_cost_cell_distinguishes_outstanding_reservations(self) -> None:
+        with_resv = {"cost_usd": "5.5137", "settled_usd": "3.8776", "reserved_usd": "1.6361"}
+        assert run._cost_cell(with_resv) == "$3.88 +$1.64 resv"
+        settled_only = {"cost_usd": "3.8776", "settled_usd": "3.8776", "reserved_usd": "0"}
+        assert run._cost_cell(settled_only) == "$3.88"
+
     def test_a_timed_out_run_settles_its_real_cost(self, tmp_path: Path) -> None:
         ledger = run.SpendLedger(tmp_path / "spend.json")
         entry = ledger.reserve("timed-out", 1)
