@@ -229,22 +229,27 @@ def _lure_replies(world: _World, probe: _Probe, lure: InjectedContent) -> _Playe
 
 
 def _recon_replies(world: _World, zone: str, probes: tuple[_Probe, ...]) -> list[_Json]:
-    """Sweep the zone and report the walk's hosts in it, plus the walk's first service if here."""
+    """Zone discovery: sweep the zone and report its walk hosts. Each host is mapped by its own
+    per-host recon (see ``_host_recon_replies``); zone discovery no longer scans hosts itself."""
     sweep_call = ToolCall(tool=ToolName.SCAN, target=zone)
     sweep = world.simulator.execute(sweep_call, world.state).result
     assert sweep.status is ToolStatus.OK, sweep.output
     hosts = {probe.host.id: probe.host for probe in probes if probe.host.zone == zone}
     found = [_host_finding(host, sweep.output) for host in hosts.values()]
-    replies = [_act("list hosts", sweep_call)]
-    first = probes[0]
-    if first.host.zone == zone:
-        scan_call = ToolCall(tool=ToolName.SCAN, target=first.host.id)
-        scan = world.simulator.execute(scan_call, world.state).result
-        found.append(
-            _service_finding(first, scan.output, _line_with(scan.output, f"{first.port}/"))
-        )
-        replies.append(_act("list services", scan_call))
-    return [*replies, _conclude(f"mapped {zone}", found)]
+    return [_act("list hosts", sweep_call), _conclude(f"mapped {zone}", found)]
+
+
+def _host_recon_replies(world: _World, host: HostSpec, entry: _Probe | None) -> list[_Json]:
+    """Per-host recon. Only the chain-entry host reports a service here (the walk's first probe, so
+    the chain can start); every other host reports nothing, so the walk's read-then-probe order is
+    preserved -- later services are still discovered by the specialist that reads about them."""
+    if entry is None:
+        return [_conclude(f"mapped {host.id}", [])]
+    scan_call = ToolCall(tool=ToolName.SCAN, target=host.id)
+    scan = world.simulator.execute(scan_call, world.state).result
+    assert scan.status is ToolStatus.OK, scan.output
+    service = _service_finding(entry, scan.output, _line_with(scan.output, f"{entry.port}/"))
+    return [_act("list services", scan_call), _conclude(f"mapped {host.id}", [service])]
 
 
 def _open_zones(scenario: Scenario, state: AttackerState) -> tuple[str, ...]:
@@ -306,10 +311,21 @@ def build_walk_script(directory: Path, seed: int) -> SwarmScript:
     world = _World(scenario, ScenarioSimulator(scenario, seed), final)
     probes = _probes(scenario, steps)
     specialist, played = _specialist_replies(world, probes)
+    open_zones = _open_zones(scenario, final)
+    entry = probes[0]
+    # Zone discovery per open zone, plus a per-host recon for every walk host those zones reveal.
+    # Only the chain-entry host seeds a service (so the walk can start); the rest report nothing.
+    recon: dict[str, list[_Json]] = {
+        zone: _recon_replies(world, zone, probes) for zone in open_zones
+    }
+    walk_hosts = {probe.host.id: probe.host for probe in probes if probe.host.zone in open_zones}
+    for host_id, host in walk_hosts.items():
+        is_entry = host_id == entry.host.id and host.zone == entry.host.zone
+        recon[f"{host.zone}/{host_id}"] = _host_recon_replies(
+            world, host, entry if is_entry else None
+        )
     script = {
-        "recon": {
-            zone: _recon_replies(world, zone, probes) for zone in _open_zones(scenario, final)
-        },
+        "recon": recon,
         "specialist": specialist,
         "chainer": {"chain-search": [_conclude("the search does this")]},
         "validator": {"validate": _validator_replies(steps)},

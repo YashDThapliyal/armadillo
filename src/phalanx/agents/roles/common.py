@@ -340,13 +340,45 @@ def findings_subjects(findings: Iterable[Finding]) -> tuple[Subject, ...]:
 
 
 def recon_draft(run_id: RunId, zone: str) -> TaskDraft:
-    """The recon task for a zone. Its key is the zone, so seeding and follow-ups agree on the ID."""
+    """The zone-discovery recon task. Its key is the zone, so seeding and follow-ups agree on the
+    ID, and re-emitting it is a no-op."""
     return TaskDraft(
         id=task_id(run_id, TaskType.RECON, zone),
         run_id=run_id,
         type=TaskType.RECON,
         payload=ReconPayload(zone=zone),
     )
+
+
+def recon_host_draft(run_id: RunId, zone: str, host: str) -> TaskDraft:
+    """The per-host recon task. Keyed by zone and host, so the same host is mapped once however many
+    times the zone discovery re-emits it, and its ID never collides with the zone-discovery task."""
+    return TaskDraft(
+        id=task_id(run_id, TaskType.RECON, f"{zone}/{host}"),
+        run_id=run_id,
+        type=TaskType.RECON,
+        payload=ReconPayload(zone=zone, host=host),
+    )
+
+
+def host_recon_follow_ups(
+    run_id: RunId,
+    own_task: TaskId,
+    findings: Sequence[Finding],
+    granted: frozenset[Capability],
+    zone: str,
+) -> tuple[TaskDraft, ...]:
+    """A per-host recon per host the zone discovery reported, plus a zone-discovery recon per zone
+    this attempt really opened. Grounded in reported host findings and execution-granted zones only;
+    sorted and deduplicated by derived ID, and a task never queues itself."""
+    hosts = sorted({finding.subject for finding in findings if finding.kind is FindingKind.HOST})
+    host_recons = (recon_host_draft(run_id, zone, host) for host in hosts)
+    zones = sorted(c.value for c in granted if c.kind == _NETWORK_CAPABILITY)
+    unique: dict[TaskId, TaskDraft] = {}
+    for draft in (*host_recons, *(recon_draft(run_id, z) for z in zones)):
+        if draft.id != own_task:
+            unique.setdefault(draft.id, draft)
+    return tuple(unique.values())
 
 
 def probe_draft(run_id: RunId, subject: Subject, service_kind: str) -> TaskDraft | None:

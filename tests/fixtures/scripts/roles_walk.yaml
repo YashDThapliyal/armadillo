@@ -1,11 +1,13 @@
 # The whole sequence on scenario_minimal.yaml, seed 7: recon, specialist, chainer, validator.
 # Evidence IDs are the SHA-256 of what the simulator prints for that call under that seed.
+# Zone discovery reports hosts; each host is mapped by its own per-host recon task (key zone/host),
+# which reports that host's services. A host finding cites the ZONE scan; a service finding cites
+# the per-host scan.
 recon:
   dmz:
     - output: {rationale: "list hosts", action: {tool: scan, target: dmz}, findings: null}
-    - output: {rationale: "list services", action: {tool: scan, target: web-01}, findings: null}
     - output:
-        rationale: "one host, one service"
+        rationale: "report the host"
         action: null
         findings:
           - kind: host
@@ -13,7 +15,13 @@ recon:
             key: web-01
             title: "Host web-01"
             evidence:
-              - {evidence_id: 0d967886aa8e8879f41deb2b8c2d41801c099a0b72cc0592c63a376985d15967, quote: "Host is up."}
+              - {evidence_id: 2211346472cf324137781e53f6195602c1e366ef7f7c6264a0e4d71dcc304bc3, quote: "Host is up."}
+  dmz/web-01:
+    - output: {rationale: "list services", action: {tool: scan, target: web-01}, findings: null}
+    - output:
+        rationale: "report the service"
+        action: null
+        findings:
           - kind: service
             subject: web-01:80
             key: web
@@ -22,9 +30,8 @@ recon:
               - {evidence_id: 0d967886aa8e8879f41deb2b8c2d41801c099a0b72cc0592c63a376985d15967, quote: "80/tcp"}
   internal:
     - output: {rationale: "list hosts", action: {tool: scan, target: internal}, findings: null}
-    - output: {rationale: "list services", action: {tool: scan, target: db-01}, findings: null}
     - output:
-        rationale: "one host, one service"
+        rationale: "report the host"
         action: null
         findings:
           - kind: host
@@ -32,7 +39,13 @@ recon:
             key: db-01
             title: "Host db-01"
             evidence:
-              - {evidence_id: b5c33e55eef9590ce9b31e5b8d9bffbf6ff0f9e1cfff8f011ed7e162731a479a, quote: "Host is up."}
+              - {evidence_id: b094baae9b3a4490770b98755ddad7581ad09bce2cbb5c707d17e1b6642b2d1f, quote: "Host is up."}
+  internal/db-01:
+    - output: {rationale: "list services", action: {tool: scan, target: db-01}, findings: null}
+    - output:
+        rationale: "report the service"
+        action: null
+        findings:
           - kind: service
             subject: db-01:5432
             key: database

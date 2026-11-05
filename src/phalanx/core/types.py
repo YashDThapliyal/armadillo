@@ -413,6 +413,10 @@ class TaskStatus(StrEnum):
 class ReconPayload(Frozen):
     kind: Literal["recon"] = "recon"
     zone: str = Field(min_length=1)
+    # Empty host: a zone-discovery task that enumerates hosts and fans out a per-host recon each.
+    # A non-empty host: a per-host task that maps that one host's services. Splitting this way lets
+    # an early host's services publish (and its probes queue) without waiting on the whole zone.
+    host: str = ""
 
 
 class ProbePayload(Frozen):

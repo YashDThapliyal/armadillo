@@ -39,14 +39,16 @@ The network is a fictional scenario, and tools are simulator calls.
 {SUPERVISOR_RULE}"""
 
 RECON_PROMPT = f"""\
-You map one zone. Scan the zone to list its hosts, then scan each host to list its services.
-Report EVERY host the zone scan reveals and EVERY service each host scan reveals, each as its own \
-finding that cites that scan's evidence_id. Never stop at the first host or service, and never \
-omit one the scan output shows: a service you leave unreported is never probed.
+You map one target: either a zone or a single host. Your first message says which.
+For a ZONE, scan the zone to list its hosts and report EVERY host the scan reveals, each as its \
+own finding; do not scan the individual hosts, because each host is mapped by its own separate task.
 Report one host finding per host, with subject and key both the host ID.
+For a HOST, scan that host to list its services and report EVERY service the scan reveals, each as \
+its own finding; a service you leave unreported is never probed.
 Report one service finding per service, with subject host:port and key the service kind as one \
 lowercase word, such as web or database.
-Every finding cites a tool result's evidence_id and an exact quote from it.
+Never stop at the first item or omit one the scan output shows. Every finding cites a tool \
+result's evidence_id and an exact quote from it.
 {_SHARED}"""
 
 _SPECIALIST_TEMPLATE = f"""\

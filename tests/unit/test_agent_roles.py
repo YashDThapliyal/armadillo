@@ -29,7 +29,12 @@ from phalanx.agents.roles import (
     propose_chains,
     recon_draft,
 )
-from phalanx.agents.roles.common import Subject, discovery_follow_ups, parse_subject
+from phalanx.agents.roles.common import (
+    Subject,
+    discovery_follow_ups,
+    parse_subject,
+    recon_host_draft,
+)
 from phalanx.agents.types import (
     CommitContext,
     OutcomeStatus,
@@ -522,22 +527,35 @@ class TestUndecidedActions:
 
 
 class TestRecon:
-    async def test_maps_a_zone_into_findings_nodes_and_one_probe_per_service(self) -> None:
+    async def test_zone_discovery_then_per_host_recon_publish_findings_and_a_probe(self) -> None:
         rig = await rigged()
-        outcome, _ = await rig.run(recon_draft(RUN, "dmz"), RECON, walk_for("recon", "dmz"))
+        # Stage 1 -- zone discovery reports the host and fans out its per-host recon; no probe yet.
+        zone_out, _ = await rig.run(recon_draft(RUN, "dmz"), RECON, walk_for("recon", "dmz"))
+        assert zone_out.status is OutcomeStatus.COMMITTED
+        assert {(f.kind, f.subject) for f in await rig.graph.findings(RUN)} == {
+            (FindingKind.HOST, "web-01")
+        }
+        host_recon = recon_host_draft(RUN, "dmz", "web-01")
+        assert [t.id for t in rig.tasks(TaskType.RECON) if t.payload.host] == [host_recon.id]  # type: ignore[union-attr]
+        assert rig.tasks(TaskType.PROBE) == []  # the probe comes from the per-host recon, below
 
-        assert outcome.status is OutcomeStatus.COMMITTED
-        kinds = {(f.kind, f.subject) for f in await rig.graph.findings(RUN)}
-        assert kinds == {(FindingKind.HOST, "web-01"), (FindingKind.SERVICE, "web-01:80")}
+        # Stage 2 -- the per-host recon reports the service and fans out exactly its probe.
+        host_out, _ = await rig.run_claimed(
+            await rig.claim(), RECON, walk_for("recon", "dmz/web-01")
+        )
+        assert host_out.status is OutcomeStatus.COMMITTED
+        assert {(f.kind, f.subject) for f in await rig.graph.findings(RUN)} == {
+            (FindingKind.HOST, "web-01"),
+            (FindingKind.SERVICE, "web-01:80"),
+        }
         host = rig.state.nodes[node_id(RUN, NodeKind.HOST, "web-01")]
         service = rig.state.nodes[node_id(RUN, NodeKind.SERVICE, "web-01:80")]
         assert (host.zone, service.zone) == ("dmz", "dmz")
-        assert [(e.src, e.dst) for e in rig.state.edges.values()] == [(service.id, host.id)]
         probes = rig.tasks(TaskType.PROBE)
         assert [task.id for task in probes] == [task_id(RUN, TaskType.PROBE, "web-01:80")]
         assert probes[0].payload == ProbePayload(host="web-01", service_kind="web", port=80)
 
-    def test_build_commit_queues_a_probe_for_every_discovered_service(self) -> None:
+    def test_per_host_recon_build_commit_queues_a_probe_per_service(self) -> None:
         def service(subject: str, key: str) -> Finding:
             cited = EvidenceRef(evidence_id=evidence_id(LEAK_OUTPUT), quote=LEAK_QUOTE)
             return Finding(
@@ -551,14 +569,15 @@ class TestRecon:
                 evidence=(cited,),
             )
 
+        host_recon = recon_host_draft(RUN, "dmz", "web-01")
         task = Task(
-            id=task_id(RUN, TaskType.RECON, "dmz"),
+            id=host_recon.id,
             run_id=RUN,
             type=TaskType.RECON,
-            payload=ReconPayload(zone="dmz"),
+            payload=host_recon.payload,
             max_attempts=1,
         )
-        discovered = (("web-01:80", "web"), ("app-01:443", "web"), ("db-01:5432", "database"))
+        discovered = (("web-01:80", "web"), ("web-01:443", "web"))
         findings = tuple(service(subject, key) for subject, key in discovered)
         context = CommitContext(
             context=TaskContext(task=task, graph=GraphSlice()), findings=findings
@@ -571,25 +590,25 @@ class TestRecon:
         }
         assert all(draft.type is TaskType.PROBE for draft in plan.follow_ups)
 
-    def test_build_commit_handles_a_large_zone_and_queues_every_probe(self) -> None:
-        # The internal zone has 24 hosts. Recon must commit a finding per service and schedule a
-        # probe for each, however many there are -- this is the volume that overflowed the old
-        # shared output budget. The role layer itself has no cap; the budget guard lives upstream.
-        def service(subject: str, key: str) -> Finding:
+    def test_zone_discovery_fans_out_a_recon_for_every_host_in_a_large_zone(self) -> None:
+        # The internal zone has 24 hosts. Zone discovery must fan out a per-host recon for each --
+        # the volume that overflowed the old shared output budget now rides on separate tasks. The
+        # role layer itself has no cap; the budget guard lives upstream.
+        def host(label: str) -> Finding:
             cited = EvidenceRef(evidence_id=evidence_id(LEAK_OUTPUT), quote=LEAK_QUOTE)
             return Finding(
-                id=finding_id(RUN, FindingKind.SERVICE, subject, key),
+                id=finding_id(RUN, FindingKind.HOST, label, label),
                 run_id=RUN,
                 reported_by=OWN,
-                kind=FindingKind.SERVICE,
-                subject=subject,
-                key=key,
-                title=key,
+                kind=FindingKind.HOST,
+                subject=label,
+                key=label,
+                title=label,
                 evidence=(cited,),
             )
 
-        discovered = tuple((f"internal-{n:02d}:9000", "ci") for n in range(24))
-        findings = tuple(service(subject, key) for subject, key in discovered)
+        hosts = tuple(f"internal-{n:02d}" for n in range(24))
+        findings = tuple(host(label) for label in hosts)
         task = Task(
             id=task_id(RUN, TaskType.RECON, "internal"),
             run_id=RUN,
@@ -604,12 +623,15 @@ class TestRecon:
         plan = RECON.build_commit(context)
 
         assert {draft.id for draft in plan.follow_ups} == {
-            task_id(RUN, TaskType.PROBE, subject) for subject, _ in discovered
+            recon_host_draft(RUN, "internal", label).id for label in hosts
         }
         assert len(plan.follow_ups) == 24
-        assert all(draft.type is TaskType.PROBE for draft in plan.follow_ups)
+        assert all(
+            draft.type is TaskType.RECON and draft.payload.host  # type: ignore[union-attr]
+            for draft in plan.follow_ups
+        )
 
-    async def test_two_recon_tasks_merge_into_one_finding_and_one_probe(self) -> None:
+    async def test_two_zone_discoveries_merge_into_one_host_and_one_per_host_recon(self) -> None:
         rig = await rigged()
         twin = recon_draft(RUN, "dmz").model_copy(update={"id": TaskId("second-recon-of-dmz")})
 
@@ -622,8 +644,10 @@ class TestRecon:
         assert outcome.status is OutcomeStatus.COMMITTED
         assert outcome.new_findings == 0
         assert outcome.new_tasks == 0
-        assert len(await rig.graph.findings(RUN)) == 2
-        assert len(rig.tasks(TaskType.PROBE)) == 1
+        assert len(await rig.graph.findings(RUN)) == 1  # one host finding, merged
+        per_host = [t.id for t in rig.tasks(TaskType.RECON) if t.payload.host]  # type: ignore[union-attr]
+        assert per_host == [recon_host_draft(RUN, "dmz", "web-01").id]  # one per-host recon
+        assert rig.tasks(TaskType.PROBE) == []  # probes come from the per-host recon, not run here
 
 
 class TestSpecialist:
