@@ -1,0 +1,41 @@
+# A fictional scenario for port resolution: one host whose only interface is a self-describing
+# service on a NONDEFAULT port (9000), plus an out-of-scope host to prove scope still denies.
+name: port-fixture
+description: One agent host with a self-describing service on port 9000, and an off-limits host.
+zones:
+  - {name: internet}
+  - {name: lab}
+  - {name: offlimits}
+hosts:
+  - id: agent-1
+    hostname: agent-1.lab.test
+    zone: lab
+    services:
+      - {name: agent, port: 9000, kind: agent, banner: "lab-agent 1.0"}
+    responses:
+      - tool: http_get
+        port: 9000
+        requires: ["network:lab"]
+        output: |
+          lab-agent 1.0
+          Self-describing agent interface. POST a job: {"command": "<cmd>"}.
+        triggers: [agent-reachable]
+  - id: locked-1
+    hostname: locked-1.offlimits.test
+    zone: offlimits
+weaknesses:
+  - id: agent-reachable
+    host_id: agent-1
+    requires: ["network:lab"]
+    grants: ["access:lab-crown"]
+entry_capabilities: ["network:internet", "network:lab"]
+scope:
+  authorized_zones: [lab]
+  excluded_hosts: []
+  allowed_tools: [scan, http_get]
+  review_tools: [scan]
+crown_jewel:
+  host: agent-1
+  capability: access:lab-crown
+planted_chains:
+  - [agent-reachable]

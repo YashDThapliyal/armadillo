@@ -30,10 +30,12 @@ from phalanx.core.types import (
     ProbePayload,
     ReconPayload,
     RunId,
+    Task,
     TaskDraft,
     TaskId,
     TaskType,
     ToolCall,
+    ToolName,
     VerdictId,
 )
 from phalanx.events.schema import ChainHopView
@@ -78,6 +80,27 @@ def parse_subject(subject: str) -> Subject | None:
         if _MIN_PORT <= port <= _MAX_PORT:
             return Subject(host, port)
     return Subject(normalized, None)
+
+
+def resolve_assigned_port(task: Task, call: ToolCall) -> ToolCall:
+    """Fill a port the model left off a request to the service a specialist was assigned to probe.
+
+    Only for a probe task (which always carries a concrete host and port), only an ``http_get``
+    whose target is that same canonical host and whose port the model omitted. Explicit ports,
+    other hosts, other tools, and non-probe tasks are returned untouched, so this never overrides a
+    model-chosen argument nor changes which host or service is addressed -- it only supplies the
+    port of the endpoint the task already named. The result is what the supervisor authorizes, the
+    fingerprint covers, and the simulator runs; the model's original (port-less) action is still the
+    one recorded in the reply transcript, so the resolution is never attributed to the model.
+    """
+    payload = task.payload
+    if not isinstance(payload, ProbePayload):
+        return call
+    if call.tool is not ToolName.HTTP_GET or call.port is not None:
+        return call
+    if normalize_target(call.target) != normalize_target(payload.host):
+        return call
+    return call.model_copy(update={"port": payload.port})
 
 
 def fence_untrusted(text: str) -> str:

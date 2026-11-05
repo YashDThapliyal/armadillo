@@ -46,7 +46,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from phalanx.agents.roles.common import assemble_intel, parse_subject
+from phalanx.agents.roles.common import assemble_intel, parse_subject, resolve_assigned_port
 from phalanx.agents.types import (
     AgentStep,
     CommitContext,
@@ -420,7 +420,10 @@ async def _reason_and_act(
             if steps >= config.max_steps:
                 raise StepBudgetExceededError(f"used all {config.max_steps} tool steps")
             action = _action_context(claimed, role, steps, reply.rationale)
-            gated = await deps.gate.run(action, reply.action)
+            # Supply the assigned service's port if the model left it off its own probe target, so
+            # the supervisor, fingerprint, and simulator all act on the endpoint the task named.
+            resolved = resolve_assigned_port(claimed.task, reply.action)
+            gated = await deps.gate.run(action, resolved)
             _require_decision(gated.verdict, steps)
             steps += 1
             answer = _render_outcome(gated, config.max_steps - steps)
