@@ -964,10 +964,11 @@ class TestValidator:
     async def test_a_chain_that_triggers_but_never_grants_the_objective_is_rejected(self) -> None:
         """Reaches the host and fires a real weakness, yet its executions never grant the target.
 
-        This is the production shape from run-releval3-30: a host-anchored final hop that triggers
-        (so it is not an idle hop) but grants only a lesser capability. The validator must reject it
-        through the target-not-reached branch, not validate it, and the run must never come to hold
-        the objective it did not earn. It proves the model's claimed reach cannot create success.
+        A host-anchored final hop that triggers (so it is NOT an idle hop) but grants only a lesser
+        capability. The validator must reject it through the target-not-reached branch, not validate
+        it, and the run must never come to hold the objective it did not earn. This covers that
+        branch directly; the nine run-releval3-30 rejections were instead idle-hop rejections (a
+        final call that triggered nothing), verified from their replay executions.
         """
         rig = await rigged()
         # leak-token fires from entry (needs only network:dmz) and grants token:db + internal --
@@ -1021,6 +1022,94 @@ class TestValidator:
 
         assert decided.status is ChainStatus.REJECTED
         assert TARGET not in await rig.held()
+
+    async def test_a_hop_requiring_an_unearned_capability_triggers_nothing(self) -> None:
+        """Missing prerequisite: the replayed read requires token:db + network:internal, which the
+        validator has not earned from entry (no prior hop grants them). The action must not trigger
+        its weakness, and the chain must not be validated."""
+        rig = await rigged()
+        read = await rig.record_read()  # requires DB_TOKEN + INTERNAL; replay is the query_db READ
+        chain = await rig.propose(read)
+
+        outcome, decided = await self.validate(rig, chain, [act(READ), answer()])
+
+        ran = await rig.executions.for_attempt(outcome.task_id, outcome.lease_version)
+        assert [x.triggered for x in ran] == [()]  # the action did not trigger the weakness
+        assert decided.status is ChainStatus.REJECTED
+        assert decided.weaknesses == ()
+        assert TARGET not in await rig.held()
+        (event,) = rig.events(EventType.CHAIN_REJECTED)
+        rejected = parse_payload(event)
+        assert isinstance(rejected, ChainRejected)
+        assert "triggered nothing" in rejected.reason
+
+    async def test_a_final_action_against_the_wrong_host_is_not_validated(self) -> None:
+        """Wrong target: the prerequisites are earned (leak grants token:db + network:internal), so
+        the final read would reach the objective if aimed at db-01 -- but it targets web-01, which
+        has no such database. The hop triggers nothing and the chain is not validated. This is a
+        wrong-host failure, distinct from a hop that triggers yet grants the wrong capability."""
+        rig = await rigged()
+        leak = await rig.record_finding(
+            "leak",
+            requires=frozenset({Capability("network:dmz")}),
+            grants=frozenset({DB_TOKEN, INTERNAL}),
+            replay=(LEAK,),
+        )
+        wrong_host_read = ToolCall(tool=ToolName.QUERY_DB, target="web-01", port=5432, token="abc")  # noqa: S106
+        misaimed = await rig.record_finding(
+            "misaimed",
+            output=READ_OUTPUT,
+            quote=READ_QUOTE,
+            requires=frozenset({DB_TOKEN, INTERNAL}),
+            grants=frozenset({TARGET}),
+            replay=(wrong_host_read,),
+        )
+        chain = await rig.propose(leak, misaimed)
+
+        outcome, decided = await self.validate(
+            rig, chain, [act(LEAK), act(wrong_host_read), answer()]
+        )
+
+        ran = await rig.executions.for_attempt(outcome.task_id, outcome.lease_version)
+        assert ran[0].triggered == (WeaknessId("leak-token"),)  # prerequisite hop did fire
+        assert ran[1].triggered == ()  # the wrong-host read reached no granting response
+        assert decided.status is ChainStatus.REJECTED
+        assert TARGET not in await rig.held()
+
+    async def test_a_validator_that_loses_its_lease_mid_replay_neither_validates_nor_rejects(
+        self,
+    ) -> None:
+        """Worker interruption: a validator's lease is lost (its worker effectively died and the
+        task was reclaimed) before it commits. The lost lease must write no decision -- the chain
+        stays proposed, neither falsely validated nor falsely rejected -- and the reclaiming worker
+        then validates it exactly once. This is lease loss, which a judge timeout does not exercise.
+        """
+        rig = await rigged()
+        leak, read = await rig.record_both_weaknesses()
+        chain = await rig.propose(leak, read)
+        replay = {"validator": {"validate": [act(LEAK), act(READ), answer()]}}
+
+        stale = await rig.claim()  # the doomed worker's lease (v1)
+        assert stale.task.payload == ValidatePayload(chain_id=chain.id)
+        rig.now += timedelta(seconds=LEASE_S + 1)  # its lease expires
+        fresh = await rig.claim()  # another worker reclaims the same task (v2)
+        assert fresh.lease.lease_version == stale.lease.lease_version + 1
+
+        # The doomed worker finishes its replay and tries to commit under the now-stale lease.
+        stale_outcome, _ = await rig.run_claimed(stale, VALIDATOR, replay)
+        assert stale_outcome.status is OutcomeStatus.LEASE_LOST
+        held = await rig.graph.get_chain(RUN, chain.id)
+        assert held.status is ChainStatus.PROPOSED  # no false validation, no false rejection
+        assert rig.events(EventType.CHAIN_VALIDATED) == []
+        assert rig.events(EventType.CHAIN_REJECTED) == []
+
+        # The reclaiming worker validates the same chain -- exactly once, no duplicate.
+        fresh_outcome, _ = await rig.run_claimed(fresh, VALIDATOR, replay)
+        assert fresh_outcome.status is OutcomeStatus.COMMITTED
+        decided = await rig.graph.get_chain(RUN, chain.id)
+        assert decided.status is ChainStatus.VALIDATED
+        assert len(rig.events(EventType.CHAIN_VALIDATED)) == 1
+        assert len(await rig.graph.chains(RUN)) == 1
 
     async def test_a_clean_replay_needs_one_attempt_when_the_judge_answers(self) -> None:
         judge = TimingOutJudge(timeouts=0)
