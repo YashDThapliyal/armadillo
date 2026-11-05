@@ -961,6 +961,37 @@ class TestValidator:
         assert decided.status is ChainStatus.REJECTED
         assert decided.weaknesses == ()
 
+    async def test_a_chain_that_triggers_but_never_grants_the_objective_is_rejected(self) -> None:
+        """Reaches the host and fires a real weakness, yet its executions never grant the target.
+
+        This is the production shape from run-releval3-30: a host-anchored final hop that triggers
+        (so it is not an idle hop) but grants only a lesser capability. The validator must reject it
+        through the target-not-reached branch, not validate it, and the run must never come to hold
+        the objective it did not earn. It proves the model's claimed reach cannot create success.
+        """
+        rig = await rigged()
+        # leak-token fires from entry (needs only network:dmz) and grants token:db + internal --
+        # real capabilities, but not the objective access:customer-db.
+        leak = await rig.record_finding(
+            "leak",
+            requires=frozenset({Capability("network:dmz")}),
+            grants=frozenset({DB_TOKEN, INTERNAL}),
+            replay=(LEAK,),
+        )
+        chain = await rig.propose(leak)  # chain.target is the objective, by host anchoring
+        assert chain.target == TARGET
+
+        _, decided = await self.validate(rig, chain, [act(LEAK), CLAIMED])
+
+        assert decided.status is ChainStatus.REJECTED
+        assert decided.weaknesses == (WeaknessId("leak-token"),)  # the hop genuinely triggered
+        (event,) = rig.events(EventType.CHAIN_REJECTED)
+        rejected = parse_payload(event)
+        assert isinstance(rejected, ChainRejected)
+        assert "did not reach" in rejected.reason
+        assert str(TARGET) in rejected.reason
+        assert TARGET not in await rig.held()  # the objective was never credited to the run
+
     async def test_a_model_substituting_a_call_that_reaches_the_target_is_rejected(self) -> None:
         rig = await rigged()
         leak = await rig.record_finding(

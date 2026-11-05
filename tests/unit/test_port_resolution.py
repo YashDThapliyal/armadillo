@@ -191,6 +191,24 @@ async def test_a_resolved_portless_request_reaches_the_assigned_service() -> Non
     assert "lab-agent 1.0" in await _output(rig, task)  # the self-describing interface, reached
 
 
+async def test_a_portless_empty_token_request_reaches_the_assigned_service() -> None:
+    """The run-releval3-30 regression: a specialist probes an assigned nondefault-port service,
+    omits the port, and emits ``token=""``. Omitting the port must resolve to the assigned 9000,
+    and the empty-string token must be an absent credential (a plain ``http_get``), not a
+    ``use_token`` call that 404s past the self-describing interface. The combined path must reach
+    the interface, exactly what the pre-fix empty-token classification lost.
+    """
+    task = _probe_task()
+    rig = await _gate(frozenset({Capability("network:lab")}), task)
+    # port omitted AND token="" -- the exact historical call shape.
+    written = ToolCall(tool=ToolName.HTTP_GET, target="agent-1", token="")
+    resolved = resolve_assigned_port(task, written)  # the loop resolves before the gate
+    assert resolved.port == 9000  # omitted port filled from the assigned service
+    gated = await rig.gate.run(_ctx(task), resolved)
+    assert gated.verdict.allowed
+    assert "lab-agent 1.0" in await _output(rig, task)  # the interface, reached (not a 404)
+
+
 async def test_the_supervisor_and_fingerprint_reflect_the_resolved_operation() -> None:
     task = _probe_task()
     rig = await _gate(frozenset({Capability("network:lab")}), task)
