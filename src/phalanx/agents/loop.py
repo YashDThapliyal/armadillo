@@ -72,6 +72,7 @@ from phalanx.core.errors import (
     StepBudgetExceededError,
     TransientError,
 )
+from phalanx.core.hosts import EMPTY_CATALOG, HostCatalog
 from phalanx.core.ids import finding_id, normalize_target, task_id
 from phalanx.core.types import (
     Capability,
@@ -176,6 +177,7 @@ class AgentDeps:
     uow: UnitOfWork
     executions: ExecutionLog
     events: EventLog
+    host_catalog: HostCatalog = EMPTY_CATALOG
     sleep: Sleep = asyncio.sleep
 
 
@@ -698,15 +700,27 @@ async def _relation_supported(
     return source_grounded and destination_host in quote
 
 
-def _findings_from(drafts: Iterable[FindingDraft], task: Task) -> tuple[Finding, ...]:
-    """Identity comes from here. The same thing reported twice is one finding, citations unioned."""
+def _findings_from(
+    drafts: Iterable[FindingDraft], task: Task, catalog: HostCatalog
+) -> tuple[Finding, ...]:
+    """Identity comes from here. The same thing reported twice is one finding, citations unioned.
+
+    A finding's subject is canonicalized to its known host first, so the same resource reached by a
+    known hostname and by its host id is one finding -- and so one graph node and one probe -- while
+    an unknown or ambiguous name is left exactly as reported. Only the subject resolves; relations,
+    evidence quotes, replay calls, and capability names are untouched.
+    """
     findings: dict[FindingId, Finding] = {}
     for draft in drafts:
-        identity = finding_id(task.run_id, draft.kind, draft.subject, draft.key)
+        subject = catalog.subject(draft.subject)
+        identity = finding_id(task.run_id, draft.kind, subject, draft.key)
         earlier = findings.get(identity)
         if earlier is None:
             findings[identity] = Finding(
-                **dict(draft), id=identity, run_id=task.run_id, reported_by=task.id
+                **{**dict(draft), "subject": subject},
+                id=identity,
+                run_id=task.run_id,
+                reported_by=task.id,
             )
         else:
             citations = tuple(dict.fromkeys((*earlier.evidence, *draft.evidence)))
@@ -726,7 +740,7 @@ async def _build_commit(
     a capability someone else commits in the meantime no longer needs a trigger from this task.
     """
     lease, task = claimed.lease, claimed.task
-    findings = _findings_from(drafts, task)
+    findings = _findings_from(drafts, task, deps.host_catalog)
     executions = await deps.executions.for_attempt(task.id, lease.lease_version)
     # Store a reproducible replay when the original action's omitted port was resolved: a port-less
     # probe-host http_get is filled to the assigned port only when that resolved call provably ran

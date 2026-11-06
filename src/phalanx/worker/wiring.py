@@ -37,6 +37,7 @@ from phalanx.agents.roles import (
 from phalanx.agents.types import Role
 from phalanx.config import Settings
 from phalanx.core.errors import PermanentError
+from phalanx.core.hosts import HostCatalog
 from phalanx.core.types import (
     Capability,
     ChainSearchPayload,
@@ -349,6 +350,7 @@ def _build_worker(
     model: ModelClient,
     gate: SupervisedToolGate,
     roles: RoleResolver,
+    host_catalog: HostCatalog,
 ) -> Worker:
     agents = AgentDeps(
         model=model,
@@ -359,6 +361,7 @@ def _build_worker(
         uow=stores.uow,
         executions=stores.executions,
         events=stores.events,
+        host_catalog=host_catalog,
     )
     deps = WorkerDeps(
         agents=agents,
@@ -416,6 +419,9 @@ async def open_worker(
         async with _open_model(options, settings, routing, db) as opened:
             model = wrap_model(opened)
             gate = _build_gate(scenario, simulator, stores, model, settings)
-            yield _build_worker(options, settings, stores, model, gate, roles)
+            catalog = HostCatalog.from_aliases(
+                (host.id, (host.hostname,)) for host in scenario.hosts
+            )
+            yield _build_worker(options, settings, stores, model, gate, roles, catalog)
     finally:
         await db.close()
