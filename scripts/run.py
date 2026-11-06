@@ -966,6 +966,7 @@ class RunPlan:
     log_dir: Path
     deadline_s: float = RUN_DEADLINE_S
     worker_prefix: tuple[str, ...] = MODULE_WORKER
+    keep_database: bool = False
 
     @property
     def run_id(self) -> RunId:
@@ -1329,7 +1330,7 @@ async def execute(plan: RunPlan, environ: Mapping[str, str]) -> RunResult:
                 command_timeout_s=COMMAND_TIMEOUT_S,
             )
             result = await _run_in(dsn, name, plan, environ)
-            keep = bool(stop_signals(result))
+            keep = plan.keep_database or bool(stop_signals(result))
             return dataclasses.replace(result, database_kept=keep)
         except (PhalanxError, OSError, asyncpg.PostgresError, TimeoutError) as error:
             raise HarnessError(f"run failed, kept database {name}: {error}") from error
@@ -1356,6 +1357,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
     parser.add_argument("--table", type=Path, default=DEFAULT_TABLE)
     parser.add_argument("--log-dir", type=Path, help=f"default: under {DEFAULT_LOG_ROOT}")
+    parser.add_argument(
+        "--keep-database",
+        action="store_true",
+        help="keep the run database after a clean finish, not only on a stop signal",
+    )
     return parser
 
 
@@ -1376,6 +1382,7 @@ def _plan_from(args: argparse.Namespace) -> RunPlan:
         scenario_path=SCENARIO_PATH,
         scenario=load_scenario(SCENARIO_PATH),
         log_dir=log_dir,
+        keep_database=args.keep_database,
     )
 
 

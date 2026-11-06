@@ -211,6 +211,12 @@ class TestFixedLimits:
         assert stopped.value.code == 2
         capsys.readouterr()
 
+    def test_keep_database_is_off_by_default_and_the_flag_turns_it_on(self) -> None:
+        parser = run.build_parser()
+        base = ["--mode", "scripted", "--label", "x", "--seed", "7"]
+        assert parser.parse_args(base).keep_database is False
+        assert parser.parse_args([*base, "--keep-database"]).keep_database is True
+
     def test_the_budget_reaches_the_orchestrator_and_the_workers(self, tmp_path: Path) -> None:
         plan = _plan(tmp_path)
         argv = run.orchestrator_argv(plan)

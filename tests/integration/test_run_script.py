@@ -308,6 +308,52 @@ class TestDeadline:
         assert not any(_alive(pid) for pid in result.child_pids)
 
 
+class TestExplicitRetention:
+    async def test_a_clean_run_keeps_its_database_when_retention_is_requested(
+        self, tmp_path: Path
+    ) -> None:
+        script = await asyncio.to_thread(_build_script, tmp_path)
+        plan = _plan(tmp_path, script, keep_database=True)
+        result = await run.execute(plan, os.environ)
+        try:
+            assert result.status == "completed"
+            assert run.stop_signals(result) == ()
+            assert result.database_kept is True
+            assert await _database_exists(result.database)
+        finally:
+            await _drop_database(result.database)
+
+    async def test_a_clean_run_without_retention_still_drops_its_database(
+        self, tmp_path: Path
+    ) -> None:
+        script = await asyncio.to_thread(_build_script, tmp_path)
+        plan = _plan(tmp_path, script)
+        result = await run.execute(plan, os.environ)
+        assert result.status == "completed"
+        assert run.stop_signals(result) == ()
+        assert result.database_kept is False
+        assert not await _database_exists(result.database)
+
+    async def test_retention_keeps_the_database_through_a_deadline(self, tmp_path: Path) -> None:
+        script = await asyncio.to_thread(_build_script, tmp_path)
+        plan = _plan(
+            tmp_path,
+            script,
+            processes=1,
+            concurrency=1,
+            deadline_s=3.0,
+            keep_database=True,
+            worker_prefix=(sys.executable, str(SLOW_WORKER)),
+        )
+        result = await run.execute(plan, os.environ)
+        try:
+            assert result.status == run.STATUS_TIMEOUT
+            assert result.database_kept is True
+            assert await _database_exists(result.database)
+        finally:
+            await _drop_database(result.database)
+
+
 class TestInterruption:
     def test_sigterm_kills_the_children_and_reports_it(self, tmp_path: Path) -> None:
         results = tmp_path / "runs.jsonl"
