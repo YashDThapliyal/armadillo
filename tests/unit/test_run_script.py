@@ -196,7 +196,7 @@ class TestSpendLedger:
 
 class TestFixedLimits:
     def test_the_limits_are_what_was_agreed(self) -> None:
-        assert Decimal("30.00") == run.RUN_BUDGET_USD
+        assert Decimal("6.00") == run.RUN_BUDGET_USD
         assert Decimal("500.00") == run.SESSION_CAP_USD
         assert run.MAX_PROCESSES == 8
         assert (run.MIN_REAL_AGENTS, run.MAX_REAL_AGENTS) == (20, 50)
@@ -214,9 +214,9 @@ class TestFixedLimits:
     def test_the_budget_reaches_the_orchestrator_and_the_workers(self, tmp_path: Path) -> None:
         plan = _plan(tmp_path)
         argv = run.orchestrator_argv(plan)
-        assert argv[argv.index("--budget-usd") + 1] == "30.00"
+        assert argv[argv.index("--budget-usd") + 1] == "6.00"
         env = run.child_environment({"PHALANX_RUN_BUDGET_USD": "900"}, "dsn", plan)
-        assert env["PHALANX_RUN_BUDGET_USD"] == "30.00"
+        assert env["PHALANX_RUN_BUDGET_USD"] == "6.00"
 
     @pytest.mark.parametrize("real", [True, False])
     def test_more_than_eight_processes_is_refused_in_every_mode(self, real: bool) -> None:
