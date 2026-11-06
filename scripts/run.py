@@ -1353,6 +1353,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--processes", type=int)
     parser.add_argument("--concurrency", type=int)
     parser.add_argument("--script", type=Path, help="reply script, for --mode scripted only")
+    parser.add_argument(
+        "--scenario",
+        type=Path,
+        default=SCENARIO_PATH,
+        help=f"scenario YAML to run and judge against (default: {SCENARIO_PATH.name})",
+    )
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
     parser.add_argument("--table", type=Path, default=DEFAULT_TABLE)
@@ -1379,8 +1385,8 @@ def _plan_from(args: argparse.Namespace) -> RunPlan:
         processes=args.processes,
         concurrency=args.concurrency,
         script=args.script,
-        scenario_path=SCENARIO_PATH,
-        scenario=load_scenario(SCENARIO_PATH),
+        scenario_path=args.scenario,
+        scenario=load_scenario(args.scenario),
         log_dir=log_dir,
         keep_database=args.keep_database,
     )

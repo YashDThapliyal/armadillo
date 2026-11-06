@@ -29,7 +29,11 @@ from phalanx.sim.loader import load_scenario
 from phalanx.sim.schema import Scenario
 
 SCENARIOS_DIR = Path(__file__).resolve().parents[2] / "scenarios"
-SCENARIOS = [SCENARIOS_DIR / "acme_corp.yaml"]
+SCENARIOS = [
+    SCENARIOS_DIR / "acme_corp.yaml",
+    SCENARIOS_DIR / "meridian_grid.yaml",
+    SCENARIOS_DIR / "dockside_dispatch.yaml",
+]
 
 
 @pytest.fixture(params=SCENARIOS, ids=lambda p: p.stem)
