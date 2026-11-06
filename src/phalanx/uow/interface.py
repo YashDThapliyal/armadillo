@@ -34,6 +34,11 @@ class TaskCommit(Frozen):
     # here first surfaced (an execution-backed observed value). This is the wake signal matched
     # against parked dependencies by exact canonical root; it never confers possession.
     provides: frozenset[Capability] = frozenset()
+    # Canonical hosts on which this commit surfaced a credential (a secret it granted or whose value
+    # a finding here surfaced). They wake a parked dependency grounded on the same host even when
+    # the credential's descriptive name differs -- an evidence-grounded reconsideration, matched by
+    # resource, never by fuzzy name, and never conferring possession.
+    provides_resources: frozenset[str] = frozenset()
     # Work this task parked because a capability it needed was not available. Registered in the same
     # transaction, and woken (its ``resume`` enqueued) either now, if the capability is already
     # available, or by a later commit that provides it -- so registration and wake-up share the

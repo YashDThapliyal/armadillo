@@ -40,6 +40,7 @@ from phalanx.core.errors import (
 from phalanx.core.types import (
     Capability,
     Chain,
+    DeferredDependency,
     Finding,
     Lease,
     RunId,
@@ -143,15 +144,33 @@ RETURNING capability_root
 
 _PROVIDED_EXISTS = "SELECT 1 FROM provided_capabilities WHERE run_id = $1 AND capability_root = $2"
 
+_INSERT_PROVIDED_RESOURCE = """
+INSERT INTO provided_resources (run_id, resource_host) VALUES ($1, $2)
+ON CONFLICT DO NOTHING
+RETURNING resource_host
+"""
+
+# A dependency grounded on any host that has surfaced a credential: evidence-grounded relevance.
+_RESOURCE_PROVIDED_ANY = (
+    "SELECT 1 FROM provided_resources WHERE run_id = $1 AND resource_host = ANY($2::text[]) LIMIT 1"
+)
+
 _INSERT_DEFERRED = """
-INSERT INTO deferred_work (run_id, resume_task_id, dependency_root, resume_payload, max_resumptions)
-VALUES ($1, $2, $3, $4::jsonb, $5)
+INSERT INTO deferred_work
+    (run_id, resume_task_id, dependency_root, resume_payload, max_resumptions, related_hosts)
+VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb)
 ON CONFLICT DO NOTHING
 """
 
 _DEFERRED_FOR_CAP = """
 SELECT resume_task_id FROM deferred_work
 WHERE run_id = $1 AND dependency_root = $2 AND resumptions_used < max_resumptions
+"""
+
+# Parked work grounded on a host that just surfaced a credential (jsonb array membership).
+_DEFERRED_FOR_RESOURCE = """
+SELECT resume_task_id FROM deferred_work
+WHERE run_id = $1 AND related_hosts ? $2 AND resumptions_used < max_resumptions
 """
 
 # One statement does the bound check and the increment, so a wake cannot run past its budget even
@@ -311,18 +330,22 @@ async def _insert_task(conn: DbConnection, draft: TaskDraft, max_attempts: int) 
     return inserted is not None
 
 
-def _touched_capability_roots(commit: TaskCommit) -> list[str]:
-    """Every capability root this commit provides or waits on, sorted. Advisory locks are taken in
-    this order by every commit, so two commits touching a shared capability cannot deadlock."""
-    roots = {capability.root for capability in commit.granted}
-    roots |= {capability.root for capability in commit.provides}
-    roots |= {dependency.dependency.root for dependency in commit.deferred}
-    return sorted(roots)
+def _touched_lock_keys(commit: TaskCommit) -> list[str]:
+    """Every capability and resource this commit provides or waits on, as sorted, namespaced keys.
+    Advisory locks are taken in this order by every commit, so two commits touching a shared
+    capability or resource serialize and cannot deadlock (and cannot deadlock with the finding or
+    chain-search row locks, since they are taken before any row write)."""
+    keys = {f"cap:{capability.root}" for capability in commit.granted}
+    keys |= {f"cap:{capability.root}" for capability in commit.provides}
+    keys |= {f"cap:{dependency.dependency.root}" for dependency in commit.deferred}
+    keys |= {f"res:{host}" for host in commit.provides_resources}
+    keys |= {f"res:{host}" for dependency in commit.deferred for host in dependency.related_hosts}
+    return sorted(keys)
 
 
-async def _lock_capabilities(conn: DbConnection, run_id: RunId, roots: Sequence[str]) -> None:
-    for root in roots:
-        await conn.execute(_CAP_ADVISORY_LOCK, run_id, root)
+async def _lock_keys(conn: DbConnection, run_id: RunId, keys: Sequence[str]) -> None:
+    for key in keys:
+        await conn.execute(_CAP_ADVISORY_LOCK, run_id, key)
 
 
 async def _wake_one(
@@ -356,6 +379,11 @@ async def _register_and_wake(conn: DbConnection, commit: TaskCommit, max_attempt
         for root in sorted(provided)
         if (row := await conn.fetchrow(_INSERT_PROVIDED, run_id, root)) is not None
     ]
+    fresh_resources = [
+        row["resource_host"]
+        for host in sorted(commit.provides_resources)
+        if (row := await conn.fetchrow(_INSERT_PROVIDED_RESOURCE, run_id, host)) is not None
+    ]
     woken = 0
     for dependency in commit.deferred:
         await conn.execute(
@@ -365,13 +393,30 @@ async def _register_and_wake(conn: DbConnection, commit: TaskCommit, max_attempt
             dependency.dependency.root,
             dependency.resume.payload.model_dump_json(),
             dependency.max_resumptions,
+            json.dumps(sorted(dependency.related_hosts)),
         )
-        if await conn.fetchval(_PROVIDED_EXISTS, run_id, dependency.dependency.root) is not None:
+        if await _dependency_is_available(conn, run_id, dependency):
             woken += await _wake_one(conn, run_id, dependency.resume.id, max_attempts)
     for root in fresh:
         for row in await conn.fetch(_DEFERRED_FOR_CAP, run_id, root):
             woken += await _wake_one(conn, run_id, row["resume_task_id"], max_attempts)
+    for host in fresh_resources:
+        for row in await conn.fetch(_DEFERRED_FOR_RESOURCE, run_id, host):
+            woken += await _wake_one(conn, run_id, row["resume_task_id"], max_attempts)
     return woken
+
+
+async def _dependency_is_available(
+    conn: DbConnection, run_id: RunId, dependency: DeferredDependency
+) -> bool:
+    """True when the exact capability is already provided, or a host the work is grounded on has
+    surfaced a credential -- the opposite-order check for both the identity and relevance paths."""
+    if await conn.fetchval(_PROVIDED_EXISTS, run_id, dependency.dependency.root) is not None:
+        return True
+    if not dependency.related_hosts:
+        return False
+    hosts = sorted(dependency.related_hosts)
+    return await conn.fetchval(_RESOURCE_PROVIDED_ANY, run_id, hosts) is not None
 
 
 class PostgresUnitOfWork(UnitOfWork):
@@ -401,7 +446,7 @@ class PostgresUnitOfWork(UnitOfWork):
             return CommitResult(already_committed=True)
         # Taken right after the fence, before any row write, so a provider and a waiter on the same
         # capability serialize here and cannot deadlock with the finding or chain-search row locks.
-        await _lock_capabilities(conn, lease.run_id, _touched_capability_roots(commit))
+        await _lock_keys(conn, lease.run_id, _touched_lock_keys(commit))
         if commit.findings:
             await _check_reporters(conn, lease.run_id, commit.findings)
             await _check_citations(conn, lease.run_id, commit.findings)

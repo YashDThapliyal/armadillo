@@ -45,14 +45,20 @@ def probe(run: RunId, host: str, suffix: str = "") -> TaskDraft:
     )
 
 
-def dependency(run: RunId, host: str = "consumer-01", cap: Capability = CRED) -> DeferredDependency:
+def dependency(
+    run: RunId,
+    host: str = "consumer-01",
+    cap: Capability = CRED,
+    *,
+    related_hosts: frozenset[str] = frozenset(),
+) -> DeferredDependency:
     resume = TaskDraft(
         id=task_id(run, TaskType.PROBE, f"{host}:443#resume:{cap.root}"),
         run_id=run,
         type=TaskType.PROBE,
         payload=ProbePayload(host=host, service_kind="http", port=443, reopened_for=(cap,)),
     )
-    return DeferredDependency(dependency=cap, resume=resume)
+    return DeferredDependency(dependency=cap, resume=resume, related_hosts=related_hosts)
 
 
 async def _commit(
@@ -112,6 +118,53 @@ class TestResumptionPostgres(PostgresBackend):
         dep = dependency(run_id)
         await _commit(queue, uow, probe(run_id, "consumer-01"), "wa", deferred=(dep,))
         await _commit(queue, uow, probe(run_id, "producer-01"), "wb", provides=frozenset({CRED}))
+        assert (await _get(queue, dep.resume)) is not None
+
+    async def test_different_name_on_a_related_resource_reconsiders(
+        self, queue: PostgresTaskQueue, uow: PostgresUnitOfWork, run_id: RunId
+    ) -> None:
+        dep = dependency(run_id, "gateway-01", related_hosts=frozenset({"keystore-01"}))
+        await _commit(queue, uow, probe(run_id, "gateway-01"), "wa", deferred=(dep,))
+        assert (await _get(queue, dep.resume)) is None
+        # A differently named credential surfaces on a host the work is grounded on.
+        await _commit(
+            queue,
+            uow,
+            probe(run_id, "keystore-01"),
+            "wb",
+            provides=frozenset({Capability("secret:store-token-beta")}),
+            provides_resources=frozenset({"keystore-01"}),
+        )
+        assert (await _get(queue, dep.resume)) is not None
+
+    async def test_different_name_on_an_unrelated_resource_does_not_wake(
+        self, queue: PostgresTaskQueue, uow: PostgresUnitOfWork, run_id: RunId
+    ) -> None:
+        dep = dependency(run_id, "gateway-01", related_hosts=frozenset({"keystore-01"}))
+        await _commit(queue, uow, probe(run_id, "gateway-01"), "wa", deferred=(dep,))
+        await _commit(
+            queue,
+            uow,
+            probe(run_id, "printer-01"),
+            "wb",
+            provides=frozenset({Capability("secret:store-token-beta")}),
+            provides_resources=frozenset({"printer-01"}),
+        )
+        assert (await _get(queue, dep.resume)) is None
+
+    async def test_resource_relevance_wakes_immediately_when_already_provided(
+        self, queue: PostgresTaskQueue, uow: PostgresUnitOfWork, run_id: RunId
+    ) -> None:
+        await _commit(
+            queue,
+            uow,
+            probe(run_id, "keystore-01"),
+            "wb",
+            provides=frozenset({Capability("secret:store-token-beta")}),
+            provides_resources=frozenset({"keystore-01"}),
+        )
+        dep = dependency(run_id, "gateway-01", related_hosts=frozenset({"keystore-01"}))
+        await _commit(queue, uow, probe(run_id, "gateway-01"), "wa", deferred=(dep,))
         assert (await _get(queue, dep.resume)) is not None
 
     async def test_concurrent_producer_and_consumer_never_lose_the_wake(

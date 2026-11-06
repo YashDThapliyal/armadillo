@@ -531,6 +531,37 @@ def provided_credentials(
     return frozenset(provided)
 
 
+def provided_resource_hosts(findings: Iterable[Finding]) -> frozenset[str]:
+    """Canonical hosts on which this attempt surfaced a credential value (a secret-kind capability
+    carried by a finding whose replay holds a concrete token). These let work grounded on the same
+    host be reconsidered under a differently named credential -- relevance by resource, not name."""
+    hosts: set[str] = set()
+    for finding in findings:
+        if not _first_token(finding.replay):
+            continue
+        caps = (*finding.requires, *finding.grants)
+        if any(capability.kind == _SECRET_KIND for capability in caps):
+            subject = parse_subject(finding.subject)
+            if subject is not None:
+                hosts.add(subject.host)
+    return frozenset(hosts)
+
+
+def _related_hosts(findings: Iterable[Finding], own_host: str) -> frozenset[str]:
+    """Other hosts the task's structured resource relations name. A ``ResourceRelation`` is kept by
+    the loop only when its cited quote verbatim names both resources, so this is evidence-grounded,
+    not free text. The task's own host is dropped: a credential there matches by exact root."""
+    own = normalize_target(own_host)
+    hosts: set[str] = set()
+    for finding in findings:
+        for relation in finding.relations:
+            for endpoint in (relation.source, relation.destination):
+                subject = parse_subject(endpoint)
+                if subject is not None and subject.host != own:
+                    hosts.add(subject.host)
+    return frozenset(hosts)
+
+
 def deferred_dependencies(
     task: Task,
     findings: Iterable[Finding],
@@ -549,6 +580,8 @@ def deferred_dependencies(
         return ()
     available = available_credentials(intel, granted)
     subject = Subject(payload.host, payload.port)
+    findings = tuple(findings)
+    related = _related_hosts(findings, payload.host)
     deferrals: dict[str, DeferredDependency] = {}
     for finding in findings:
         for capability in finding.requires:
@@ -558,6 +591,7 @@ def deferred_dependencies(
                 capability.root,
                 DeferredDependency(
                     dependency=capability,
+                    related_hosts=related,
                     resume=TaskDraft(
                         id=task_id(
                             task.run_id,

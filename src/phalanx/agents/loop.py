@@ -50,6 +50,7 @@ from phalanx.agents.roles.common import (
     assemble_intel,
     parse_subject,
     provided_credentials,
+    provided_resource_hosts,
     resolve_assigned_port,
     resolve_replay_ports,
 )
@@ -817,6 +818,7 @@ async def _build_commit(
         follow_ups=follow_ups,
         events=_commit_events(claimed, context, findings, plan, follow_ups),
         provides=provided_credentials(findings, granted),
+        provides_resources=provided_resource_hosts(findings),
         deferred=plan.deferred,
     )
 

@@ -73,6 +73,7 @@ class DeferredRow:
     resume: TaskDraft
     resumptions_used: int = 0
     max_resumptions: int = 1
+    related_hosts: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -98,6 +99,9 @@ class MemoryState:
     # registers after its evidence arrived still sees it. Held caps alone would miss a surfaced
     # credential value, so this is kept apart from ``capabilities``.
     provided: dict[RunId, set[str]] = field(default_factory=dict)
+    # Hosts on which a credential has been surfaced, for evidence-grounded reconsideration of work
+    # grounded on the same host under a different credential name.
+    provided_resources: dict[RunId, set[str]] = field(default_factory=dict)
     open_transactions: set[int] = field(default_factory=set)
     last_tx: int = 0
     last_seq: int = 0
@@ -383,6 +387,10 @@ def _register_and_wake(state: MemoryState, commit: TaskCommit, max_attempts: int
     fresh = provided_now - available
     available |= provided_now
 
+    resources = state.provided_resources.setdefault(run_id, set())
+    fresh_resources = commit.provides_resources - resources
+    resources |= commit.provides_resources
+
     woken = 0
     for dependency in commit.deferred:
         key = (run_id, dependency.resume.id)
@@ -392,12 +400,15 @@ def _register_and_wake(state: MemoryState, commit: TaskCommit, max_attempts: int
                 dependency_root=dependency.dependency.root,
                 resume=dependency.resume,
                 max_resumptions=dependency.max_resumptions,
+                related_hosts=dependency.related_hosts,
             ),
         )
-        if dependency.dependency.root in available:
+        if dependency.dependency.root in available or (dependency.related_hosts & resources):
             woken += _wake_deferred(state, key, max_attempts)
     for key, row in list(state.deferred_work.items()):
-        if key[0] == run_id and row.dependency_root in fresh:
+        if key[0] != run_id:
+            continue
+        if row.dependency_root in fresh or (row.related_hosts & fresh_resources):
             woken += _wake_deferred(state, key, max_attempts)
     return woken
 

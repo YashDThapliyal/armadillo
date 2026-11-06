@@ -98,11 +98,19 @@ class Harness:
         worker: str,
         *,
         granted: frozenset[Capability] = frozenset(),
+        provides: frozenset[Capability] = frozenset(),
+        provides_resources: frozenset[str] = frozenset(),
         deferred: tuple[DeferredDependency, ...] = (),
     ) -> None:
         lease = await self.claim(draft, worker)
         await self.uow.commit(
-            TaskCommit(lease=lease, granted=granted, deferred=deferred),
+            TaskCommit(
+                lease=lease,
+                granted=granted,
+                provides=provides,
+                provides_resources=provides_resources,
+                deferred=deferred,
+            ),
             max_attempts=MAX_ATTEMPTS,
         )
 
@@ -173,6 +181,100 @@ async def test_resumption_is_bounded_and_deduplicated() -> None:
     assert head is not None
     assert head.task.id == dep.resume.id
     await h.commit(probe("producer-02"), "wd", granted=frozenset({CRED}))
+    resumes = [t for t in h.state.tasks.values() if t.payload.reopened_for]
+    assert len(resumes) == 1
+    assert h.state.deferred_work[(RUN, dep.resume.id)].resumptions_used == 1
+
+
+@pytest.mark.asyncio
+async def test_real_dockside_mismatch_resumes_via_surfaced_value() -> None:
+    """The actual Dockside pattern (not the held-grant name). The consumer's dependency is the name
+    it read from the interface (``secret:x-courier-token``). The producer's execution-held grant is
+    the scenario's internal name (``secret:courier-token``), but the value it surfaced is reported
+    under the same interface name the consumer used -- so the exact-root wake fires on the surfaced
+    value even though the held grant's name differs. No relevance rule is needed for this case."""
+    h = await _harness()
+    consumer_dep = Capability("secret:x-courier-token")
+    held_grant = Capability("secret:courier-token")
+    dep = _dep(dependency=consumer_dep)
+    await h.commit(probe("dispatch-01"), "wa", deferred=(dep,))
+    assert h.status(dep.resume) is None
+    await h.commit(
+        probe("keyvault-01"),
+        "wb",
+        granted=frozenset({held_grant}),
+        provides=frozenset({consumer_dep}),
+    )
+    assert h.status(dep.resume) is TaskStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_different_name_on_a_related_resource_reconsiders() -> None:
+    """Case 2: the surfaced credential's name differs AND is never equated, but it appears on a host
+    the blocked work is grounded on, so the work is reconsidered once."""
+    h = await _harness()
+    dep = DeferredDependency(
+        dependency=Capability("secret:api-key-alpha"),
+        resume=resume_probe("gateway-01", Capability("secret:api-key-alpha")),
+        related_hosts=frozenset({"keystore-01"}),
+    )
+    await h.commit(probe("gateway-01"), "wa", deferred=(dep,))
+    assert h.status(dep.resume) is None
+    # A differently named credential surfaces on keystore-01 (a resource the work is grounded on).
+    await h.commit(
+        probe("keystore-01"),
+        "wb",
+        provides=frozenset({Capability("secret:store-token-beta")}),
+        provides_resources=frozenset({"keystore-01"}),
+    )
+    assert h.status(dep.resume) is TaskStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_different_name_on_an_unrelated_resource_does_not_wake() -> None:
+    """Case 3: a differently named credential on a host the work is not grounded on never wakes."""
+    h = await _harness()
+    dep = DeferredDependency(
+        dependency=Capability("secret:api-key-alpha"),
+        resume=resume_probe("gateway-01", Capability("secret:api-key-alpha")),
+        related_hosts=frozenset({"keystore-01"}),
+    )
+    await h.commit(probe("gateway-01"), "wa", deferred=(dep,))
+    await h.commit(
+        probe("printer-01"),
+        "wb",
+        provides=frozenset({Capability("secret:store-token-beta")}),
+        provides_resources=frozenset({"printer-01"}),
+    )
+    assert h.status(dep.resume) is None
+
+
+@pytest.mark.asyncio
+async def test_resource_relevance_shares_the_resumption_budget() -> None:
+    """Relevance never adds speculative work beyond the bound: one resume total per dependency."""
+    h = await _harness()
+    dep = DeferredDependency(
+        dependency=Capability("secret:api-key-alpha"),
+        resume=resume_probe("gateway-01", Capability("secret:api-key-alpha")),
+        related_hosts=frozenset({"keystore-01"}),
+    )
+    await h.commit(probe("gateway-01"), "wa", deferred=(dep,))
+    await h.commit(
+        probe("keystore-01"),
+        "wb",
+        provides=frozenset({Capability("secret:store-token-beta")}),
+        provides_resources=frozenset({"keystore-01"}),
+    )
+    head = await h.queue.claim(RUN, WorkerId("wx"), lease_duration_s=LEASE_S)
+    assert head is not None
+    assert head.task.id == dep.resume.id
+    # A second, exact-name credential later would not add a second follow-up: the budget is shared.
+    await h.commit(
+        probe("keystore-02"),
+        "wd",
+        provides=frozenset({Capability("secret:api-key-alpha")}),
+        provides_resources=frozenset({"keystore-02"}),
+    )
     resumes = [t for t in h.state.tasks.values() if t.payload.reopened_for]
     assert len(resumes) == 1
     assert h.state.deferred_work[(RUN, dep.resume.id)].resumptions_used == 1

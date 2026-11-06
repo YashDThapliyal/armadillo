@@ -534,6 +534,13 @@ class DeferredDependency(Frozen):
     resume: TaskDraft
     reason: str = ""
     max_resumptions: int = Field(default=1, ge=1)
+    # Canonical hosts the blocked work is grounded on (from the task's own structured resource
+    # relations). They enable an evidence-grounded reconsideration: a credential surfaced on one of
+    # these hosts may reopen the work even if its descriptive name differs from ``dependency``. This
+    # is relevance, never identity -- it never asserts the credentials are the same and never grants
+    # anything; the resumed agent re-decides and must still earn the action. Empty means exact-root
+    # matching only.
+    related_hosts: frozenset[str] = frozenset()
 
     @model_validator(mode="after")
     def _resume_is_not_the_origin(self) -> Self:

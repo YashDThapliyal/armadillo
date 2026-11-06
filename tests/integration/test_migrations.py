@@ -26,6 +26,7 @@ async def test_applies_to_fresh_database(empty_dsn: str) -> None:
         "0002_execution_outcome",
         "0003_finding_relations",
         "0004_deferred_work",
+        "0005_resource_relevance",
     ]
     conn = await connect(empty_dsn)
     try:
@@ -55,6 +56,7 @@ async def test_applies_to_fresh_database(empty_dsn: str) -> None:
         "attacker_capabilities",
         "provided_capabilities",
         "deferred_work",
+        "provided_resources",
     }
 
 
@@ -64,13 +66,14 @@ async def test_re_running_is_a_no_op(empty_dsn: str) -> None:
         "0002_execution_outcome",
         "0003_finding_relations",
         "0004_deferred_work",
+        "0005_resource_relevance",
     ]
     assert await run(empty_dsn) == []
 
 
 async def test_concurrent_runners_apply_once(empty_dsn: str) -> None:
     results = await asyncio.gather(*(run(empty_dsn) for _ in range(8)))
-    assert sorted(len(applied) for applied in results) == [0] * 7 + [4]
+    assert sorted(len(applied) for applied in results) == [0] * 7 + [5]
 
 
 async def test_edited_migration_is_refused(empty_dsn: str, tmp_path: Path) -> None:

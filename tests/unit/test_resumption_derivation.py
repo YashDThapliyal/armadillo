@@ -11,6 +11,7 @@ from phalanx.agents.roles.common import (
     available_credentials,
     deferred_dependencies,
     provided_credentials,
+    provided_resource_hosts,
 )
 from phalanx.agents.types import DiscoveredIntel
 from phalanx.core.ids import evidence_id
@@ -20,6 +21,8 @@ from phalanx.core.types import (
     Finding,
     FindingKind,
     ProbePayload,
+    RelationType,
+    ResourceRelation,
     RunId,
     Task,
     TaskId,
@@ -98,3 +101,40 @@ def test_using_a_credential_surfaces_it_as_a_wake_signal() -> None:
 
 def test_held_grants_are_always_a_wake_signal() -> None:
     assert CRED in provided_credentials([], frozenset({CRED}))
+
+
+def test_a_credential_surfacing_finding_marks_its_host_as_a_provided_resource() -> None:
+    used = _finding(
+        requires=frozenset({CRED}),
+        replay=(ToolCall(tool=ToolName.USE_TOKEN, target="edge-01", port=443, token=TOKEN),),
+    )
+    assert provided_resource_hosts([used]) == frozenset({"edge-01"})
+    # A finding that names a secret but surfaces no concrete value does not mark the host.
+    named_only = _finding(requires=frozenset({CRED}))
+    assert provided_resource_hosts([named_only]) == frozenset()
+
+
+def test_deferral_carries_related_hosts_from_structured_relations() -> None:
+    finding = Finding(
+        id="f1",
+        run_id=RUN,
+        reported_by=TaskId("t-probe"),
+        kind=FindingKind.SERVICE,
+        subject="edge-01:443",
+        key="gated",
+        title="Gated endpoint referencing a vault",
+        requires=frozenset({CRED}),
+        relations=(
+            ResourceRelation(
+                source="edge-01",
+                destination="vault-01",
+                relation=RelationType.REFERENCES,
+                evidence=EvidenceRef(evidence_id=evidence_id("o"), quote="q"),
+            ),
+        ),
+        evidence=(EvidenceRef(evidence_id=evidence_id("o"), quote="q"),),
+    )
+    deferred = deferred_dependencies(_probe("edge-01"), [finding], None, frozenset())
+    assert len(deferred) == 1
+    # The other resource the work is grounded on is carried; the task's own host is not.
+    assert deferred[0].related_hosts == frozenset({"vault-01"})
