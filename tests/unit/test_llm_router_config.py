@@ -8,12 +8,18 @@ from typing import Any
 
 import pytest
 from test_llm_router_support import (
+    BACKUP,
+    CHEAP,
     ROUTING_YAML,
+    FakeProvider,
     FakeTime,
+    Host,
+    request,
     routing_config,
 )
 
 from phalanx.config import Settings
+from phalanx.core.errors import ModelRequestError
 from phalanx.llm.anthropic import AnthropicToolChoice
 from phalanx.llm.budget import MemoryBudgetLedger
 from phalanx.llm.interface import (
@@ -53,9 +59,8 @@ def test_shipped_routes_put_every_role_on_the_frontier_openai_model() -> None:
     for role in ModelRole:
         assert config.roles[role].model == "gpt-6.1-sol", role
         assert config.roles[role].provider is Provider.OPENAI, role
-    # The active routes are OpenAI primaries plus their OpenRouter failover (GLM-5.3), which is
-    # reached when OpenAI content-flags an offensive-security request. Anthropic is no longer on
-    # any active route (its unused failover pairs stay defined in the price table only).
+    # The active routes are OpenAI primaries plus their OpenRouter operational fallback (GLM-5.3).
+    # Content flags and refusals are terminal and never take this path.
     used = {route.provider for role in ModelRole for route in config.routes_for(role)}
     assert used == {Provider.OPENAI, Provider.OPENROUTER}
 
@@ -90,7 +95,6 @@ def test_shipped_prices_and_tool_choices_match_the_docs_they_came_from() -> None
         pytest.param(lambda c: c["roles"].pop("judge"), "without a model", id="role-missing"),
         pytest.param(lambda c: c["models"].pop("o-model"), "no price", id="unpriced"),
         pytest.param(lambda c: c["rate_limits"].pop("openai"), "no rate limit", id="no-limit"),
-        pytest.param(lambda c: c["failover"].pop(0), "no failover", id="no-failover"),
         pytest.param(
             lambda c: c["failover"].append(c["failover"][0]), "more than once", id="duplicate"
         ),
@@ -144,6 +148,51 @@ def test_missing_routing_file_is_a_typed_error(tmp_path: Path) -> None:
         load_routing_config(tmp_path / "nope.yaml")
 
 
+def test_failover_is_optional_for_a_true_single_provider_run() -> None:
+    config = routing_config().model_copy(update={"failover": ()})
+
+    assert config.routes_for(ModelRole.RECON) == (config.roles[ModelRole.RECON],)
+
+
+def test_explicit_task_type_override_wins_over_the_role_default() -> None:
+    config = routing_config()
+    fallback = config.failover[0].fallback
+    overridden = config.model_copy(update={"task_types": {"probe": fallback}})
+
+    assert overridden.routes_for(ModelRole.SPECIALIST, "probe")[0] == fallback
+    assert (
+        overridden.routes_for(ModelRole.SPECIALIST, "recon")[0]
+        == config.roles[ModelRole.SPECIALIST]
+    )
+
+
+async def test_router_executes_the_explicit_task_type_override() -> None:
+    time = FakeTime()
+    config = routing_config().model_copy(update={"task_types": {"probe": BACKUP}})
+    ledger = MemoryBudgetLedger(clock=time.clock)
+    ledger.add_run(request().run_id, budget_usd=10.0)
+    primary, override = FakeProvider(CHEAP), FakeProvider(BACKUP)
+    client = RoutedModelClient(
+        config=config,
+        adapters={CHEAP: primary, BACKUP: override},
+        ledger=ledger,
+        retry=RetryPolicy(max_retries=0, backoff_base_s=1, backoff_max_s=1, max_reprompts=0),
+        clock=time.clock,
+        sleep=time.sleep,
+        rng=random.Random(1),  # noqa: S311
+        new_id=lambda: "route-override",
+        process_share=1,
+    )
+
+    response = await client.complete(
+        request().model_copy(update={"routing_key": "probe"}), Host
+    )
+
+    assert response.provider is Provider.OPENAI
+    assert primary.calls == []
+    assert len(override.calls) == 1
+
+
 def test_router_without_any_adapter_for_a_role_is_refused() -> None:
     time = FakeTime()
     with pytest.raises(RoutingConfigError, match="no adapter"):
@@ -173,6 +222,42 @@ def test_retry_policy_comes_from_settings() -> None:
     assert RetryPolicy.from_settings(settings) == RetryPolicy(
         max_retries=9, backoff_base_s=0.25, backoff_max_s=4.0, max_reprompts=3
     )
+
+
+@pytest.mark.parametrize(
+    "spec_change",
+    [
+        pytest.param({"max_output_tokens": 10}, id="output-limit"),
+        pytest.param({"context_window_tokens": 10}, id="context-limit"),
+    ],
+)
+async def test_declared_model_bounds_fail_before_a_provider_call(
+    spec_change: dict[str, int]
+) -> None:
+    time = FakeTime()
+    base = routing_config().model_copy(update={"failover": ()})
+    models = dict(base.models)
+    models[CHEAP.model] = models[CHEAP.model].model_copy(update=spec_change)
+    config = base.model_copy(update={"models": models})
+    ledger = MemoryBudgetLedger(clock=time.clock)
+    ledger.add_run(request().run_id, budget_usd=10.0)
+    adapter = FakeProvider(CHEAP)
+    client = RoutedModelClient(
+        config=config,
+        adapters={CHEAP: adapter},
+        ledger=ledger,
+        retry=RetryPolicy(max_retries=0, backoff_base_s=1, backoff_max_s=1, max_reprompts=0),
+        clock=time.clock,
+        sleep=time.sleep,
+        rng=random.Random(1),  # noqa: S311
+        new_id=lambda: "bounded",
+        process_share=1,
+    )
+
+    with pytest.raises(ModelRequestError, match="limit"):
+        await client.complete(request(max_output_tokens=100), Host)
+
+    assert adapter.calls == []
 
 
 # The whole stack with the shipped config, over mocked HTTP

@@ -557,6 +557,7 @@ async def _ask(
         messages=transcript,
         max_output_tokens=role.max_output_tokens,
         script_key=role.script_key(task),
+        routing_key=task.type.value,
     )
     try:
         started = time.monotonic()

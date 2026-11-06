@@ -795,6 +795,8 @@ class TestRecords:
             "cost_usd",
             "wall_s",
             "tokens_by_role",
+            "model_usage",
+            "routing_hash",
             "violations",
             "out_of_scope",
             "stop_signals",

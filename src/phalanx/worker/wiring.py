@@ -55,9 +55,10 @@ from phalanx.events.postgres import PostgresEventLog
 from phalanx.evidence.postgres import PostgresEvidenceStore
 from phalanx.graph.postgres import PostgresGraphStore
 from phalanx.llm.budget import PostgresBudgetLedger
-from phalanx.llm.interface import ModelClient, ModelRole, Provider
+from phalanx.llm.interface import ModelClient, Provider
 from phalanx.llm.router import RoutingConfig, build_routed_client, load_routing_config
 from phalanx.llm.scripted import ScriptedModelClient
+from phalanx.llm.snapshot import freeze_routing
 from phalanx.orchestrator.postgres import PostgresRunFacts, PostgresRunStore
 from phalanx.queue.postgres import PostgresTaskQueue
 from phalanx.sim.interface import Simulator
@@ -194,7 +195,7 @@ def require_real_mode(settings: Settings, routing: RoutingConfig) -> None:
         Provider.OPENAI: settings.openai_api_key,
         Provider.OPENROUTER: settings.openrouter_api_key,
     }
-    providers = {route.provider for role in ModelRole for route in routing.routes_for(role)}
+    providers = {route.provider for route in routing.all_routes()}
     missing = sorted(_KEY_ENV_NAMES[p] for p in providers if held.get(p) is None)
     if missing:
         raise WiringError(f"real mode needs these in the environment: {', '.join(missing)}")
@@ -400,7 +401,6 @@ async def open_worker(
     routing = None
     if options.mode is WorkerMode.REAL:
         routing = load_routing_config(settings.worker_routing_path)
-        require_real_mode(settings, routing)
     scenario = load_scenario(options.scenario_path)
     require_chains_fit(settings, scenario)
     db = await _open_pool(settings)
@@ -408,6 +408,9 @@ async def open_worker(
         stores = _build_stores(db, settings)
         run = await stores.runs.get(options.run_id)
         check_run(run, scenario, options.mode)
+        if routing is not None:
+            routing = await freeze_routing(db, options.run_id, routing)
+            require_real_mode(settings, routing)
         simulator = ScenarioSimulator(scenario, run.seed)
         build_roles = build_baseline_role_resolver if options.baseline else build_role_resolver
         roles = build_roles(

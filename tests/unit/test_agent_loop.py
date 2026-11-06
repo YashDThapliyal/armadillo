@@ -206,6 +206,18 @@ def script(*replies: dict[str, Any], hooks: Hooks | None = None) -> RecordingMod
     return RecordingModel(replies, hooks or {})
 
 
+class OperationalFallbackModel(RecordingModel):
+    """A deterministic successful response served by the configured operational fallback."""
+
+    async def complete[T: BaseModel](
+        self, request: ModelRequest, schema: type[T]
+    ) -> ModelResponse[T]:
+        response = await super().complete(request, schema)
+        return response.model_copy(
+            update={"provider": Provider.OPENROUTER, "model": "z-ai/glm-5.3"}
+        )
+
+
 class RecordingUnitOfWork(MemoryUnitOfWork):
     def __init__(self, state: MemoryState) -> None:
         super().__init__(state)
@@ -447,6 +459,7 @@ async def test_the_configured_output_budget_reaches_the_actual_model_request() -
     await run_clean(rig.deps(model), claimed, FakeRole(plan=node_plan, max_output_tokens=9001))
     assert model.requests, "the agent made at least one model call"
     assert all(request.max_output_tokens == 9001 for request in model.requests)
+    assert all(request.routing_key == TaskType.RECON.value for request in model.requests)
 
 
 async def test_only_the_named_subjects_are_loaded_and_host_port_must_be_asked_for() -> None:
@@ -1063,6 +1076,27 @@ async def test_a_checkpoint_survives_a_later_provider_interruption() -> None:
     recorded = [f.key for f in rig.state.findings.values()]
     assert recorded == ["nginx"]  # the checkpointed finding outlived the interruption
     assert rig.events(EventType.FINDING_CHECKPOINTED)
+    # Downstream chain search reads this shared store, so the finding is eligible immediately. The
+    # checkpoint deliberately does not enqueue a chain search or discovery follow-up of its own.
+    assert [f.key for f in await rig.graph.findings(RUN)] == ["nginx"]
+    assert not any(task.type is TaskType.CHAIN_SEARCH for task in rig.state.tasks.values())
+
+
+async def test_a_checkpoint_served_by_an_operational_fallback_is_unchanged() -> None:
+    """The serving provider is telemetry only: a fallback response takes the identical evidence,
+    fencing, checkpoint-event, and final-merge path as the primary model."""
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    model = OperationalFallbackModel((act(), checkpoint(draft()), final(draft())), {})
+
+    outcome = await run_clean(rig.deps(model), claimed)
+
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert [f.key for f in rig.state.findings.values()] == ["nginx"]
+    events = rig.events(EventType.FINDING_CHECKPOINTED)
+    assert len(events) == 1
+    steps = [parse_payload(event) for event in rig.events(EventType.AGENT_STEP)]
+    assert all(step.provider == Provider.OPENROUTER.value for step in steps)
+    assert all(step.model == "z-ai/glm-5.3" for step in steps)
 
 
 async def test_a_checkpoint_survives_a_later_worker_crash() -> None:

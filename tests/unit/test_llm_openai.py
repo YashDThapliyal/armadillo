@@ -9,6 +9,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, SecretStr
 
+from phalanx.agents.types import AgentStep
 from phalanx.core.errors import (
     MalformedModelOutputError,
     ModelRateLimitedError,
@@ -380,3 +381,61 @@ async def test_base_url_and_provider_params_reach_openrouter_and_report_it() -> 
     assert server.requests[0].url.host == "openrouter.ai"
     assert server.requests[0].headers["authorization"] == f"Bearer {FAKE_KEY}"
     assert response.provider is Provider.OPENROUTER
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url"),
+    [
+        pytest.param(Provider.OPENAI, "https://api.openai.com", id="gpt"),
+        pytest.param(Provider.OPENROUTER, "https://openrouter.ai/api", id="glm-openrouter"),
+    ],
+)
+async def test_agent_step_checkpoint_shape_uses_the_real_provider_contract(
+    provider: Provider, base_url: str
+) -> None:
+    """GPT and GLM's OpenAI-compatible wire contract both accept and return a step containing a
+    real finding alongside an action. This exercises the strict request schema and response parser,
+    not merely ``AgentStep.model_validate``.
+    """
+    output = json.dumps(
+        {
+            "rationale": "save the observed service, then continue",
+            "action": {"tool": "scan", "target": "web-01", "port": None, "path": None,
+                       "token": None, "payload": None},
+            "findings": [
+                {
+                    "kind": "service",
+                    "subject": "web-01",
+                    "key": "nginx",
+                    "title": "nginx service",
+                    "detail": "",
+                    "requires": [],
+                    "grants": [],
+                    "replay": [],
+                    "relations": [],
+                    "evidence": [{"evidence_id": "evidence-1", "quote": "nginx"}],
+                }
+            ],
+        }
+    )
+    server = Server(completion(output))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+        adapter = OpenAIAdapter(
+            client=http,
+            api_key=SecretStr(FAKE_KEY),
+            model=MODEL,
+            timeout=TIMEOUT,
+            deadline_s=DEADLINE_S,
+            base_url=base_url,
+            provider=provider,
+        )
+        structured = StructuredClient(adapter, prices=PRICES, max_reprompts=0)
+        response = await structured.complete(request(), AgentStep)
+
+    schema = server.body()["response_format"]["json_schema"]["schema"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"rationale", "action", "findings"}
+    assert response.output.checkpoints is True
+    assert response.output.action is not None
+    assert [finding.key for finding in response.output.findings or ()] == ["nginx"]
+    assert response.provider is provider

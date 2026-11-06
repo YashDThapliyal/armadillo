@@ -40,6 +40,10 @@ class ModelRequest(Frozen):
     messages: tuple[Message, ...] = Field(min_length=1)
     max_output_tokens: int = Field(ge=1)
     script_key: str = ""
+    # A provider-independent, explicit task category. The router first checks a frozen run's
+    # override for this key, then falls back to ``role``. It is never inferred from a refusal or
+    # from simulator ground truth.
+    routing_key: str = ""
 
 
 class Usage(Frozen):

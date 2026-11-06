@@ -73,7 +73,10 @@ class TestRecordingModelClient:
         assert len(lines) == 2
         first = json.loads(lines[0])
         assert first["role"] == "recon"
+        assert first["routing_key"] == ""
         assert first["script_key"] == "k1"
+        assert first["provider"] == "openai"
+        assert first["model"] == "m"
         assert first["output"] == {"rationale": "said for k1"}
         assert first["usage"]["output_tokens"] == 2
 

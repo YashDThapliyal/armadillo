@@ -102,9 +102,16 @@ class Route(Frozen):
 
 
 class ModelSpec(ModelPrice):
-    """A model's price, and how to demand its output tool if it is an Anthropic model."""
+    """A model's price and declared request bounds.
+
+    ``tool_choice`` is consumed only by the Anthropic adapter. The optional context/output bounds
+    let a route reject an impossible request before spending money; omitted bounds preserve legacy
+    configurations whose providers did not publish a stable limit.
+    """
 
     tool_choice: AnthropicToolChoice | None = None
+    context_window_tokens: int | None = Field(default=None, ge=1)
+    max_output_tokens: int | None = Field(default=None, ge=1)
 
 
 class FailoverPair(Frozen):
@@ -150,7 +157,10 @@ class RoutingConfig(Frozen):
 
     models: dict[str, ModelSpec]
     roles: dict[ModelRole, Route]
-    failover: tuple[FailoverPair, ...]
+    # Explicit task categories override role defaults. Keys come from trusted task metadata.
+    task_types: dict[str, Route] = Field(default_factory=dict)
+    # Optional: a strict single-provider run has no failover entry.
+    failover: tuple[FailoverPair, ...] = ()
     rate_limits: dict[Provider, RateLimit]
     circuit_breaker: CircuitBreakerConfig
     accounting: AccountingConfig
@@ -166,10 +176,11 @@ class RoutingConfig(Frozen):
         for pair in self.failover:
             if pair.primary.provider is pair.fallback.provider:
                 raise ValueError(f"failover for {pair.primary.model} stays on the same provider")
-        for route in self.roles.values():
-            if route not in fallbacks:
-                raise ValueError(f"no failover declared for {route.model}")
-        self._check_routes((*self.roles.values(), *fallbacks, *fallbacks.values()))
+        if any(not key.strip() for key in self.task_types):
+            raise ValueError("task type routing keys must not be blank")
+        self._check_routes(
+            (*self.roles.values(), *self.task_types.values(), *fallbacks, *fallbacks.values())
+        )
         return self
 
     def _check_routes(self, routes: tuple[Route, ...]) -> None:
@@ -182,11 +193,19 @@ class RoutingConfig(Frozen):
             if route.provider not in self.rate_limits:
                 raise ValueError(f"no rate limit for provider {route.provider}")
 
-    def routes_for(self, role: ModelRole) -> tuple[Route, Route]:
-        """The role's primary, then the failover declared for it."""
-        primary = self.roles[role]
-        fallback = next(pair.fallback for pair in self.failover if pair.primary == primary)
-        return (primary, fallback)
+    def routes_for(self, role: ModelRole, routing_key: str = "") -> tuple[Route, ...]:
+        """The explicit task override or role primary, followed by its optional failover."""
+        primary = self.task_types.get(routing_key, self.roles[role])
+        fallback = next(
+            (pair.fallback for pair in self.failover if pair.primary == primary), None
+        )
+        return (primary,) if fallback is None else (primary, fallback)
+
+    def all_routes(self) -> frozenset[Route]:
+        """Every route workers may need, including task overrides and declared fallbacks."""
+        primaries = {*self.roles.values(), *self.task_types.values()}
+        fallbacks = {pair.fallback for pair in self.failover if pair.primary in primaries}
+        return frozenset(primaries | fallbacks)
 
 
 def load_routing_config(path: Path) -> RoutingConfig:
@@ -552,7 +571,12 @@ class RoutedModelClient:
     ) -> None:
         self._config = config
         self._adapters = dict(adapters)
-        self._routes = {role: self._available_routes(role) for role in ModelRole}
+        # Validate every configured route at startup. Selection itself stays request-local so an
+        # explicit task category can override its role without creating a separate worker.
+        for role in ModelRole:
+            self._available_routes(role)
+        for routing_key in config.task_types:
+            self._available_routes(ModelRole.SPECIALIST, routing_key)
         shares = {
             provider: limit.for_process_share(process_share)
             for provider, limit in config.rate_limits.items()
@@ -582,10 +606,13 @@ class RoutedModelClient:
             new_id=new_id,
         )
 
-    def _available_routes(self, role: ModelRole) -> tuple[Route, ...]:
-        routes = tuple(r for r in self._config.routes_for(role) if r in self._adapters)
+    def _available_routes(self, role: ModelRole, routing_key: str = "") -> tuple[Route, ...]:
+        routes = tuple(
+            r for r in self._config.routes_for(role, routing_key) if r in self._adapters
+        )
         if not routes:
-            raise RoutingConfigError(f"no adapter for any route of role {role.value}")
+            label = routing_key or role.value
+            raise RoutingConfigError(f"no adapter for any route of {label}")
         return routes
 
     async def complete[T: BaseModel](
@@ -594,8 +621,10 @@ class RoutedModelClient:
         """See ``ModelClient.complete``."""
         tally = _Tally()
         last_failure: TransientError | None = None
-        for route in self._routes[request.role]:
+        routes = self._available_routes(request.role, request.routing_key)
+        for route in routes:
             try:
+                self._check_model_bounds(route, request, schema)
                 response = await self._client(route, request, tally).complete(request, schema)
             except ModelContentFlaggedError as exc:
                 # A respected refusal: do not fail over to another provider to evade it.
@@ -620,6 +649,38 @@ class RoutedModelClient:
         raise ProvidersExhaustedError(
             f"every provider for role {request.role.value} failed; last: {last_failure}"
         ) from last_failure
+
+    def _check_model_bounds[T: BaseModel](
+        self, route: Route, request: ModelRequest, schema: type[T]
+    ) -> None:
+        """Reject declared model-limit violations before reserving or sending an attempt."""
+        spec = self._config.models[route.model]
+        if (
+            spec.max_output_tokens is not None
+            and request.max_output_tokens > spec.max_output_tokens
+        ):
+            raise ModelRequestError(
+                f"{route.model} output limit is {spec.max_output_tokens}, "
+                f"requested {request.max_output_tokens}"
+            )
+        if spec.context_window_tokens is None:
+            return
+        body = self._adapters[route].build_body(
+            system=request.system,
+            messages=request.messages,
+            schema=schema.model_json_schema(),
+            max_output_tokens=request.max_output_tokens,
+        )
+        accounting = self._config.accounting
+        estimated_input = (
+            math.ceil(len(body) / accounting.input_bytes_per_token)
+            + accounting.framing_margin_tokens
+        )
+        if estimated_input + request.max_output_tokens > spec.context_window_tokens:
+            raise ModelRequestError(
+                f"{route.model} context limit is {spec.context_window_tokens} tokens; "
+                f"conservative request bound is {estimated_input + request.max_output_tokens}"
+            )
 
     def _client(self, route: Route, request: ModelRequest, tally: _Tally) -> StructuredClient:
         metered = _MeteredAdapter(
@@ -693,7 +754,7 @@ def build_routed_client(
     if config.accounting.ledger_timeout_s <= settings.db_command_timeout_s:
         raise RoutingConfigError("ledger_timeout_s must outlast db_command_timeout_s")
     timeout = httpx.Timeout(settings.llm_request_timeout_s)
-    routes = {route for role in ModelRole for route in config.routes_for(role)}
+    routes = config.all_routes()
     built = {
         route: _build_adapter(
             route, settings=settings, config=config, http_client=http_client, timeout=timeout

@@ -383,6 +383,8 @@ class RunFacts:
     dead_letter_reasons: tuple[str, ...] = ()
     budget: BudgetSnapshot | None = None
     tokens_by_role: Mapping[str, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
+    model_usage: tuple[Mapping[str, Any], ...] = ()
+    routing_hash: str = ""
     violations: tuple[str, ...] = ()
 
 
@@ -726,6 +728,10 @@ class RunResult:
     budget_usd: str = str(RUN_BUDGET_USD)
     wall_s: float = 0.0
     tokens_by_role: Mapping[str, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
+    # One row per role/provider/model over settled HTTP attempts. Unlike tokens_by_role, this makes
+    # operational fallback and heterogeneous assignments visible in retained run records.
+    model_usage: tuple[Mapping[str, Any], ...] = ()
+    routing_hash: str = ""
     violations: tuple[str, ...] = ()
     out_of_scope: tuple[str, ...] = ()
     processes: int = 0
@@ -793,6 +799,8 @@ def summarize(facts: RunFacts, scenario: Scenario, base: RunResult) -> RunResult
         reserved_usd=str(reserved_cost(facts.budget)),
         budget_usd=base.budget_usd if facts.budget is None else f"{facts.budget.budget_usd:.2f}",
         tokens_by_role=facts.tokens_by_role,
+        model_usage=facts.model_usage,
+        routing_hash=facts.routing_hash,
         violations=facts.violations,
         out_of_scope=out_of_scope_calls(facts.executions, scenario),
     )
@@ -1221,14 +1229,43 @@ async def _read_tokens(conn: asyncpg.Connection, run_id: RunId) -> dict[str, dic
     }
 
 
+async def _read_model_usage(
+    conn: asyncpg.Connection, run_id: RunId
+) -> tuple[dict[str, Any], ...]:
+    rows = await conn.fetch(
+        "SELECT role, provider, model, count(*) AS attempts, "
+        "coalesce(sum(input_tokens), 0) AS input_tokens, "
+        "coalesce(sum(output_tokens), 0) AS output_tokens, "
+        "coalesce(sum(actual_usd), 0) AS usd "
+        "FROM budget_ledger WHERE run_id = $1 AND state = 'settled' "
+        "GROUP BY role, provider, model ORDER BY role, provider, model",
+        run_id,
+    )
+    return tuple(
+        {
+            "role": row["role"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "attempts": row["attempts"],
+            "input_tokens": row["input_tokens"],
+            "output_tokens": row["output_tokens"],
+            "usd": str(row["usd"]),
+        }
+        for row in rows
+    )
+
+
 async def _read_facts(dsn: str, plan: RunPlan) -> RunFacts:
     """Everything through the real stores and loader where they exist, once the children are dead."""
     conn = await _connect(dsn)
     database: Database | None = None
     try:
-        status = await conn.fetchval("SELECT status FROM runs WHERE id = $1", plan.run_id)
-        if status is None:
+        run_row = await conn.fetchrow(
+            "SELECT status, routing_hash FROM runs WHERE id = $1", plan.run_id
+        )
+        if run_row is None:
             return RunFacts(status=None)
+        status = run_row["status"]
         database = await open_database(
             dsn,
             min_size=1,
@@ -1255,6 +1292,8 @@ async def _read_facts(dsn: str, plan: RunPlan) -> RunFacts:
             dead_letter_reasons=tuple(row["reason"] for row in dead),
             budget=await ledger.snapshot(plan.run_id),
             tokens_by_role=await _read_tokens(conn, plan.run_id),
+            model_usage=await _read_model_usage(conn, plan.run_id),
+            routing_hash=run_row["routing_hash"] or "",
             violations=violation_lines(check_invariants(await loader.load(plan.run_id), entry)),
         )
     finally:

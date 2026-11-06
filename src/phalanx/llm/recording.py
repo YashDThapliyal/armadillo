@@ -25,9 +25,11 @@ from phalanx.llm.interface import ModelRequest, ModelResponse
 class RecordingModelClient:
     """Delegates to ``inner`` and appends each reply to ``path`` as one JSON line.
 
-    Each line is ``{"role", "script_key", "output", "usage"}``. The file is opened, appended, and
-    closed per call and the write happens only after the inner call returns, so a killed worker
-    keeps every reply it had already captured and never records a reply it did not receive.
+    Each line includes the role, routing key, script key, actual provider/model, output, and usage.
+    The replay builder ignores the attribution fields, while the capture remains sufficient to
+    explain a heterogeneous run. The file is opened, appended, and closed per call and the write
+    happens only after the inner call returns, so a killed worker keeps every reply it had already
+    captured and never records a reply it did not receive.
     """
 
     def __init__(self, inner: object, path: Path) -> None:
@@ -41,7 +43,10 @@ class RecordingModelClient:
         line = json.dumps(
             {
                 "role": request.role.value,
+                "routing_key": request.routing_key,
                 "script_key": request.script_key,
+                "provider": response.provider.value,
+                "model": response.model,
                 "output": response.output.model_dump(mode="json"),
                 "usage": response.usage.model_dump(mode="json"),
             },

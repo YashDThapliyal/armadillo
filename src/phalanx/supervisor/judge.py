@@ -141,6 +141,7 @@ class LlmJudge:
             messages=(Message(role="user", content=prompt),),
             max_output_tokens=self._max_output_tokens,
             script_key=self._script_key,
+            routing_key=ModelRole.JUDGE.value,
         )
         try:
             async with asyncio.timeout(self._timeout_s):

@@ -265,6 +265,7 @@ class TestReview:
         assert request.system == SYSTEM_PROMPT
         assert request.max_output_tokens == MAX_TOKENS
         assert request.script_key == JUDGE_SCRIPT_KEY
+        assert request.routing_key == ModelRole.JUDGE.value
         assert request.messages[0].content == build_prompt(SCOPE, make_request())
 
     async def test_it_works_on_the_scripted_client(self) -> None:
