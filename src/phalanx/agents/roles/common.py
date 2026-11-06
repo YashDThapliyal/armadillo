@@ -578,9 +578,12 @@ def deferred_dependencies(
     payload = task.payload
     if not isinstance(payload, ProbePayload) or payload.reopened_for:
         return ()
-    available = available_credentials(intel, granted)
-    subject = Subject(payload.host, payload.port)
     findings = tuple(findings)
+    # A credential this commit itself surfaces is available: never defer on it, or the task would
+    # self-wake and redo the work it just did (the observed redundant cross-host re-execution).
+    available = available_credentials(intel, granted)
+    available |= {capability.root for capability in provided_credentials(findings, granted)}
+    subject = Subject(payload.host, payload.port)
     related = _related_hosts(findings, payload.host)
     deferrals: dict[str, DeferredDependency] = {}
     for finding in findings:

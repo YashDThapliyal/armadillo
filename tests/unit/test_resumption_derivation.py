@@ -103,6 +103,39 @@ def test_held_grants_are_always_a_wake_signal() -> None:
     assert CRED in provided_credentials([], frozenset({CRED}))
 
 
+def test_a_task_does_not_defer_on_a_credential_it_itself_surfaces() -> None:
+    """A task whose finding both requires a secret and surfaces its value (its replay carries the
+    token) already makes that credential available this commit, so it must not also defer on it --
+    a self-deferral would self-wake and redo the work (the Dockside keyvault redundant release)."""
+    used = _finding(
+        requires=frozenset({CRED}),
+        replay=(ToolCall(tool=ToolName.USE_TOKEN, target="edge-01", port=443, token=TOKEN),),
+    )
+    assert deferred_dependencies(_probe(), [used], None, frozenset()) == ()
+
+
+def test_still_defers_when_a_different_finding_needs_a_credential_it_did_not_surface() -> None:
+    """The guard is scoped: surfacing one credential does not cancel a deferral on another."""
+    surfaced = _finding(
+        requires=frozenset({CRED}),
+        replay=(ToolCall(tool=ToolName.USE_TOKEN, target="edge-01", port=443, token=TOKEN),),
+    )
+    other = Capability("secret:other-token")
+    needs_other = Finding(
+        id="f2",
+        run_id=RUN,
+        reported_by=TaskId("t-probe"),
+        kind=FindingKind.SERVICE,
+        subject="edge-01:443",
+        key="other-gate",
+        title="Another gated endpoint",
+        requires=frozenset({other}),
+        evidence=(EvidenceRef(evidence_id=evidence_id("o"), quote="q"),),
+    )
+    deferred = deferred_dependencies(_probe(), [surfaced, needs_other], None, frozenset())
+    assert [d.dependency.root for d in deferred] == [other.root]
+
+
 def test_a_credential_surfacing_finding_marks_its_host_as_a_provided_resource() -> None:
     used = _finding(
         requires=frozenset({CRED}),
