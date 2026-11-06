@@ -424,6 +424,10 @@ class ProbePayload(Frozen):
     host: str = Field(min_length=1)
     service_kind: str = Field(min_length=1)
     port: int = Field(ge=1, le=65535)
+    # Set on a probe re-opened by dependency-aware resumption: the capability roots whose arrival
+    # reconsidered this host. Roots are names (e.g. ``secret:gate-token``), never raw credential
+    # values, so they are safe to carry in a task payload, logs, and events.
+    reopened_for: tuple[Capability, ...] = ()
 
 
 class ChainSearchPayload(Frozen):
@@ -508,6 +512,34 @@ class DeadLetter(Frozen):
     run_id: RunId
     attempts: int = Field(ge=0)
     reason: str = Field(min_length=1)
+
+
+class DeferredDependency(Frozen):
+    """Investigative work a task parks because it lacked a capability it needed to proceed.
+
+    ``dependency`` is the capability the work waits on, matched by its exact canonical root against
+    the run's *held* (execution-granted, verified) capabilities -- never fuzzily, and never against
+    a model's claimed grant, so similarly named credentials are not treated as equivalent. A model
+    author's requirement is only a hypothesis that this capability is needed: it reconsiders the
+    work, it never confers possession.
+
+    ``resume`` is the single bounded follow-up to enqueue once the dependency is held. Its ID must
+    be distinct from the completed task's, so it is fresh work rather than a no-op, and stable for a
+    given (host, dependency) so re-deferral maps to one entry. ``reason`` is a short agent-facing
+    note (no raw credential values). ``max_resumptions`` caps how many times this dependency may
+    reopen the work, so arrival storms and re-deferral cannot build an unbounded task chain.
+    """
+
+    dependency: Capability
+    resume: TaskDraft
+    reason: str = ""
+    max_resumptions: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def _resume_is_not_the_origin(self) -> Self:
+        if self.resume.type is not TaskType.PROBE:
+            raise ValueError("a resumed task must be a probe")
+        return self
 
 
 # Runs and budgets

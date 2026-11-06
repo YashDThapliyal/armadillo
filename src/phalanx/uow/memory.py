@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -63,6 +63,18 @@ Clock = Callable[[], datetime]
 ExecutionKey = tuple[TaskId, int, int]
 
 
+@dataclass(frozen=True)
+class DeferredRow:
+    """A parked dependency: the capability waited on, the bounded follow-up, and how often it has
+    fired. Keyed in ``MemoryState`` by ``(run_id, resume.id)``, so re-deferring the same work is one
+    row and two consumers waiting on one capability keep separate budgets."""
+
+    dependency_root: str
+    resume: TaskDraft
+    resumptions_used: int = 0
+    max_resumptions: int = 1
+
+
 @dataclass
 class MemoryState:
     """Every table of the fake database. Dict insertion order stands in for ``created_at`` order."""
@@ -81,6 +93,11 @@ class MemoryState:
     executions: dict[ExecutionKey, ToolExecution] = field(default_factory=dict)
     events: list[Event] = field(default_factory=list)
     event_keys: set[tuple[RunId, str]] = field(default_factory=set)
+    deferred_work: dict[tuple[RunId, TaskId], DeferredRow] = field(default_factory=dict)
+    # Capability roots made available (held or value-surfaced) across a run, so a dependency that
+    # registers after its evidence arrived still sees it. Held caps alone would miss a surfaced
+    # credential value, so this is kept apart from ``capabilities``.
+    provided: dict[RunId, set[str]] = field(default_factory=dict)
     open_transactions: set[int] = field(default_factory=set)
     last_tx: int = 0
     last_seq: int = 0
@@ -339,6 +356,52 @@ def append_event(state: MemoryState, draft: EventDraft, tx: int) -> None:
     )
 
 
+# Deferred-dependency resumption
+def _wake_deferred(state: MemoryState, key: tuple[RunId, TaskId], max_attempts: int) -> int:
+    """Enqueue a parked row's follow-up once, within its budget. Idempotent: the resume ID is
+    stable, so a repeated wake is a no-op, and the budget stops it even if the task row is gone."""
+    row = state.deferred_work.get(key)
+    if row is None or row.resumptions_used >= row.max_resumptions:
+        return 0
+    created = insert_task(state, row.resume, max_attempts)
+    state.deferred_work[key] = replace(row, resumptions_used=row.resumptions_used + 1)
+    return int(created)
+
+
+def _register_and_wake(state: MemoryState, commit: TaskCommit, max_attempts: int) -> int:
+    """Record what this commit provides, register its deferrals, and wake whatever now matches.
+
+    The availability set is read *after* this commit's own provisions are recorded, so the opposite
+    order -- the capability already available when the work registers -- wakes immediately. Matching
+    is on the exact canonical capability root only: a model's claim never confers possession, and a
+    differently named credential is never treated as equivalent.
+    """
+    run_id = commit.lease.run_id
+    provided_now = {capability.root for capability in commit.granted}
+    provided_now |= {capability.root for capability in commit.provides}
+    available = state.provided.setdefault(run_id, set())
+    fresh = provided_now - available
+    available |= provided_now
+
+    woken = 0
+    for dependency in commit.deferred:
+        key = (run_id, dependency.resume.id)
+        state.deferred_work.setdefault(
+            key,
+            DeferredRow(
+                dependency_root=dependency.dependency.root,
+                resume=dependency.resume,
+                max_resumptions=dependency.max_resumptions,
+            ),
+        )
+        if dependency.dependency.root in available:
+            woken += _wake_deferred(state, key, max_attempts)
+    for key, row in list(state.deferred_work.items()):
+        if key[0] == run_id and row.dependency_root in fresh:
+            woken += _wake_deferred(state, key, max_attempts)
+    return woken
+
+
 # The commit
 def _check_commit(state: MemoryState, commit: TaskCommit, max_attempts: int) -> None:
     """Everything a commit can be refused for, so that applying it afterwards cannot fail."""
@@ -348,6 +411,8 @@ def _check_commit(state: MemoryState, commit: TaskCommit, max_attempts: int) -> 
     _check_chains(state, commit.chains, {finding.id: finding for finding in commit.findings})
     for draft in commit.follow_ups:
         check_task_draft(state, draft, max_attempts)
+    for dependency in commit.deferred:
+        check_task_draft(state, dependency.resume, max_attempts)
     check_events(state, commit.events)
 
 
@@ -363,6 +428,7 @@ def _apply_commit(
     for chain in commit.chains:
         _merge_chain(state, chain)
     new_tasks = sum(insert_task(state, draft, max_attempts) for draft in commit.follow_ups)
+    new_tasks += _register_and_wake(state, commit, max_attempts)
     tx = next_tx(state)
     for event in commit.events:
         append_event(state, event, tx)
@@ -388,6 +454,7 @@ def _require_one_run(commit: TaskCommit) -> None:
         *(edge.run_id for edge in commit.edges),
         *(chain.run_id for chain in commit.chains),
         *(draft.run_id for draft in commit.follow_ups),
+        *(dependency.resume.run_id for dependency in commit.deferred),
         *(event.run_id for event in commit.events),
     }
     foreign = named - {commit.lease.run_id}

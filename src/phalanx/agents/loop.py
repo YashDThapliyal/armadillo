@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from phalanx.agents.roles.common import (
     assemble_intel,
     parse_subject,
+    provided_credentials,
     resolve_assigned_port,
     resolve_replay_ports,
 )
@@ -815,6 +816,8 @@ async def _build_commit(
         chains=plan.chains,
         follow_ups=follow_ups,
         events=_commit_events(claimed, context, findings, plan, follow_ups),
+        provides=provided_credentials(findings, granted),
+        deferred=plan.deferred,
     )
 
 

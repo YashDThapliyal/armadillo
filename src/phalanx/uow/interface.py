@@ -7,6 +7,7 @@ from typing import Protocol
 from phalanx.core.types import (
     Capability,
     Chain,
+    DeferredDependency,
     EventDraft,
     Finding,
     Frozen,
@@ -28,6 +29,16 @@ class TaskCommit(Frozen):
     chains: tuple[Chain, ...] = ()
     follow_ups: tuple[TaskDraft, ...] = ()
     events: tuple[EventDraft, ...] = ()
+    # Capabilities this commit makes available to the rest of the run as verified evidence: the
+    # execution-granted ``granted`` are always included, plus any whose concrete value a finding
+    # here first surfaced (an execution-backed observed value). This is the wake signal matched
+    # against parked dependencies by exact canonical root; it never confers possession.
+    provides: frozenset[Capability] = frozenset()
+    # Work this task parked because a capability it needed was not available. Registered in the same
+    # transaction, and woken (its ``resume`` enqueued) either now, if the capability is already
+    # available, or by a later commit that provides it -- so registration and wake-up share the
+    # queue's transaction and cannot lose a notification between them.
+    deferred: tuple[DeferredDependency, ...] = ()
 
 
 class CommitResult(Frozen):

@@ -17,6 +17,7 @@ from phalanx.core.ids import edge_id, node_id, normalize_target, task_id, tool_c
 from phalanx.core.types import (
     Capability,
     ChainHop,
+    DeferredDependency,
     EdgeId,
     EdgeKind,
     EvidenceId,
@@ -494,6 +495,88 @@ def discovery_follow_ups(
         if draft.id != own_task:
             unique.setdefault(draft.id, draft)
     return tuple(unique.values())
+
+
+def _value_credential_roots(intel: DiscoveredIntel | None) -> set[str]:
+    """Secret-capability roots the run has seen a concrete value for (``root = value`` entries)."""
+    if intel is None:
+        return set()
+    return {item.split(" = ", 1)[0] for item in intel.observed_values}
+
+
+def available_credentials(
+    intel: DiscoveredIntel | None, granted: frozenset[Capability]
+) -> set[str]:
+    """Credential roots the swarm can actually use now: execution-held, this attempt's grants, or
+    a concrete value already surfaced. A bare observed identity (a name, no value) is not here."""
+    held = set(intel.held_capabilities) if intel is not None else set()
+    return held | {capability.root for capability in granted} | _value_credential_roots(intel)
+
+
+def provided_credentials(
+    findings: Iterable[Finding], granted: frozenset[Capability]
+) -> frozenset[Capability]:
+    """Credentials this attempt makes available to the run: execution-held grants, plus any secret
+    whose concrete value one of these findings surfaces in a replay call (execution-backed). This
+    is the wake signal for parked dependencies -- evidence, never a conferral of possession."""
+    provided = set(granted)
+    for finding in findings:
+        if not _first_token(finding.replay):
+            continue
+        provided.update(
+            capability
+            for capability in (*finding.requires, *finding.grants)
+            if capability.kind == _SECRET_KIND
+        )
+    return frozenset(provided)
+
+
+def deferred_dependencies(
+    task: Task,
+    findings: Iterable[Finding],
+    intel: DiscoveredIntel | None,
+    granted: frozenset[Capability],
+) -> tuple[DeferredDependency, ...]:
+    """Credentials a probe's findings say it needed but the run could not supply yet.
+
+    A finding's ``requires`` is the model's hypothesis about what the host's next step needs; it is
+    used only to reconsider the work later, never as a held grant. One deferral per missing secret
+    root, resuming a fresh probe of this host. A probe that is itself a resumption never defers
+    again, so arrival of new evidence cannot build an unbounded chain.
+    """
+    payload = task.payload
+    if not isinstance(payload, ProbePayload) or payload.reopened_for:
+        return ()
+    available = available_credentials(intel, granted)
+    subject = Subject(payload.host, payload.port)
+    deferrals: dict[str, DeferredDependency] = {}
+    for finding in findings:
+        for capability in finding.requires:
+            if capability.kind != _SECRET_KIND or capability.root in available:
+                continue
+            deferrals.setdefault(
+                capability.root,
+                DeferredDependency(
+                    dependency=capability,
+                    resume=TaskDraft(
+                        id=task_id(
+                            task.run_id,
+                            TaskType.PROBE,
+                            f"{subject.label}#resume:{capability.root}",
+                        ),
+                        run_id=task.run_id,
+                        type=TaskType.PROBE,
+                        payload=ProbePayload(
+                            host=payload.host,
+                            service_kind=payload.service_kind,
+                            port=payload.port,
+                            reopened_for=(capability,),
+                        ),
+                    ),
+                    reason=f"reopened because {capability.root} became available",
+                ),
+            )
+    return tuple(deferrals.values())
 
 
 def hop_view(

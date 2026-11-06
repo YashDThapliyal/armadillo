@@ -15,6 +15,7 @@ from pydantic import Field, model_validator
 from phalanx.core.types import (
     Capability,
     Chain,
+    DeferredDependency,
     EventDraft,
     Finding,
     FindingDraft,
@@ -150,6 +151,9 @@ class CommitPlan(Frozen):
     follow_ups: tuple[TaskDraft, ...] = ()
     chains: tuple[Chain, ...] = ()
     events: tuple[EventDraft, ...] = ()
+    # Investigative work this task parks on an unmet capability dependency; the loop passes it
+    # through to the commit, which registers and wakes it transactionally.
+    deferred: tuple[DeferredDependency, ...] = ()
 
 
 class Role(Protocol):

@@ -130,6 +130,38 @@ SELECT id FROM tasks WHERE run_id = $1 AND type = 'chain_search' AND status = 'p
 
 _TASK_EXISTS = "SELECT id FROM tasks WHERE id = $1"
 
+# Dependency-aware resumption. A per-(run, capability) advisory lock, taken before any row write,
+# serializes a provider and a waiter on the same capability so neither misses the other's row --
+# the lost-notification window the memory store closes with its single transaction lock.
+_CAP_ADVISORY_LOCK = "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))"
+
+_INSERT_PROVIDED = """
+INSERT INTO provided_capabilities (run_id, capability_root) VALUES ($1, $2)
+ON CONFLICT DO NOTHING
+RETURNING capability_root
+"""
+
+_PROVIDED_EXISTS = "SELECT 1 FROM provided_capabilities WHERE run_id = $1 AND capability_root = $2"
+
+_INSERT_DEFERRED = """
+INSERT INTO deferred_work (run_id, resume_task_id, dependency_root, resume_payload, max_resumptions)
+VALUES ($1, $2, $3, $4::jsonb, $5)
+ON CONFLICT DO NOTHING
+"""
+
+_DEFERRED_FOR_CAP = """
+SELECT resume_task_id FROM deferred_work
+WHERE run_id = $1 AND dependency_root = $2 AND resumptions_used < max_resumptions
+"""
+
+# One statement does the bound check and the increment, so a wake cannot run past its budget even
+# under a retry. It returns the payload only when a resume is owed.
+_CLAIM_RESUMPTION = """
+UPDATE deferred_work SET resumptions_used = resumptions_used + 1
+WHERE run_id = $1 AND resume_task_id = $2 AND resumptions_used < max_resumptions
+RETURNING resume_payload
+"""
+
 
 def _require_one_run(commit: TaskCommit) -> None:
     """A task's results belong to the task's run. Refused before the database is touched."""
@@ -139,6 +171,7 @@ def _require_one_run(commit: TaskCommit) -> None:
         *(edge.run_id for edge in commit.edges),
         *(chain.run_id for chain in commit.chains),
         *(draft.run_id for draft in commit.follow_ups),
+        *(dependency.resume.run_id for dependency in commit.deferred),
         *(event.run_id for event in commit.events),
     }
     foreign = named - {commit.lease.run_id}
@@ -278,6 +311,69 @@ async def _insert_task(conn: DbConnection, draft: TaskDraft, max_attempts: int) 
     return inserted is not None
 
 
+def _touched_capability_roots(commit: TaskCommit) -> list[str]:
+    """Every capability root this commit provides or waits on, sorted. Advisory locks are taken in
+    this order by every commit, so two commits touching a shared capability cannot deadlock."""
+    roots = {capability.root for capability in commit.granted}
+    roots |= {capability.root for capability in commit.provides}
+    roots |= {dependency.dependency.root for dependency in commit.deferred}
+    return sorted(roots)
+
+
+async def _lock_capabilities(conn: DbConnection, run_id: RunId, roots: Sequence[str]) -> None:
+    for root in roots:
+        await conn.execute(_CAP_ADVISORY_LOCK, run_id, root)
+
+
+async def _wake_one(
+    conn: DbConnection, run_id: RunId, resume_task_id: str, max_attempts: int
+) -> int:
+    """Claim one resumption within budget and enqueue its probe. Idempotent: the resume id is
+    stable, so a re-enqueue is a no-op, and the budget stops it even then."""
+    payload = await conn.fetchval(_CLAIM_RESUMPTION, run_id, resume_task_id)
+    if payload is None:
+        return 0
+    payload_json = payload if isinstance(payload, str) else json.dumps(payload)
+    inserted = await conn.fetchval(
+        _INSERT_TASK, resume_task_id, run_id, TaskType.PROBE.value, payload_json, max_attempts
+    )
+    return int(inserted is not None)
+
+
+async def _register_and_wake(conn: DbConnection, commit: TaskCommit, max_attempts: int) -> int:
+    """Record what this commit provides, register its deferrals, and wake whatever now matches.
+
+    Advisory locks for every touched capability are already held, so a provider and a waiter on the
+    same capability are serialized: one commits its row before the other reads, and neither loses
+    the notification. Matching is on the exact canonical root -- a claim never confers possession,
+    and a differently named credential is never treated as equivalent.
+    """
+    run_id = commit.lease.run_id
+    provided = {capability.root for capability in commit.granted}
+    provided |= {capability.root for capability in commit.provides}
+    fresh = [
+        row["capability_root"]
+        for root in sorted(provided)
+        if (row := await conn.fetchrow(_INSERT_PROVIDED, run_id, root)) is not None
+    ]
+    woken = 0
+    for dependency in commit.deferred:
+        await conn.execute(
+            _INSERT_DEFERRED,
+            run_id,
+            dependency.resume.id,
+            dependency.dependency.root,
+            dependency.resume.payload.model_dump_json(),
+            dependency.max_resumptions,
+        )
+        if await conn.fetchval(_PROVIDED_EXISTS, run_id, dependency.dependency.root) is not None:
+            woken += await _wake_one(conn, run_id, dependency.resume.id, max_attempts)
+    for root in fresh:
+        for row in await conn.fetch(_DEFERRED_FOR_CAP, run_id, root):
+            woken += await _wake_one(conn, run_id, row["resume_task_id"], max_attempts)
+    return woken
+
+
 class PostgresUnitOfWork(UnitOfWork):
     """The only way an agent's results reach shared state."""
 
@@ -303,6 +399,9 @@ class PostgresUnitOfWork(UnitOfWork):
         lease = commit.lease
         if not await _holds_fence(conn, lease):
             return CommitResult(already_committed=True)
+        # Taken right after the fence, before any row write, so a provider and a waiter on the same
+        # capability serialize here and cannot deadlock with the finding or chain-search row locks.
+        await _lock_capabilities(conn, lease.run_id, _touched_capability_roots(commit))
         if commit.findings:
             await _check_reporters(conn, lease.run_id, commit.findings)
             await _check_citations(conn, lease.run_id, commit.findings)
@@ -313,6 +412,7 @@ class PostgresUnitOfWork(UnitOfWork):
         for chain in sorted(commit.chains, key=lambda c: c.id):
             await _write_chain(conn, chain)
         new_tasks = await self._write_follow_ups(conn, commit.follow_ups, max_attempts)
+        new_tasks += await _register_and_wake(conn, commit, max_attempts)
         for event in commit.events:
             await write_event(conn, event)
         await _complete(conn, lease)

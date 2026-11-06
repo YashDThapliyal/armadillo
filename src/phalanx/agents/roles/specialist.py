@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from phalanx.agents.prompts import specialist_prompt
 from phalanx.agents.roles.common import (
+    deferred_dependencies,
     discovery_follow_ups,
     findings_subjects,
     parse_subject,
@@ -61,4 +62,7 @@ class SpecialistRole:
         subjects = (*(() if probed is None else (probed,)), *findings_subjects(context.findings))
         nodes, edges = subject_graph(task.run_id, subjects, status=NodeStatus.PROBED)
         follow_ups = discovery_follow_ups(task.run_id, task.id, context.findings, context.granted)
-        return CommitPlan(nodes=nodes, edges=edges, follow_ups=follow_ups)
+        deferred = deferred_dependencies(
+            task, context.findings, context.context.intel, context.granted
+        )
+        return CommitPlan(nodes=nodes, edges=edges, follow_ups=follow_ups, deferred=deferred)
