@@ -214,6 +214,7 @@ PAYLOAD_MODELS: Mapping[EventType, type[Frozen]] = MappingProxyType(
         EventType.NODE_UPSERTED: NodeUpserted,
         EventType.EDGE_UPSERTED: EdgeUpserted,
         EventType.FINDING_RECORDED: FindingRecorded,
+        EventType.FINDING_CHECKPOINTED: FindingRecorded,
         EventType.CHAIN_PROPOSED: ChainProposed,
         EventType.CHAIN_VALIDATED: ChainValidated,
         EventType.CHAIN_REJECTED: ChainRejected,

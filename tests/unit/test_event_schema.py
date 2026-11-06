@@ -44,6 +44,9 @@ def test_fixture_covers_every_event_the_ui_renders(events: list[Event]) -> None:
     assert seen >= set(EventType) - {
         EventType.TASK_DEAD,
         EventType.CHAIN_REJECTED,
+        # The incremental-checkpoint event exists for the UI to adopt, but the UI is unchanged this
+        # sprint, so it is not yet in the render fixture (like TASK_DEAD and CHAIN_REJECTED).
+        EventType.FINDING_CHECKPOINTED,
     }
 
 

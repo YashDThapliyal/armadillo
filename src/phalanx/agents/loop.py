@@ -123,7 +123,7 @@ from phalanx.llm.interface import Message, ModelClient, ModelRequest
 from phalanx.queue.interface import TaskQueue
 from phalanx.supervisor.interface import ActionContext, ExecutionLog, ToolGate
 from phalanx.supervisor.supervisor import RULE_BUDGET_HELD, RULE_BUDGET_SPENT
-from phalanx.uow.interface import CommitResult, TaskCommit, UnitOfWork
+from phalanx.uow.interface import CheckpointCommit, CommitResult, TaskCommit, UnitOfWork
 
 __all__ = ["AgentDeps", "LoopConfig", "run_task"]
 
@@ -426,6 +426,30 @@ async def _reason_and_act(
             deps, claimed, role, turn, reply.rationale, config, model_latency_ms, provider, model
         )
         said = Message(role="assistant", content=reply.model_dump_json())
+        # Findings present: validate them against the evidence rule first. Alone, they are the final
+        # answer. Alongside an action, they are checkpointed now (persisted durably) and the task
+        # keeps going -- the incremental submission point. Either way, a rejected finding re-prompts
+        # and nothing is checkpointed or acted on this turn.
+        if reply.findings is not None:
+            drafts = reply.findings
+            task_host = deps.host_catalog.host(getattr(claimed.task.payload, "host", "") or "")
+            problems = await _citation_problems(
+                deps.evidence, claimed.task.run_id, drafts, task_host, deps.host_catalog
+            )
+            if problems:
+                rejections += 1
+                if rejections > config.max_finding_reprompts:
+                    raise FindingRejectedError(f"evidence rule: {problems[0]}")
+                transcript = (
+                    *transcript,
+                    said,
+                    Message(role="user", content=_render_rejection(problems)),
+                )
+                continue
+            supported = await _with_supported_relations(deps.evidence, claimed.task.run_id, drafts)
+            if reply.action is None:
+                return supported  # the final answer: the caller commits and completes the task
+            await _checkpoint(deps, context, claimed, role, supported)
         if reply.action is not None:
             if steps >= config.max_steps:
                 raise StepBudgetExceededError(f"used all {config.max_steps} tool steps")
@@ -437,18 +461,6 @@ async def _reason_and_act(
             _require_decision(gated.verdict, steps)
             steps += 1
             answer = _render_outcome(gated, config.max_steps - steps)
-        else:
-            drafts = reply.findings or ()
-            task_host = deps.host_catalog.host(getattr(claimed.task.payload, "host", "") or "")
-            problems = await _citation_problems(
-                deps.evidence, claimed.task.run_id, drafts, task_host, deps.host_catalog
-            )
-            if not problems:
-                return await _with_supported_relations(deps.evidence, claimed.task.run_id, drafts)
-            rejections += 1
-            if rejections > config.max_finding_reprompts:
-                raise FindingRejectedError(f"evidence rule: {problems[0]}")
-            answer = _render_rejection(problems)
         transcript = (*transcript, said, Message(role="user", content=answer))
     raise AssertionError("unreachable")  # pragma: no cover
 
@@ -820,6 +832,67 @@ async def _build_commit(
         provides=provided_credentials(findings, granted),
         provides_resources=provided_resource_hosts(findings),
         deferred=plan.deferred,
+    )
+
+
+async def _checkpoint(
+    deps: AgentDeps,
+    context: TaskContext,
+    claimed: ClaimedTask,
+    role: Role,
+    drafts: Sequence[FindingDraft],
+) -> None:
+    """Persist the findings an agent has produced so far, durably and mid-task, then return so the
+    task keeps investigating. Built like a commit but carrying only durability fields, and applied
+    through ``UnitOfWork.checkpoint`` -- fenced, idempotent, and never completing the task. Follow-
+    ups, chains, and deferrals are left for conclusion; a checkpointed finding re-committed then is
+    an idempotent merge.
+    """
+    lease, task = claimed.lease, claimed.task
+    findings = resolve_replay_ports(
+        task,
+        _findings_from(drafts, task, deps.host_catalog),
+        await deps.executions.for_attempt(task.id, lease.lease_version),
+    )
+    executions = await deps.executions.for_attempt(task.id, lease.lease_version)
+    granted = frozenset[Capability]().union(*(x.granted for x in executions))
+    plan = role.build_commit(
+        CommitContext(context=context, findings=findings, granted=granted, executions=executions)
+    )
+    commit = CheckpointCommit(
+        lease=lease,
+        findings=findings,
+        nodes=plan.nodes,
+        edges=plan.edges,
+        granted=granted,
+        events=_checkpoint_events(claimed, context, findings, plan),
+    )
+    await deps.uow.checkpoint(commit, max_attempts=claimed.task.max_attempts)
+
+
+def _checkpoint_events(
+    claimed: ClaimedTask,
+    context: TaskContext,
+    findings: Sequence[Finding],
+    plan: CommitPlan,
+) -> tuple[EventDraft, ...]:
+    """A ``FINDING_CHECKPOINTED`` per finding, plus node/edge upserts. No completion, no follow-ups.
+    Its key carries the type, so it never collides with the final ``FINDING_RECORDED``."""
+    task, lease = claimed.task, claimed.lease
+    nodes = {node.label: node.id for node in (*context.graph.nodes, *plan.nodes)}
+    keyed: tuple[tuple[EventType, str, Frozen], ...] = (
+        *((EventType.FINDING_CHECKPOINTED, f.id, _finding_recorded(f, nodes)) for f in findings),
+        *((EventType.NODE_UPSERTED, n.id, _node_upserted(n)) for n in plan.nodes),
+        *((EventType.EDGE_UPSERTED, e.id, _edge_upserted(e)) for e in plan.edges),
+    )
+    return tuple(
+        EventDraft(
+            run_id=task.run_id,
+            type=kind,
+            payload=payload.model_dump(mode="json"),
+            dedupe_key=_dedupe_key(kind, task.id, lease.lease_version, entity),
+        )
+        for kind, entity, payload in keyed
     )
 
 

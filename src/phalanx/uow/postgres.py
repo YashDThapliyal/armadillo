@@ -51,7 +51,13 @@ from phalanx.core.types import (
 from phalanx.db import Database, DbConnection, Retrier
 from phalanx.events.postgres import write_event
 from phalanx.graph.postgres import write_capabilities, write_edges, write_nodes
-from phalanx.uow.interface import CommitResult, TaskCommit, UnitOfWork
+from phalanx.uow.interface import (
+    CheckpointCommit,
+    CheckpointResult,
+    CommitResult,
+    TaskCommit,
+    UnitOfWork,
+)
 
 NUL = "\x00"
 
@@ -198,6 +204,33 @@ def _require_one_run(commit: TaskCommit) -> None:
         raise PermanentError(
             f"commit for run {commit.lease.run_id} names other runs: {sorted(foreign)}"
         )
+
+
+def _require_one_run_checkpoint(commit: CheckpointCommit) -> None:
+    named = {
+        *(finding.run_id for finding in commit.findings),
+        *(node.run_id for node in commit.nodes),
+        *(edge.run_id for edge in commit.edges),
+        *(event.run_id for event in commit.events),
+    }
+    foreign = named - {commit.lease.run_id}
+    if foreign:
+        raise PermanentError(
+            f"checkpoint for run {commit.lease.run_id} names other runs: {sorted(foreign)}"
+        )
+
+
+async def _require_still_leased(conn: DbConnection, lease: Lease) -> None:
+    """Lock the task for a checkpoint: it must still be leased at this version, or the write is
+    fenced. A completed, superseded, or reclaimed task raises, so a checkpoint never lands late."""
+    row = await conn.fetchrow(_LOCK_TASK, lease.task_id)
+    if (
+        row is None
+        or row["run_id"] != lease.run_id
+        or row["lease_version"] != lease.lease_version
+        or row["status"] != TaskStatus.LEASED
+    ):
+        raise LeaseLostError(lease.task_id, lease.lease_version)
 
 
 async def _holds_fence(conn: DbConnection, lease: Lease) -> bool:
@@ -462,6 +495,32 @@ class PostgresUnitOfWork(UnitOfWork):
             await write_event(conn, event)
         await _complete(conn, lease)
         return CommitResult(new_findings=new_findings, new_tasks=new_tasks)
+
+    async def checkpoint(self, commit: CheckpointCommit, *, max_attempts: int) -> CheckpointResult:
+        _require_one_run_checkpoint(commit)
+
+        async def attempt() -> CheckpointResult:
+            async with self._db.transaction() as conn:
+                return await self._apply_checkpoint(conn, commit)
+
+        return await self._retrier.run(attempt)
+
+    async def _apply_checkpoint(
+        self, conn: DbConnection, commit: CheckpointCommit
+    ) -> CheckpointResult:
+        lease = commit.lease
+        await _require_still_leased(conn, lease)
+        if commit.findings:
+            await _check_reporters(conn, lease.run_id, commit.findings)
+            await _check_citations(conn, lease.run_id, commit.findings)
+        new_findings = await _write_findings(conn, commit.findings)
+        await write_nodes(conn, commit.nodes)
+        await write_edges(conn, commit.edges)
+        await write_capabilities(conn, lease.run_id, commit.granted)
+        for event in commit.events:
+            await write_event(conn, event)
+        # No follow-ups, no chains, no completion: the task stays leased for the holder to continue.
+        return CheckpointResult(new_findings=new_findings)
 
     async def _write_follow_ups(
         self, conn: DbConnection, drafts: Sequence[TaskDraft], max_attempts: int

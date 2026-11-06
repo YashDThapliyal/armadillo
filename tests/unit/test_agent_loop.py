@@ -24,6 +24,7 @@ from phalanx.agents.types import AgentStep, CommitContext, CommitPlan, OutcomeSt
 from phalanx.core.errors import (
     BudgetExhaustedError,
     DatabaseUnavailableError,
+    ModelContentFlaggedError,
     ModelServerError,
     PermanentError,
 )
@@ -354,6 +355,14 @@ def act(target: str = HOST) -> dict[str, Any]:
 
 def final(*drafts: dict[str, Any]) -> dict[str, Any]:
     return {"output": {"rationale": "done", "action": None, "findings": list(drafts)}}
+
+
+def checkpoint(*drafts: dict[str, Any], target: str = HOST) -> dict[str, Any]:
+    """A step that both checkpoints findings and keeps going with a tool action."""
+    action = {"tool": "scan", "target": target}
+    return {
+        "output": {"rationale": "save then continue", "action": action, "findings": list(drafts)}
+    }
 
 
 def draft(
@@ -1036,15 +1045,80 @@ async def test_a_second_cancellation_lets_the_release_finish_and_leaves_no_stray
     assert rig.task(claimed).status is TaskStatus.PENDING
 
 
+# Incremental finding checkpointing
+
+
+async def _flag() -> None:
+    raise ModelContentFlaggedError("provider flagged the request")
+
+
+async def test_a_checkpoint_survives_a_later_provider_interruption() -> None:
+    """A specialist acts, checkpoints an evidence-backed finding, continues, then a later call is
+    refused. The task does not complete, but the checkpointed finding is durably persisted."""
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    model = script(act(), checkpoint(draft()), act(), hooks={2: _flag})
+    outcome = await run_clean(rig.deps(model), claimed)
+    assert outcome.status is not OutcomeStatus.COMMITTED
+    assert rig.task(claimed).status is not TaskStatus.COMPLETED
+    recorded = [f.key for f in rig.state.findings.values()]
+    assert recorded == ["nginx"]  # the checkpointed finding outlived the interruption
+    assert rig.events(EventType.FINDING_CHECKPOINTED)
+
+
+async def test_a_checkpoint_survives_a_later_worker_crash() -> None:
+    """A worker crash mid-investigation (an unexpected error) also leaves the checkpoint intact."""
+
+    async def boom() -> None:
+        raise RuntimeError("worker crashed")
+
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    model = script(act(), checkpoint(draft()), act(), hooks={2: boom})
+    # An unexpected (non-Phalanx) error is not swallowed; it tears the attempt down. The checkpoint
+    # written before it is already durable.
+    with pytest.raises(ExceptionGroup):
+        await run_clean(rig.deps(model), claimed)
+    assert [f.key for f in rig.state.findings.values()] == ["nginx"]
+
+
+async def test_a_checkpointed_finding_merges_with_the_final_commit() -> None:
+    """Re-reporting the checkpointed finding at conclusion is an idempotent merge: one row, and the
+    task completes normally."""
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    model = script(act(), checkpoint(draft()), final(draft()))
+    outcome = await run_clean(rig.deps(model), claimed)
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert rig.task(claimed).status is TaskStatus.COMPLETED
+    assert [f.key for f in rig.state.findings.values()] == ["nginx"]
+
+
+async def test_normal_completion_without_a_checkpoint_is_unchanged() -> None:
+    """A run that only answers at the end still commits exactly once, with no checkpoint event."""
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    outcome = await run_clean(rig.deps(script(act(), final(draft()))), claimed)
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert [f.key for f in rig.state.findings.values()] == ["nginx"]
+    assert rig.events(EventType.FINDING_CHECKPOINTED) == []
+
+
 # Schema and configuration
 
 
-@pytest.mark.parametrize(
-    "step", [{}, {"action": {"tool": "scan", "target": HOST}, "findings": []}], ids=["none", "both"]
-)
-def test_a_step_must_be_exactly_one_of_action_or_findings(step: dict[str, Any]) -> None:
+def test_a_step_must_have_an_action_or_findings() -> None:
     with pytest.raises(ValidationError):
-        AgentStep.model_validate(step)
+        AgentStep.model_validate({})
+
+
+def test_a_step_may_carry_both_action_and_findings_as_a_checkpoint() -> None:
+    """The relaxed contract: findings alongside an action mean "checkpoint, then keep going"."""
+    step = AgentStep.model_validate({"action": {"tool": "scan", "target": HOST}, "findings": []})
+    assert step.action is not None
+    assert step.findings == ()
+    assert step.checkpoints is True
+    # Findings-only is still the final answer, and action-only still keeps going.
+    assert AgentStep.model_validate({"findings": []}).checkpoints is False
+    assert (
+        AgentStep.model_validate({"action": {"tool": "scan", "target": HOST}}).checkpoints is False
+    )
 
 
 def test_the_step_schema_survives_strict_mode_and_empty_findings_is_an_answer() -> None:

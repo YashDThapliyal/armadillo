@@ -675,6 +675,7 @@ class EventType(StrEnum):
     NODE_UPSERTED = "node_upserted"
     EDGE_UPSERTED = "edge_upserted"
     FINDING_RECORDED = "finding_recorded"
+    FINDING_CHECKPOINTED = "finding_checkpointed"
     CHAIN_PROPOSED = "chain_proposed"
     CHAIN_VALIDATED = "chain_validated"
     CHAIN_REJECTED = "chain_rejected"

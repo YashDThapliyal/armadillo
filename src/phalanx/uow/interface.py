@@ -54,6 +54,29 @@ class CommitResult(Frozen):
     new_tasks: int = 0
 
 
+class CheckpointCommit(Frozen):
+    """Completed, evidence-backed work to persist mid-task, without concluding the task.
+
+    Carries only durability fields -- the findings an agent has already produced, the graph nodes
+    and edges they imply, the execution-confirmed capabilities, and their events. It never carries
+    follow-ups, chains, or deferrals, and never completes the task: those belong to conclusion. A
+    checkpoint leaves the task leased so the same worker keeps investigating.
+    """
+
+    lease: Lease
+    findings: tuple[Finding, ...] = ()
+    nodes: tuple[GraphNode, ...] = ()
+    edges: tuple[GraphEdge, ...] = ()
+    granted: frozenset[Capability] = frozenset()
+    events: tuple[EventDraft, ...] = ()
+
+
+class CheckpointResult(Frozen):
+    """``new_findings`` counts findings this checkpoint first recorded (merges are idempotent)."""
+
+    new_findings: int = 0
+
+
 class UnitOfWork(Protocol):
     """The only way an agent's results reach shared state."""
 
@@ -81,5 +104,30 @@ class UnitOfWork(Protocol):
 
         Raises ``TransientError`` subclasses on database failure, with nothing applied or in the
         ambiguous case covered above. Retrying is always safe.
+        """
+        ...
+
+    async def checkpoint(self, commit: CheckpointCommit, *, max_attempts: int) -> CheckpointResult:
+        """Persist completed findings mid-task, in one transaction, without concluding the task.
+
+        Fencing: locks the task row first and raises ``LeaseLostError`` without writing anything if
+        the lease version is stale or the task is no longer leased (completed, superseded, or
+        reclaimed). So a checkpoint from a fenced holder can never land -- the same guarantee a
+        commit gives -- and the task is left leased for the holder to continue.
+
+        Evidence: the same rule as ``commit`` -- a citation naming absent evidence or a quote not in
+        it raises and nothing is written.
+
+        Idempotency: safe to retry and safe to repeat. Findings, nodes, and edges merge on their
+        deterministic IDs and citations union, so checkpointing the same finding twice records it
+        once. ``granted`` capabilities union into attacker state. ``new_findings`` counts only those
+        first recorded by this call.
+
+        It never writes follow-ups or chains, never advances chain status, and never completes the
+        task. A later ``commit`` re-including a checkpointed finding is an idempotent merge, so
+        committed-at-conclusion and checkpointed-midway findings coexist as one row.
+
+        Raises ``TransientError`` subclasses on database failure, with nothing applied. Retrying is
+        always safe.
         """
         ...

@@ -57,7 +57,13 @@ from phalanx.core.types import (
     Verdict,
     VerdictId,
 )
-from phalanx.uow.interface import CommitResult, TaskCommit, UnitOfWork
+from phalanx.uow.interface import (
+    CheckpointCommit,
+    CheckpointResult,
+    CommitResult,
+    TaskCommit,
+    UnitOfWork,
+)
 
 Clock = Callable[[], datetime]
 ExecutionKey = tuple[TaskId, int, int]
@@ -475,6 +481,34 @@ def _require_one_run(commit: TaskCommit) -> None:
         )
 
 
+def _require_one_run_checkpoint(commit: CheckpointCommit) -> None:
+    named = {
+        *(finding.run_id for finding in commit.findings),
+        *(node.run_id for node in commit.nodes),
+        *(edge.run_id for edge in commit.edges),
+        *(event.run_id for event in commit.events),
+    }
+    foreign = named - {commit.lease.run_id}
+    if foreign:
+        raise PermanentError(
+            f"checkpoint for run {commit.lease.run_id} names other runs: {sorted(foreign)}"
+        )
+
+
+def _apply_checkpoint(state: MemoryState, commit: CheckpointCommit, task: Task) -> CheckpointResult:
+    """Persist findings and their support, leaving the task leased. No completion, no follow-ups."""
+    new_findings = sum(_merge_finding(state, finding) for finding in commit.findings)
+    for node in commit.nodes:
+        merge_node(state, node)
+    for edge in commit.edges:
+        insert_edge(state, edge)
+    add_capabilities(state, task.run_id, commit.granted)
+    tx = next_tx(state)
+    for event in commit.events:
+        append_event(state, event, tx)
+    return CheckpointResult(new_findings=new_findings)
+
+
 class MemoryUnitOfWork(UnitOfWork):
     """Applies a task's results and its completion together, with the fence checked first."""
 
@@ -491,3 +525,16 @@ class MemoryUnitOfWork(UnitOfWork):
                 raise LeaseLostError(commit.lease.task_id, commit.lease.lease_version)
             _check_commit(self._state, commit, max_attempts)
             return _apply_commit(self._state, commit, task, max_attempts)
+
+    async def checkpoint(self, commit: CheckpointCommit, *, max_attempts: int) -> CheckpointResult:
+        _require_one_run_checkpoint(commit)
+        async with self._state.transaction():
+            # Fenced like a commit, but the task stays leased: a checkpoint never completes it.
+            task = fenced_task(self._state, commit.lease)
+            if task.run_id != commit.lease.run_id:
+                raise LeaseLostError(commit.lease.task_id, commit.lease.lease_version)
+            _check_findings(self._state, commit.findings)
+            check_nodes(self._state, commit.nodes)
+            check_edges(self._state, commit.edges, {node.id: node for node in commit.nodes})
+            check_events(self._state, commit.events)
+            return _apply_checkpoint(self._state, commit, task)

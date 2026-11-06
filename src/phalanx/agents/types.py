@@ -39,11 +39,20 @@ BUDGET_REFUSED_KEY_PREFIX = "budget_refused:"
 
 
 class AgentStep(Frozen):
-    """One model turn: a tool action, or a final answer, and never both.
+    """One model turn: a tool action, a final answer, or an action that also checkpoints findings.
 
     Flat, with both branches nullable, because the providers' strict schemas require every property
     and cannot express "one of these two objects" at the top level. An empty ``findings`` is a valid
     answer meaning nothing was found, which is why it is distinct from null.
+
+    A step needs at least one of the two. The three meanings:
+      - ``action`` only: a tool call, keep going.
+      - ``findings`` only: the final answer; the task concludes and commits.
+      - ``action`` and ``findings`` together: checkpoint the findings now (persist the completed
+        work durably), then run the action and keep going. This is the incremental submission
+        point; it does not conclude the task. The constraint is only relaxed here, in the Python
+        validator -- the JSON schema sent to a provider is unchanged (both fields stay optional),
+        so a model's behaviour is unchanged until a prompt invites the combined step.
     """
 
     rationale: str = Field(default="", max_length=MAX_RATIONALE_CHARS)
@@ -51,10 +60,15 @@ class AgentStep(Frozen):
     findings: tuple[FindingDraft, ...] | None = None
 
     @model_validator(mode="after")
-    def _exactly_one_of_action_or_findings(self) -> Self:
-        if (self.action is None) == (self.findings is None):
-            raise ValueError("a step needs exactly one of 'action' or 'findings'")
+    def _at_least_one_of_action_or_findings(self) -> Self:
+        if self.action is None and self.findings is None:
+            raise ValueError("a step needs an 'action', 'findings', or both")
         return self
+
+    @property
+    def checkpoints(self) -> bool:
+        """True when this step carries findings to persist but is not the final answer."""
+        return self.action is not None and self.findings is not None
 
 
 class HostIntel(Frozen):

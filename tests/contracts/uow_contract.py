@@ -54,7 +54,13 @@ from phalanx.events.interface import EventLog
 from phalanx.evidence.interface import EvidenceStore
 from phalanx.graph.interface import GraphStore
 from phalanx.queue.interface import TaskQueue
-from phalanx.uow.interface import CommitResult, TaskCommit, UnitOfWork
+from phalanx.uow.interface import (
+    CheckpointCommit,
+    CheckpointResult,
+    CommitResult,
+    TaskCommit,
+    UnitOfWork,
+)
 
 DMZ = Capability("network:dmz")
 ADMIN = Capability("account:admin")
@@ -71,6 +77,9 @@ class Stores:
 
     async def commit(self, commit: TaskCommit) -> CommitResult:
         return await self.uow.commit(commit, max_attempts=MAX_ATTEMPTS)
+
+    async def checkpoint(self, commit: CheckpointCommit) -> CheckpointResult:
+        return await self.uow.checkpoint(commit, max_attempts=MAX_ATTEMPTS)
 
     async def claim(self, key: str = "dmz") -> ClaimedTask:
         return await claim_draft(self.queue, recon(self.run, key))
@@ -194,6 +203,58 @@ class UnitOfWorkContract(RunFixtures):
         assert (await stores.queue.get(follow_up.id)).max_attempts == MAX_ATTEMPTS
         events = await _visible(stores.events, stores.run, 1)
         assert [e.payload for e in events] == [{"note": "done"}]
+
+    # Incremental checkpointing
+    async def test_checkpoint_persists_findings_and_keeps_the_task_leased(
+        self, stores: Stores
+    ) -> None:
+        claimed = await stores.claim()
+        found = await stores.finding(claimed)
+        result = await stores.checkpoint(
+            CheckpointCommit(lease=claimed.lease, findings=(found,), granted=frozenset({DMZ}))
+        )
+        assert result == CheckpointResult(new_findings=1)
+        assert (await stores.graph.findings(stores.run)) == (found,)
+        assert (await stores.graph.attacker_state(stores.run)).capabilities == {DMZ}
+        task = await stores.queue.get(claimed.task.id)
+        assert task.status is TaskStatus.LEASED
+        assert task.lease_owner == claimed.lease.worker_id
+        assert task.lease_version == claimed.lease.lease_version
+
+    async def test_duplicate_checkpoint_persists_one_finding(self, stores: Stores) -> None:
+        claimed = await stores.claim()
+        found = await stores.finding(claimed)
+        commit = CheckpointCommit(lease=claimed.lease, findings=(found,))
+        assert (await stores.checkpoint(commit)).new_findings == 1
+        assert (await stores.checkpoint(commit)).new_findings == 0
+        assert (await stores.graph.findings(stores.run)) == (found,)
+
+    async def test_a_checkpointed_finding_merges_with_a_later_commit(self, stores: Stores) -> None:
+        claimed = await stores.claim()
+        found = await stores.finding(claimed)
+        await stores.checkpoint(CheckpointCommit(lease=claimed.lease, findings=(found,)))
+        result = await stores.commit(TaskCommit(lease=claimed.lease, findings=(found,)))
+        assert result.new_findings == 0  # already recorded by the checkpoint; one row
+        assert (await stores.graph.findings(stores.run)) == (found,)
+        assert (await stores.queue.get(claimed.task.id)).status is TaskStatus.COMPLETED
+
+    async def test_checkpoint_is_fenced_after_reclaim_and_writes_nothing(
+        self, stores: Stores, expire_lease: ExpireLease
+    ) -> None:
+        claimed = await stores.claim()
+        found = await stores.finding(claimed)
+        await _reclaimed(stores, expire_lease, claimed)
+        before = await stores.shared_state()
+        with pytest.raises(LeaseLostError):
+            await stores.checkpoint(CheckpointCommit(lease=claimed.lease, findings=(found,)))
+        assert await stores.shared_state() == before
+
+    async def test_checkpoint_on_a_completed_task_is_fenced(self, stores: Stores) -> None:
+        claimed = await stores.claim()
+        found = await stores.finding(claimed)
+        await stores.commit(TaskCommit(lease=claimed.lease))  # completes the task
+        with pytest.raises(LeaseLostError):
+            await stores.checkpoint(CheckpointCommit(lease=claimed.lease, findings=(found,)))
 
     async def test_a_commit_with_no_results_completes_the_task(self, stores: Stores) -> None:
         claimed = await stores.claim()
