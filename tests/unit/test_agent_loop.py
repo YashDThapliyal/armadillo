@@ -83,7 +83,7 @@ RUN = RunId("run-a")
 WORKER_1 = WorkerId("worker-1")
 WORKER_2 = WorkerId("worker-2")
 SCRIPT_KEY = "task"
-OUTPUT = "PORT 80 open\nbanner nginx\n"
+OUTPUT = "web-01 PORT 80 open\nbanner nginx\n"
 QUOTE = "banner nginx"
 EVIDENCE = evidence_id(OUTPUT)
 HOST = "web-01"
@@ -445,7 +445,8 @@ async def test_only_the_named_subjects_are_loaded_and_host_port_must_be_asked_fo
     found = (
         draft(key="a"),
         draft(key="b", subject=f"{HOST}:80"),
-        draft(key="c", subject="other"),
+        # a cross-host lead is a weakness/relation, not a bare service claim on a host not acted on
+        draft(key="c", subject="other", kind="weakness"),
     )
     await run_clean(rig.deps(script(act(), final(*found))), claimed)
     host_only = script(final())

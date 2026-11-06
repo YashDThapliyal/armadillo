@@ -19,9 +19,14 @@ from phalanx.core.ids import normalize_target
 
 @dataclass(frozen=True)
 class HostCatalog:
-    """Normalized alias -> canonical host id, for the aliases that resolve to exactly one host."""
+    """Normalized alias -> canonical host id, for the aliases that resolve to exactly one host.
+
+    ``_aliases`` is the reverse: a canonical id -> all its authoritative normalized names. Both are
+    built from the same unambiguous mappings, so an ambiguous name is in neither.
+    """
 
     _canonical: Mapping[str, str]
+    _aliases: Mapping[str, frozenset[str]]
 
     @classmethod
     def from_aliases(cls, hosts: Iterable[tuple[str, Iterable[str]]]) -> HostCatalog:
@@ -32,7 +37,11 @@ class HostCatalog:
             for name in (canonical, *aliases):
                 claims.setdefault(normalize_target(name), set()).add(canonical)
         unambiguous = {alias: next(iter(ids)) for alias, ids in claims.items() if len(ids) == 1}
-        return cls(MappingProxyType(dict(unambiguous)))
+        reverse: dict[str, set[str]] = {}
+        for alias, canonical in unambiguous.items():
+            reverse.setdefault(canonical, set()).add(alias)
+        frozen_reverse = {canonical: frozenset(names) for canonical, names in reverse.items()}
+        return cls(MappingProxyType(dict(unambiguous)), MappingProxyType(frozen_reverse))
 
     def host(self, name: str) -> str:
         """The canonical id for a known, unambiguous alias; otherwise the name unchanged."""
@@ -44,5 +53,13 @@ class HostCatalog:
         canonical = self.host(host)
         return f"{canonical}{sep}{port}" if sep else canonical
 
+    def aliases(self, host: str) -> frozenset[str]:
+        """Every authoritative normalized name for a host (id and hostname), by its canonical id.
 
-EMPTY_CATALOG = HostCatalog(MappingProxyType({}))
+        For an unknown host, just the name itself normalized -- never a guessed or partial match.
+        """
+        canonical = self.host(host)
+        return self._aliases.get(canonical, frozenset({normalize_target(canonical)}))
+
+
+EMPTY_CATALOG = HostCatalog(MappingProxyType({}), MappingProxyType({}))

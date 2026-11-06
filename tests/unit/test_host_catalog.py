@@ -55,3 +55,13 @@ def test_subject_canonicalizes_the_host_and_keeps_the_port() -> None:
 def test_the_empty_catalog_changes_nothing() -> None:
     assert EMPTY_CATALOG.host("web-01.corp.test") == "web-01.corp.test"
     assert EMPTY_CATALOG.subject("web-01.corp.test:80") == "web-01.corp.test:80"
+
+
+def test_aliases_returns_every_authoritative_name_by_canonical_id() -> None:
+    assert CATALOG.aliases("web-01") == CATALOG.aliases("web-01.corp.test")  # id or alias -> same
+    assert {"web-01", "web-01.corp.test"} <= CATALOG.aliases("web-01")
+    assert CATALOG.aliases("api-01") >= {"api-01", "api-01.corp.test", "api.corp.test"}
+
+
+def test_aliases_of_an_unknown_host_is_just_itself() -> None:
+    assert CATALOG.aliases("mystery-07") == frozenset({"mystery-07"})

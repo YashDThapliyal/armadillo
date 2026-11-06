@@ -86,6 +86,7 @@ from phalanx.core.types import (
     Finding,
     FindingDraft,
     FindingId,
+    FindingKind,
     Frozen,
     GatedOutcome,
     GraphEdge,
@@ -436,7 +437,10 @@ async def _reason_and_act(
             answer = _render_outcome(gated, config.max_steps - steps)
         else:
             drafts = reply.findings or ()
-            problems = await _citation_problems(deps.evidence, claimed.task.run_id, drafts)
+            task_host = deps.host_catalog.host(getattr(claimed.task.payload, "host", "") or "")
+            problems = await _citation_problems(
+                deps.evidence, claimed.task.run_id, drafts, task_host, deps.host_catalog
+            )
             if not problems:
                 return await _with_supported_relations(deps.evidence, claimed.task.run_id, drafts)
             rejections += 1
@@ -599,16 +603,66 @@ def _render_rejection(problems: Sequence[str]) -> str:
 
 # The evidence rule
 async def _citation_problems(
-    evidence: EvidenceStore, run_id: RunId, drafts: Sequence[FindingDraft]
+    evidence: EvidenceStore,
+    run_id: RunId,
+    drafts: Sequence[FindingDraft],
+    task_host: str,
+    catalog: HostCatalog,
 ) -> tuple[str, ...]:
-    """Everything wrong with these citations, judged against stored evidence."""
+    """Everything wrong with these citations, judged against stored evidence.
+
+    Besides the per-citation quote rule, a ``service`` finding -- the only kind promoted to a probed
+    service node and a probe follow-up -- must be grounded: on the host this task acted on, or on a
+    host the cited evidence names (by canonical id or an authoritative alias). An ungrounded service
+    claim is not promoted into an actionable discovery; a genuine cross-host resource belongs in a
+    ``relation``. Weakness, credential, and host findings are untouched, and independent replay
+    still decides a weakness's truth.
+    """
     cited = {ref.evidence_id for draft in drafts for ref in draft.evidence}
     contents = {evidence_id: await _content(evidence, run_id, evidence_id) for evidence_id in cited}
-    return tuple(
-        problem
-        for draft in drafts
-        for ref in draft.evidence
-        if (problem := _citation_problem(draft, ref, contents)) is not None
+    problems: list[str] = []
+    for draft in drafts:
+        if (ungrounded := _ungrounded_service(draft, task_host, catalog, contents)) is not None:
+            problems.append(ungrounded)
+        problems.extend(
+            problem
+            for ref in draft.evidence
+            if (problem := _citation_problem(draft, ref, contents)) is not None
+        )
+    return tuple(problems)
+
+
+def _ungrounded_service(
+    draft: FindingDraft,
+    task_host: str,
+    catalog: HostCatalog,
+    contents: Mapping[EvidenceId, str | None],
+) -> str | None:
+    """A service finding whose host neither the task acted on nor any cited evidence names.
+
+    (A) the task's own host supports a direct observation even if the response does not repeat the
+    name; (B) the cited evidence naming the host (id or authoritative alias) supports a cross-host
+    lead. A hostname merely appearing in text is support for recording a lead, never proof of a
+    running service -- the probe and the validator remain responsible for that.
+    """
+    if draft.kind is not FindingKind.SERVICE:
+        return None
+    subject = parse_subject(draft.subject)
+    if subject is None:
+        return None
+    host = catalog.host(subject.host)
+    if task_host and host == task_host:
+        return None
+    readable = [text for ref in draft.evidence if (text := contents[ref.evidence_id]) is not None]
+    if not readable:
+        return None  # nothing readable to judge: the quote/existence rule handles missing evidence
+    names = catalog.aliases(host)
+    if any(any(n in normalize_target(text) for n in names) for text in readable):
+        return None
+    return (
+        f"finding {draft.key!r} reports a service on {draft.subject!r}, but no action targeted "
+        f"that host and no cited evidence names it; record a cross-host resource as a relation, "
+        f"or report the service on the host this task acted on"
     )
 
 
