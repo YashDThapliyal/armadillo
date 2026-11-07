@@ -1125,6 +1125,29 @@ async def test_a_checkpointed_finding_merges_with_the_final_commit() -> None:
     assert [f.key for f in rig.state.findings.values()] == ["nginx"]
 
 
+async def test_an_incomplete_finding_in_a_combined_step_is_not_checkpointed() -> None:
+    """A combined step whose finding fails the evidence rule is re-prompted, not checkpointed, and
+    its action does not run. A later interruption then leaves nothing accepted."""
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    unsupported = draft(cites=evidence_id("never stored"))
+    model = script(act(), checkpoint(unsupported), act(), hooks={2: _flag})
+    outcome = await run_clean(rig.deps(model), claimed)
+    assert outcome.status is not OutcomeStatus.COMMITTED
+    assert rig.state.findings == {}  # the unsupported finding was never accepted
+    assert rig.events(EventType.FINDING_CHECKPOINTED) == []
+
+
+async def test_a_content_refusal_spawns_no_workaround_task() -> None:
+    """After a checkpoint and a content refusal, the task is terminal and nothing new is enqueued
+    to retry the refused request -- no resumption, no follow-up, no re-route."""
+    rig, claimed = await rigged(grants=GRANTS_TOKEN)
+    model = script(act(), checkpoint(draft()), act(), hooks={2: _flag})
+    await run_clean(rig.deps(model), claimed)
+    assert list(rig.state.tasks) == [claimed.task.id]  # only the original task exists
+    assert rig.task(claimed).status is not TaskStatus.COMPLETED
+    assert [f.key for f in rig.state.findings.values()] == ["nginx"]
+
+
 async def test_normal_completion_without_a_checkpoint_is_unchanged() -> None:
     """A run that only answers at the end still commits exactly once, with no checkpoint event."""
     rig, claimed = await rigged(grants=GRANTS_TOKEN)
