@@ -14,6 +14,8 @@ call's effective tool. The specialist's recorded action semantics survive linkin
 
 from __future__ import annotations
 
+import pytest
+
 from phalanx.agents.roles import propose_chains
 from phalanx.core.ids import finding_id
 from phalanx.core.linking import assemble_hops
@@ -148,7 +150,7 @@ class TestEffectiveToolIsPreserved:
         assert effective_tool(_hop(chain, 1)) is ToolName.USE_TOKEN
 
     def test_plain_http_get_is_not_upgraded_to_a_credential_use(self) -> None:
-        """An empty token on a literal http_get must not be filled into a use_token either."""
+        """An omitted token on a literal http_get must not be filled into a use_token."""
         shared = Capability("secret:courier-token")
         vault = make(
             "vault-export",
@@ -163,10 +165,10 @@ class TestEffectiveToolIsPreserved:
             "dispatch-01:443",
             requires={shared},
             grants={TARGET},
-            # Literal http_get carrying neither token nor payload: it is a plain GET.
+            # Literal http_get with no token field: it is a plain GET, not a deferred credential.
             replay=(
                 ToolCall(
-                    tool=ToolName.HTTP_GET, target="dispatch-01", port=443, path="/b", token=""
+                    tool=ToolName.HTTP_GET, target="dispatch-01", port=443, path="/b", token=None
                 ),
             ),
         )
@@ -175,6 +177,207 @@ class TestEffectiveToolIsPreserved:
             RUN, ENTRY, TARGET, (vault, probe), max_hops=MAX_HOPS, crown_jewel_host=CROWN
         )
         assert effective_tool(_hop(chain, 1)) is ToolName.HTTP_GET
+
+
+class TestDeferredCredentialBinding:
+    @pytest.mark.parametrize("placeholder", ["", "<token>"])
+    def test_explicit_http_token_resolves_from_exact_confirmed_producer(
+        self, placeholder: str
+    ) -> None:
+        """An explicit empty token is the prompt's deferred-credential sentinel."""
+        shared = Capability("secret:courier-token")
+        vault = make(
+            "vault-export",
+            "vault-01:443",
+            requires={DMZ},
+            grants={shared},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="vault-01", path="/vault"),),
+            quote=f"X-Courier-Token: {COURIER_TOKEN}",
+        )
+        release = make(
+            "dispatch-release",
+            "dispatch-01:443",
+            requires={shared},
+            grants={TARGET},
+            replay=(
+                ToolCall(
+                    tool=ToolName.HTTP_GET,
+                    target="dispatch-01",
+                    path="/release",
+                    token=placeholder,
+                ),
+            ),
+        )
+
+        (chain,) = propose_chains(
+            RUN,
+            ENTRY,
+            TARGET,
+            (vault, release),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+            anchored={vault.id: frozenset({shared})},
+        )
+
+        call = _hop(chain, 1)
+        assert call.token == COURIER_TOKEN
+        assert effective_tool(call) is ToolName.USE_TOKEN
+
+    def test_surfaced_value_resolves_under_the_same_exact_requirement(self) -> None:
+        """A quoted replay value is bound to the producer's exact requirement."""
+        shared = Capability("secret:x-courier-token")
+        vault = make(
+            "vault-export",
+            "vault-01:443",
+            requires={DMZ},
+            grants={Capability("secret:courier-token")},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="vault-01", path="/vault"),),
+            quote=f"courier credential {COURIER_TOKEN}",
+        )
+        surfaced = make(
+            "courier-whoami",
+            "vault-01:443",
+            requires={shared},
+            # This claim lets the capability-name floor propose the sequence, but token binding is
+            # justified by the exact requirement + evidenced replay value, not by this grant.
+            grants={shared},
+            replay=(
+                ToolCall(
+                    tool=ToolName.USE_TOKEN,
+                    target="vault-01",
+                    path="/whoami",
+                    token=COURIER_TOKEN,
+                ),
+            ),
+            quote=f"authenticated token {COURIER_TOKEN}",
+        )
+        release = make(
+            "dispatch-release",
+            "dispatch-01:443",
+            requires={shared},
+            grants={TARGET},
+            replay=(
+                ToolCall(
+                    tool=ToolName.HTTP_GET,
+                    target="dispatch-01",
+                    path="/release",
+                    token="",
+                ),
+            ),
+        )
+
+        chains = propose_chains(
+            RUN,
+            ENTRY,
+            TARGET,
+            (vault, surfaced, release),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+        )
+
+        (chain,) = [candidate for candidate in chains if len(candidate.hops) == 3]
+        assert _hop(chain, 1).token == COURIER_TOKEN
+        assert chain.hops[-1].call.token == COURIER_TOKEN
+        assert effective_tool(chain.hops[-1].call) is ToolName.USE_TOKEN
+
+    def test_same_finding_binds_execution_secret_to_exact_surfaced_label(self) -> None:
+        """A claim labels a quoted value only when that finding earned a real secret grant."""
+        internal = Capability("secret:courier-token")
+        interface = Capability("secret:x-courier-token")
+        vault = make(
+            "vault-export",
+            "vault-01:443",
+            requires={DMZ},
+            grants={interface},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="vault-01", path="/vault"),),
+            quote=f"COURIER_TOKEN={COURIER_TOKEN}",
+        )
+        release = make(
+            "dispatch-release",
+            "dispatch-01:443",
+            requires={interface},
+            grants={TARGET},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="dispatch-01", token=""),),
+        )
+
+        (chain,) = propose_chains(
+            RUN,
+            ENTRY,
+            TARGET,
+            (vault, release),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+            anchored={vault.id: frozenset({internal})},
+        )
+
+        assert chain.hops[-1].call.token == COURIER_TOKEN
+        assert effective_tool(chain.hops[-1].call) is ToolName.USE_TOKEN
+
+    def test_unrelated_token_does_not_fill_a_literal_use_token_placeholder(self) -> None:
+        """The literal tool form must not retain the old arbitrary-token fallback."""
+        needed = Capability("secret:dispatch-token")
+        unrelated = make(
+            "unrelated-export",
+            "vault-01:443",
+            requires={DMZ},
+            # A model claim alone may propose a chain but must not authorize value substitution.
+            grants={needed},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="vault-01", path="/vault"),),
+            quote=f"unrelated token: {COURIER_TOKEN}",
+        )
+        release = make(
+            "dispatch-release",
+            "dispatch-01:443",
+            requires={needed},
+            grants={TARGET},
+            replay=(ToolCall(tool=ToolName.USE_TOKEN, target="dispatch-01", token=""),),
+        )
+
+        (chain,) = propose_chains(
+            RUN, ENTRY, TARGET, (unrelated, release), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+        )
+
+        assert _hop(chain, 1).token == ""
+
+    def test_two_exact_producers_leave_the_placeholder_unresolved(self) -> None:
+        """Even exact compatibility is insufficient when the producer or value is ambiguous."""
+        shared = Capability("secret:courier-token")
+        first = make(
+            "first-export",
+            "vault-01:443",
+            requires={DMZ},
+            grants={shared},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="vault-01", path="/first"),),
+            quote=f"token: {COURIER_TOKEN}",
+        )
+        other_token = "courier_tok_4b3d2e1f9a8c7065"  # noqa: S105
+        second = make(
+            "second-export",
+            "backup-vault-01:443",
+            requires={DMZ},
+            grants={shared},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="backup-vault-01", path="/second"),),
+            quote=f"token: {other_token}",
+        )
+        release = make(
+            "dispatch-release",
+            "dispatch-01:443",
+            requires={shared},
+            grants={TARGET},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="dispatch-01", token=""),),
+        )
+
+        recorded = {finding.id: finding for finding in (first, second, release)}
+        hops = assemble_hops(
+            (first.id, second.id, release.id),
+            recorded,
+            {
+                first.id: frozenset({shared}),
+                second.id: frozenset({shared}),
+            },
+        )
+
+        assert hops[-1].call.token == ""
 
 
 class TestLegitimateFillsStillWork:
@@ -194,13 +397,17 @@ class TestLegitimateFillsStillWork:
             "dispatch-01:443",
             requires={shared},
             grants={TARGET},
-            replay=(
-                ToolCall(tool=ToolName.USE_TOKEN, target="dispatch-01", port=443, token=""),
-            ),
+            replay=(ToolCall(tool=ToolName.USE_TOKEN, target="dispatch-01", port=443, token=""),),
         )
 
         (chain,) = propose_chains(
-            RUN, ENTRY, TARGET, (vault, release), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+            RUN,
+            ENTRY,
+            TARGET,
+            (vault, release),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+            anchored={vault.id: frozenset({shared})},
         )
         call = _hop(chain, 1)
         assert call.token == COURIER_TOKEN

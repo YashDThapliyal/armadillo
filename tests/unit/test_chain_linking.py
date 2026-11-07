@@ -171,7 +171,13 @@ class TestArtifactSubstitution:
         )
 
         (chain,) = propose_chains(
-            RUN, ENTRY, TARGET, (leak, use), max_hops=MAX_HOPS, crown_jewel_host=CROWN
+            RUN,
+            ENTRY,
+            TARGET,
+            (leak, use),
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+            anchored={leak.id: frozenset({shared})},
         )
         assert chain.hops[1].call.token == TOKEN
 

@@ -113,6 +113,11 @@ class _SearchBudgetError(Exception):
 
 _PATH_RE = re.compile(r"/[A-Za-z0-9_./?=&%:+-]+")
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+_CREDENTIAL_VALUE_RE = re.compile(
+    r"\b[A-Za-z0-9_-]*(?:token|secret|key|credential)[A-Za-z0-9_-]*"
+    r"\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_.@-]{5,})",
+    re.IGNORECASE,
+)
 _HOST_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 _PLACEHOLDERS = frozenset({"todo", "tbd", "changeme", "placeholder", "xxx", "none", "null", "..."})
 
@@ -586,12 +591,102 @@ def _pick(
     return min(candidates, key=rank)
 
 
+def _quoted_token_values(finding: Finding) -> frozenset[str]:
+    """Concrete credential values explicitly assigned in verified evidence quotes.
+
+    The citation rule has already proved each quote is verbatim stored evidence. Detail text and a
+    model-authored grant are deliberately absent: neither independently proves a credential value.
+    Requiring a credential-labelled ``name: value`` or ``name=value`` pair avoids treating request
+    IDs, paths, tickets, or other merely token-shaped words as authentication material.
+    """
+    return frozenset(
+        match.group(1)
+        for reference in finding.evidence
+        for match in _CREDENTIAL_VALUE_RE.finditer(reference.quote)
+        if not _is_fillable(match.group(1))
+    )
+
+
+def _evidenced_replay_tokens(finding: Finding) -> frozenset[str]:
+    """Concrete replay tokens also present verbatim in one of the finding's evidence quotes."""
+    quoted = tuple(reference.quote for reference in finding.evidence)
+    return frozenset(
+        call.token
+        for call in finding.replay
+        if call.token
+        and not _is_fillable(call.token)
+        and any(call.token in evidence_quote for evidence_quote in quoted)
+    )
+
+
+def _producer_token_values(
+    producer: Finding,
+    requirement: Capability,
+    confirmed: Mapping[FindingId, frozenset[Capability]],
+) -> frozenset[str]:
+    """Evidence-backed values ``producer`` may supply for this exact credential requirement.
+
+    Two independently justified producer shapes exist:
+
+    * a productive execution credited the producer with the exact capability; its verified quote
+      may disclose the concrete value, or
+    * a productive execution credited the same finding with a secret capability, its verified
+      quote discloses the value, and the finding labels that surfaced value with the consumer's
+      exact requirement; the claim supplies identity only, while execution + evidence supply
+      provenance, or
+    * the producer itself used a concrete replay token, the verified quote contains that same
+      value, and its structured requirements name the exact credential. This is the surfaced-value
+      contract used by deferred resumption; it does not turn the finding's grant claim into fact.
+
+    A model-authored grant alone is never enough.
+    """
+    replayed = _evidenced_replay_tokens(producer)
+    confirmed_grants = confirmed.get(producer.id, frozenset())
+    if requirement in confirmed_grants:
+        return replayed or _quoted_token_values(producer)
+    if requirement in producer.grants and any(cap.kind == "secret" for cap in confirmed_grants):
+        return replayed or _quoted_token_values(producer)
+    if requirement in producer.requires:
+        return replayed
+    return frozenset()
+
+
+def _deferred_token(
+    finding: Finding,
+    prior_findings: Sequence[FindingId],
+    recorded: Mapping[FindingId, Finding],
+    confirmed: Mapping[FindingId, frozenset[Capability]],
+) -> str | None:
+    """Resolve one explicit credential placeholder, or leave it unresolved when not provable.
+
+    One exact secret requirement, one eligible earlier producer, and one evidence-backed concrete
+    value are all required. Any missing or ambiguous part returns ``None``; there is deliberately no
+    fallback to an arbitrary token-shaped artifact.
+    """
+    requirements = tuple(
+        requirement for requirement in finding.requires if requirement.kind == "secret"
+    )
+    if len(requirements) != 1:
+        return None
+    requirement = requirements[0]
+    eligible = [
+        values
+        for source in dict.fromkeys(prior_findings)
+        if (values := _producer_token_values(recorded[source], requirement, confirmed))
+    ]
+    if len(eligible) != 1 or len(eligible[0]) != 1:
+        return None
+    return next(iter(eligible[0]))
+
+
 def _fill_call(
     call: ToolCall,
     finding: Finding,
     prior: Sequence[_Artifact],
+    prior_findings: Sequence[FindingId],
     recorded: Mapping[FindingId, Finding],
     order: Mapping[FindingId, int],
+    confirmed: Mapping[FindingId, frozenset[Capability]],
 ) -> ToolCall:
     """Fill a call's empty or placeholder fields from earlier hops' artifacts, but never in a way
     that changes what the action *is*.
@@ -601,15 +696,18 @@ def _fill_call(
     source call left empty -- most dangerously a stray path dropped into an absent ``payload`` --
     would flip the call's effective tool (e.g. ``use_token`` to ``submit_job``), so the validator
     then replays an action the agent never performed and the engagement's scope correctly denies it.
-    So a fill that would change the effective tool is skipped: on an ``http_get``, a
-    tool-determining field (``payload``/``token``) the source call left empty is left empty, which
-    preserves the evidence-backed action while still allowing the safe ``path``/``target``
-    substitutions and the fill of a field whose semantic the source already exercised (an empty
-    token on a literal ``use_token`` call, a placeholder body on a call that already carries one).
+    So an absent payload stays absent. An explicit token placeholder is the one documented
+    exception: it resolves only through ``_deferred_token``'s exact, evidence-backed producer rule;
+    an omitted token stays omitted. Safe ``path``/``target`` substitutions remain unchanged.
     """
     updates: dict[str, str] = {}
     for field in _FIELD_KINDS:
         if not _is_fillable(getattr(call, field)):
+            continue
+        if field == "token":
+            token = _deferred_token(finding, prior_findings, recorded, confirmed)
+            if token is not None:
+                updates[field] = token
             continue
         if _changes_effective_tool(call, field):
             continue
@@ -635,7 +733,9 @@ def _changes_effective_tool(call: ToolCall, field: str) -> bool:
 
 
 def assemble_hops(
-    sequence: Sequence[FindingId], recorded: Mapping[FindingId, Finding]
+    sequence: Sequence[FindingId],
+    recorded: Mapping[FindingId, Finding],
+    confirmed: Mapping[FindingId, frozenset[Capability]] | None = None,
 ) -> tuple[ChainHop, ...]:
     """A candidate's hops, one per replay call, with empty or placeholder fields substituted.
 
@@ -645,10 +745,12 @@ def assemble_hops(
     order = {finding_id: index for index, finding_id in enumerate(sequence)}
     hops: list[ChainHop] = []
     prior: list[_Artifact] = []
+    prior_findings: list[FindingId] = []
+    confirmed = confirmed or {}
     for finding_id in sequence:
         finding = recorded[finding_id]
         for call in finding.replay:
-            filled = _fill_call(call, finding, prior, recorded, order)
+            filled = _fill_call(call, finding, prior, prior_findings, recorded, order, confirmed)
             hops.append(
                 ChainHop(
                     finding_id=finding.id,
@@ -658,4 +760,5 @@ def assemble_hops(
                 )
             )
         prior.extend(extract_artifacts(finding))
+        prior_findings.append(finding_id)
     return tuple(hops)

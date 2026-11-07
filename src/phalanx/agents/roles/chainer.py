@@ -189,7 +189,7 @@ def propose_chains(
     chains: list[Chain] = []
     seen: set[ChainId] = set()
     for sequence in sequences:
-        hops = assemble_hops(sequence, recorded)
+        hops = assemble_hops(sequence, recorded, anchored)
         identity = chain_id(run_id, hops)
         if identity not in seen:
             seen.add(identity)
