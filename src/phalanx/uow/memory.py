@@ -92,6 +92,7 @@ class MemoryState:
     dead_letters: dict[TaskId, DeadLetter] = field(default_factory=dict)
     evidence: dict[tuple[RunId, EvidenceId], Evidence] = field(default_factory=dict)
     findings: dict[FindingId, Finding] = field(default_factory=dict)
+    checkpointed_findings: set[tuple[RunId, TaskId, FindingId]] = field(default_factory=set)
     nodes: dict[NodeId, GraphNode] = field(default_factory=dict)
     edges: dict[EdgeId, GraphEdge] = field(default_factory=dict)
     capabilities: dict[RunId, frozenset[Capability]] = field(default_factory=dict)
@@ -498,6 +499,9 @@ def _require_one_run_checkpoint(commit: CheckpointCommit) -> None:
 def _apply_checkpoint(state: MemoryState, commit: CheckpointCommit, task: Task) -> CheckpointResult:
     """Persist findings and their support, leaving the task leased. No completion, no follow-ups."""
     new_findings = sum(_merge_finding(state, finding) for finding in commit.findings)
+    state.checkpointed_findings.update(
+        (task.run_id, task.id, finding.id) for finding in commit.findings
+    )
     for node in commit.nodes:
         merge_node(state, node)
     for edge in commit.edges:
@@ -538,3 +542,14 @@ class MemoryUnitOfWork(UnitOfWork):
             check_edges(self._state, commit.edges, {node.id: node for node in commit.nodes})
             check_events(self._state, commit.events)
             return _apply_checkpoint(self._state, commit, task)
+
+    async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[FindingId]:
+        async with self._state.transaction():
+            task = fenced_task(self._state, lease)
+            if task.run_id != lease.run_id:
+                raise LeaseLostError(lease.task_id, lease.lease_version)
+            return frozenset(
+                finding_id
+                for run_id, task_id, finding_id in self._state.checkpointed_findings
+                if run_id == lease.run_id and task_id == lease.task_id
+            )

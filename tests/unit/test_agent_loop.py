@@ -20,6 +20,7 @@ from pydantic import BaseModel, ValidationError
 
 from phalanx.agents import loop as loop_module
 from phalanx.agents.loop import AgentDeps, LoopConfig, run_task
+from phalanx.agents.roles.specialist import SpecialistRole
 from phalanx.agents.types import AgentStep, CommitContext, CommitPlan, OutcomeStatus, TaskContext
 from phalanx.core.errors import (
     BudgetExhaustedError,
@@ -48,6 +49,7 @@ from phalanx.core.types import (
     GraphNode,
     Lease,
     NodeKind,
+    ProbePayload,
     ReconPayload,
     RiskClass,
     Run,
@@ -183,8 +185,15 @@ class FakeGate:
 class RecordingModel:
     """Passes through to a script, keeping requests. A hook can run first, keyed by call number."""
 
-    def __init__(self, replies: tuple[dict[str, Any], ...], hooks: Hooks) -> None:
-        self._inner = ScriptedModelClient({"recon": {SCRIPT_KEY: list(replies)}})
+    def __init__(
+        self,
+        replies: tuple[dict[str, Any], ...],
+        hooks: Hooks,
+        *,
+        role: ModelRole = ModelRole.RECON,
+        script_key: str = SCRIPT_KEY,
+    ) -> None:
+        self._inner = ScriptedModelClient({role.value: {script_key: list(replies)}})
         self._hooks = hooks
         self.requests: list[ModelRequest] = []
 
@@ -202,8 +211,13 @@ class RecordingModel:
         return self.requests[call].messages[-1].content
 
 
-def script(*replies: dict[str, Any], hooks: Hooks | None = None) -> RecordingModel:
-    return RecordingModel(replies, hooks or {})
+def script(
+    *replies: dict[str, Any],
+    hooks: Hooks | None = None,
+    role: ModelRole = ModelRole.RECON,
+    script_key: str = SCRIPT_KEY,
+) -> RecordingModel:
+    return RecordingModel(replies, hooks or {}, role=role, script_key=script_key)
 
 
 class OperationalFallbackModel(RecordingModel):
@@ -348,6 +362,22 @@ async def rigged(*, worker: WorkerId = WORKER_1, **fields: Any) -> tuple[Rig, Cl
     return rig, await rig.next_task("dmz", worker)
 
 
+async def specialist_rigged(
+    *, worker: WorkerId = WORKER_1
+) -> tuple[Rig, ClaimedTask, SpecialistRole]:
+    rig = Rig()
+    await rig.add_run()
+    draft = TaskDraft(
+        id=task_id(RUN, TaskType.PROBE, f"{HOST}:80"),
+        run_id=RUN,
+        type=TaskType.PROBE,
+        payload=ProbePayload(host=HOST, service_kind="web", port=80),
+    )
+    await rig.queue.enqueue(draft, max_attempts=CONFIG.max_attempts)
+    claimed = await rig.reclaim(worker)
+    return rig, claimed, SpecialistRole(service_kind="web", max_output_tokens=256)
+
+
 async def run_clean(
     deps: AgentDeps, claimed: ClaimedTask, role: Any = None, config: LoopConfig = CONFIG
 ) -> Any:
@@ -363,6 +393,10 @@ async def run_clean(
 def act(target: str = HOST) -> dict[str, Any]:
     action = {"tool": "scan", "target": target}
     return {"output": {"rationale": "look", "action": action, "findings": None}}
+
+
+def act_with(call: dict[str, Any]) -> dict[str, Any]:
+    return {"output": {"rationale": "look", "action": call, "findings": None}}
 
 
 def final(*drafts: dict[str, Any]) -> dict[str, Any]:
@@ -1123,6 +1157,131 @@ async def test_a_checkpointed_finding_merges_with_the_final_commit() -> None:
     assert outcome.status is OutcomeStatus.COMMITTED
     assert rig.task(claimed).status is TaskStatus.COMPLETED
     assert [f.key for f in rig.state.findings.values()] == ["nginx"]
+
+
+async def test_a_checkpointed_service_finding_gets_its_follow_up_without_repetition() -> None:
+    """A specialist may finish with an empty finding list after reporting every finding earlier."""
+    rig, claimed, role = await specialist_rigged()
+    discovered = draft(subject=f"{HOST}:5432", key="database")
+    model = script(
+        act(),
+        checkpoint(discovered),
+        final(),
+        role=ModelRole.SPECIALIST,
+        script_key=f"{HOST}:80",
+    )
+
+    outcome = await run_clean(rig.deps(model), claimed, role)
+
+    follow_up = task_id(RUN, TaskType.PROBE, f"{HOST}:5432")
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert rig.state.checkpointed_findings
+    assert [finding.key for finding in rig.uow.commits[-1].findings] == ["database"]
+    assert follow_up in rig.state.tasks
+    assert rig.state.tasks[follow_up].payload == ProbePayload(
+        host=HOST, service_kind="database", port=5432
+    )
+
+
+async def test_a_checkpointed_credential_publishes_without_repetition() -> None:
+    rig, claimed, role = await specialist_rigged()
+    call = {
+        "tool": "http_get",
+        "target": HOST,
+        "port": 80,
+        "path": "/config",
+        "token": "observed-token",
+    }
+    credential = draft(
+        kind="credential",
+        subject=f"{HOST}:80",
+        key="observed-api-token",
+        requires=["secret:api-token"],
+        replay=[call],
+    )
+    model = script(
+        act_with(call),
+        checkpoint(credential),
+        final(),
+        role=ModelRole.SPECIALIST,
+        script_key=f"{HOST}:80",
+    )
+
+    outcome = await run_clean(rig.deps(model), claimed, role)
+
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert rig.state.provided[RUN] == {"secret:api-token"}
+    assert rig.state.provided_resources[RUN] == {HOST}
+
+
+async def test_a_checkpointed_unmet_dependency_is_registered_without_repetition() -> None:
+    rig, claimed, role = await specialist_rigged()
+    dependency = draft(
+        kind="weakness",
+        subject=f"{HOST}:80",
+        key="credential-gated-area",
+        requires=["secret:later-token"],
+        replay=[{"tool": "http_get", "target": HOST, "port": 80, "path": "/private"}],
+    )
+    model = script(
+        act(),
+        checkpoint(dependency),
+        final(),
+        role=ModelRole.SPECIALIST,
+        script_key=f"{HOST}:80",
+    )
+
+    outcome = await run_clean(rig.deps(model), claimed, role)
+
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert len(rig.state.deferred_work) == 1
+    (row,) = rig.state.deferred_work.values()
+    assert row.dependency_root == "secret:later-token"
+
+
+async def test_a_checkpointed_finding_repeated_at_conclusion_has_one_set_of_effects() -> None:
+    rig, claimed, role = await specialist_rigged()
+    discovered = draft(subject=f"{HOST}:5432", key="database")
+    model = script(
+        act(),
+        checkpoint(discovered),
+        final(discovered),
+        role=ModelRole.SPECIALIST,
+        script_key=f"{HOST}:80",
+    )
+
+    outcome = await run_clean(rig.deps(model), claimed, role)
+
+    follow_ups = [task for task in rig.state.tasks.values() if task.type is TaskType.PROBE]
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert len(rig.state.findings) == 1
+    assert len(follow_ups) == 2  # the original probe and exactly one discovered-service probe
+
+
+async def test_a_reclaimed_task_finalizes_findings_checkpointed_by_its_prior_attempt() -> None:
+    async def boom() -> None:
+        raise RuntimeError("worker crashed")
+
+    rig, claimed, role = await specialist_rigged()
+    discovered = draft(subject=f"{HOST}:5432", key="database")
+    interrupted = script(
+        act(),
+        checkpoint(discovered),
+        act(),
+        hooks={2: boom},
+        role=ModelRole.SPECIALIST,
+        script_key=f"{HOST}:80",
+    )
+    with pytest.raises(ExceptionGroup):
+        await run_clean(rig.deps(interrupted), claimed, role)
+
+    rig.clock.advance(LEASE_S)
+    reclaimed = await rig.reclaim(WORKER_2)
+    completed = script(final(), role=ModelRole.SPECIALIST, script_key=f"{HOST}:80")
+    outcome = await run_clean(rig.deps(completed), reclaimed, role)
+
+    assert outcome.status is OutcomeStatus.COMMITTED
+    assert task_id(RUN, TaskType.PROBE, f"{HOST}:5432") in rig.state.tasks
 
 
 async def test_an_incomplete_finding_in_a_combined_step_is_not_checkpointed() -> None:

@@ -439,3 +439,36 @@ async def test_agent_step_checkpoint_shape_uses_the_real_provider_contract(
     assert response.output.action is not None
     assert [finding.key for finding in response.output.findings or ()] == ["nginx"]
     assert response.provider is provider
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url"),
+    [
+        pytest.param(Provider.OPENAI, "https://api.openai.com", id="gpt"),
+        pytest.param(Provider.OPENROUTER, "https://openrouter.ai/api", id="glm-openrouter"),
+    ],
+)
+async def test_agent_step_can_finish_cleanly_after_all_findings_were_checkpointed(
+    provider: Provider, base_url: str
+) -> None:
+    """The shared strict wire contract permits no action and an explicitly empty finding list."""
+    server = Server(
+        completion(json.dumps({"rationale": "done", "action": None, "findings": []}))
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+        adapter = OpenAIAdapter(
+            client=http,
+            api_key=SecretStr(FAKE_KEY),
+            model=MODEL,
+            timeout=TIMEOUT,
+            deadline_s=DEADLINE_S,
+            base_url=base_url,
+            provider=provider,
+        )
+        response = await StructuredClient(adapter, prices=PRICES, max_reprompts=0).complete(
+            request(), AgentStep
+        )
+
+    assert response.output.action is None
+    assert response.output.findings == ()
+    assert response.provider is provider

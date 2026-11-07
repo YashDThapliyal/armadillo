@@ -220,6 +220,7 @@ class UnitOfWorkContract(RunFixtures):
         assert task.status is TaskStatus.LEASED
         assert task.lease_owner == claimed.lease.worker_id
         assert task.lease_version == claimed.lease.lease_version
+        assert await stores.uow.checkpointed_finding_ids(claimed.lease) == {found.id}
 
     async def test_duplicate_checkpoint_persists_one_finding(self, stores: Stores) -> None:
         claimed = await stores.claim()
@@ -228,6 +229,21 @@ class UnitOfWorkContract(RunFixtures):
         assert (await stores.checkpoint(commit)).new_findings == 1
         assert (await stores.checkpoint(commit)).new_findings == 0
         assert (await stores.graph.findings(stores.run)) == (found,)
+
+    async def test_checkpoint_ownership_is_per_task_even_for_one_canonical_finding(
+        self, stores: Stores
+    ) -> None:
+        first = await stores.claim("first")
+        second = await stores.claim("second")
+        found = await stores.finding(first)
+        same = found.model_copy(update={"reported_by": second.task.id})
+
+        await stores.checkpoint(CheckpointCommit(lease=first.lease, findings=(found,)))
+        await stores.checkpoint(CheckpointCommit(lease=second.lease, findings=(same,)))
+
+        assert await stores.uow.checkpointed_finding_ids(first.lease) == {found.id}
+        assert await stores.uow.checkpointed_finding_ids(second.lease) == {found.id}
+        assert len(await stores.graph.findings(stores.run)) == 1
 
     async def test_a_checkpointed_finding_merges_with_a_later_commit(self, stores: Stores) -> None:
         claimed = await stores.claim()
@@ -248,6 +264,19 @@ class UnitOfWorkContract(RunFixtures):
         with pytest.raises(LeaseLostError):
             await stores.checkpoint(CheckpointCommit(lease=claimed.lease, findings=(found,)))
         assert await stores.shared_state() == before
+
+    async def test_checkpoint_ownership_survives_reclaim_but_stale_reads_are_fenced(
+        self, stores: Stores, expire_lease: ExpireLease
+    ) -> None:
+        claimed = await stores.claim()
+        found = await stores.finding(claimed)
+        await stores.checkpoint(CheckpointCommit(lease=claimed.lease, findings=(found,)))
+
+        reclaimed = await _reclaimed(stores, expire_lease, claimed)
+
+        with pytest.raises(LeaseLostError):
+            await stores.uow.checkpointed_finding_ids(claimed.lease)
+        assert await stores.uow.checkpointed_finding_ids(reclaimed.lease) == {found.id}
 
     async def test_checkpoint_on_a_completed_task_is_fenced(self, stores: Stores) -> None:
         claimed = await stores.claim()

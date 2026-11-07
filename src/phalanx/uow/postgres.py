@@ -42,6 +42,7 @@ from phalanx.core.types import (
     Chain,
     DeferredDependency,
     Finding,
+    FindingId,
     Lease,
     RunId,
     TaskDraft,
@@ -98,6 +99,19 @@ _INSERT_CITATION = """
 INSERT INTO finding_evidence (run_id, finding_id, evidence_id, quote)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT DO NOTHING
+"""
+
+_INSERT_CHECKPOINT_FINDING = """
+INSERT INTO task_checkpoint_findings (run_id, task_id, finding_id)
+VALUES ($1, $2, $3)
+ON CONFLICT DO NOTHING
+"""
+
+_CHECKPOINT_FINDINGS = """
+SELECT finding_id
+FROM task_checkpoint_findings
+WHERE run_id = $1 AND task_id = $2
+ORDER BY finding_id
 """
 
 _INSERT_CHAIN = """
@@ -514,6 +528,11 @@ class PostgresUnitOfWork(UnitOfWork):
             await _check_reporters(conn, lease.run_id, commit.findings)
             await _check_citations(conn, lease.run_id, commit.findings)
         new_findings = await _write_findings(conn, commit.findings)
+        if commit.findings:
+            await conn.executemany(
+                _INSERT_CHECKPOINT_FINDING,
+                [(lease.run_id, lease.task_id, finding.id) for finding in commit.findings],
+            )
         await write_nodes(conn, commit.nodes)
         await write_edges(conn, commit.edges)
         await write_capabilities(conn, lease.run_id, commit.granted)
@@ -521,6 +540,15 @@ class PostgresUnitOfWork(UnitOfWork):
             await write_event(conn, event)
         # No follow-ups, no chains, no completion: the task stays leased for the holder to continue.
         return CheckpointResult(new_findings=new_findings)
+
+    async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[FindingId]:
+        async def attempt() -> frozenset[FindingId]:
+            async with self._db.transaction() as conn:
+                await _require_still_leased(conn, lease)
+                rows = await conn.fetch(_CHECKPOINT_FINDINGS, lease.run_id, lease.task_id)
+                return frozenset(FindingId(row["finding_id"]) for row in rows)
+
+        return await self._retrier.run(attempt)
 
     async def _write_follow_ups(
         self, conn: DbConnection, drafts: Sequence[TaskDraft], max_attempts: int

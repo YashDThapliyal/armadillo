@@ -94,6 +94,7 @@ from phalanx.core.types import (
     GraphEdge,
     GraphNode,
     GraphSlice,
+    Lease,
     NodeId,
     ProbePayload,
     ReconPayload,
@@ -809,12 +810,13 @@ async def _build_commit(
     a capability someone else commits in the meantime no longer needs a trigger from this task.
     """
     lease, task = claimed.lease, claimed.task
-    findings = _findings_from(drafts, task, deps.host_catalog)
+    final_findings = _findings_from(drafts, task, deps.host_catalog)
     executions = await deps.executions.for_attempt(task.id, lease.lease_version)
     # Store a reproducible replay when the original action's omitted port was resolved: a port-less
     # probe-host http_get is filled to the assigned port only when that resolved call provably ran
     # and produced the finding's cited evidence. Validation stays independent -- it re-executes.
-    findings = resolve_replay_ports(task, findings, executions)
+    final_findings = resolve_replay_ports(task, final_findings, executions)
+    findings = await _accepted_findings(deps, lease, final_findings)
     granted = frozenset[Capability]().union(*(x.granted for x in executions))
     plan = role.build_commit(
         CommitContext(context=context, findings=findings, granted=granted, executions=executions)
@@ -834,6 +836,38 @@ async def _build_commit(
         provides_resources=provided_resource_hosts(findings),
         deferred=plan.deferred,
     )
+
+
+async def _accepted_findings(
+    deps: AgentDeps, lease: Lease, final_findings: Sequence[Finding]
+) -> tuple[Finding, ...]:
+    """The durable findings this task accepted before or at successful conclusion.
+
+    Checkpoint ownership is read through the UoW under the current lease fence. The canonical
+    finding rows then supply the persisted, evidence-checked content; final findings have passed the
+    same loop checks and contribute any additional citations. A later commit fence closes the small
+    read-to-write window, so a reclaim can only make finalization fail, never finalize stale work.
+    """
+    checkpointed = await deps.uow.checkpointed_finding_ids(lease)
+    if not checkpointed:
+        return tuple(final_findings)
+    persisted = {
+        finding.id: finding
+        for finding in await deps.graph.findings(lease.run_id)
+        if finding.id in checkpointed
+    }
+    missing = checkpointed - persisted.keys()
+    if missing:  # The association and finding are one checkpoint transaction; this is corruption.
+        raise PermanentError(f"checkpointed findings are missing from the graph: {sorted(missing)}")
+    accepted = dict(persisted)
+    for finding in final_findings:
+        earlier = accepted.get(finding.id)
+        if earlier is None:
+            accepted[finding.id] = finding
+            continue
+        citations = tuple(dict.fromkeys((*earlier.evidence, *finding.evidence)))
+        accepted[finding.id] = earlier.model_copy(update={"evidence": citations})
+    return tuple(accepted[finding_id] for finding_id in sorted(accepted))
 
 
 async def _checkpoint(

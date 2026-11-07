@@ -10,6 +10,7 @@ from phalanx.core.types import (
     DeferredDependency,
     EventDraft,
     Finding,
+    FindingId,
     Frozen,
     GraphEdge,
     GraphNode,
@@ -129,5 +130,15 @@ class UnitOfWork(Protocol):
 
         Raises ``TransientError`` subclasses on database failure, with nothing applied. Retrying is
         always safe.
+        """
+        ...
+
+    async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[FindingId]:
+        """Return every finding this task durably checkpointed, across all its attempts.
+
+        The current lease is fenced before the read. Associations are written atomically with each
+        checkpoint, so an ID here always names an accepted, persisted finding. Keeping ownership in
+        a separate relation is necessary because a canonical finding row retains only its first
+        reporter even when another task later checkpoints the same deterministic identity.
         """
         ...

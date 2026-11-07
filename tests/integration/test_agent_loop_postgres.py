@@ -243,6 +243,9 @@ class PowerCutError(RuntimeError):
 
 
 class CutAtCommit:
+    async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[Any]:
+        return frozenset()
+
     async def commit(self, commit: TaskCommit, *, max_attempts: int) -> CommitResult:
         raise PowerCutError
 
@@ -578,6 +581,9 @@ class TestAgentLoopOnPostgres(PostgresBackend):
         self, deps_for: Any, queue: PostgresTaskQueue, run_id: RunId
     ) -> None:
         class Rejecting:
+            async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[Any]:
+                return frozenset()
+
             async def commit(self, commit: TaskCommit, *, max_attempts: int) -> CommitResult:
                 raise FindingRejectedError("x" * LONG_ERROR_CHARS)
 
@@ -635,6 +641,9 @@ class TestAgentLoopOnPostgres(PostgresBackend):
         commits: list[TaskCommit] = []
 
         class LosesTheAck:
+            async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[Any]:
+                return await uow.checkpointed_finding_ids(lease)
+
             async def commit(self, commit: TaskCommit, *, max_attempts: int) -> CommitResult:
                 commits.append(commit)
                 await uow.commit(commit, max_attempts=max_attempts)
@@ -660,6 +669,9 @@ class TestAgentLoopOnPostgres(PostgresBackend):
         entered = asyncio.Event()
 
         class BlocksAfterLanding:
+            async def checkpointed_finding_ids(self, lease: Lease) -> frozenset[Any]:
+                return await uow.checkpointed_finding_ids(lease)
+
             async def commit(self, commit: TaskCommit, *, max_attempts: int) -> CommitResult:
                 result = await uow.commit(commit, max_attempts=max_attempts)
                 entered.set()
