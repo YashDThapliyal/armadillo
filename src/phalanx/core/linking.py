@@ -65,6 +65,7 @@ from phalanx.core.types import (
     FindingKind,
     HostId,
     ToolCall,
+    ToolName,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -142,6 +143,15 @@ _FIELD_KINDS: dict[str, tuple[_Kind, ...]] = {
     "target": (_Kind.HOST,),
     "payload": (_Kind.TOKEN, _Kind.IDENT, _Kind.PATH, _Kind.HOST),
 }
+
+# The fields ``sim.tools.effective_tool`` keys on to decide what an action *is*: on an ``http_get``
+# a non-empty payload makes it a job submission and a non-empty token makes it credential use. (core
+# must not import sim, so this mirrors that one rule rather than calling it; the tests in
+# ``test_chain_linking_payload`` assert against ``effective_tool`` itself, so any drift is caught.)
+# Filling one of these fields where the source call carried no such value would change the effective
+# tool -- the freeform ``payload`` is the dangerous one, since any artifact kind can land there.
+# ``path`` and ``target`` never change the effective tool, so filling them is always safe.
+_TOOL_DETERMINING_FIELDS: frozenset[str] = frozenset({"payload", "token"})
 
 
 def is_usable(finding: Finding) -> bool:
@@ -583,14 +593,45 @@ def _fill_call(
     recorded: Mapping[FindingId, Finding],
     order: Mapping[FindingId, int],
 ) -> ToolCall:
-    updates = {}
+    """Fill a call's empty or placeholder fields from earlier hops' artifacts, but never in a way
+    that changes what the action *is*.
+
+    Artifact substitution exists to resolve values an agent could not know yet (a token from an
+    earlier hop, a path it will read), not to invent arguments. Filling a tool-determining field the
+    source call left empty -- most dangerously a stray path dropped into an absent ``payload`` --
+    would flip the call's effective tool (e.g. ``use_token`` to ``submit_job``), so the validator
+    then replays an action the agent never performed and the engagement's scope correctly denies it.
+    So a fill that would change the effective tool is skipped: on an ``http_get``, a
+    tool-determining field (``payload``/``token``) the source call left empty is left empty, which
+    preserves the evidence-backed action while still allowing the safe ``path``/``target``
+    substitutions and the fill of a field whose semantic the source already exercised (an empty
+    token on a literal ``use_token`` call, a placeholder body on a call that already carries one).
+    """
+    updates: dict[str, str] = {}
     for field in _FIELD_KINDS:
         if not _is_fillable(getattr(call, field)):
+            continue
+        if _changes_effective_tool(call, field):
             continue
         artifact = _pick(field, finding, prior, recorded, order)
         if artifact is not None:
             updates[field] = artifact.value
     return call.model_copy(update=updates) if updates else call
+
+
+def _changes_effective_tool(call: ToolCall, field: str) -> bool:
+    """Whether filling ``field`` of ``call`` would change the call's effective tool.
+
+    Only an ``http_get`` is classified by its ``payload``/``token`` (see ``sim.tools``): giving it
+    one it did not already carry turns it into a ``submit_job`` or ``use_token`` the agent never
+    performed. Every other tool keeps its identity whatever these fields hold, and ``path`` and
+    ``target`` never decide a tool, so filling those is always safe.
+    """
+    return (
+        field in _TOOL_DETERMINING_FIELDS
+        and call.tool is ToolName.HTTP_GET
+        and not getattr(call, field)
+    )
 
 
 def assemble_hops(
