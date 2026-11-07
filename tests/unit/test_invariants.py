@@ -6,6 +6,7 @@ import pytest
 
 from phalanx.core.ids import evidence_id, finding_id
 from phalanx.core.invariants import (
+    CheckpointOwnerRow,
     CitationRow,
     EnqueuedEvent,
     EvidenceRow,
@@ -101,6 +102,65 @@ def test_finding_from_uncompleted_task_is_a_leak() -> None:
     snap = clean().model_copy(update={"tasks": tasks, "run_status": RunStatus.RUNNING})
     (v,) = check_invariants(snap, ENTRY)
     assert (v.invariant, v.ids) == (InvariantName.NO_LOST_FINDINGS, (FINDING,))
+
+
+def _dead(task: str = "t1") -> TaskRow:
+    return TaskRow(id=task, type=TaskType.PROBE, status=TaskStatus.DEAD)
+
+
+def _owned(task: str, finding: str = FINDING) -> CheckpointOwnerRow:
+    return CheckpointOwnerRow(task_id=task, finding_id=finding)
+
+
+def _checkpoint_then(status: TaskStatus, *, owner: bool = True) -> RunSnapshot:
+    """The finding's reporter is t1, which checkpointed it then ended in ``status``. ``owner`` adds
+    the durable ownership row. dead_letter_task_ids is kept consistent when t1 is DEAD."""
+    tasks = (
+        TaskRow(id="t1", type=TaskType.PROBE, status=status),
+        TaskRow(id="t2", type=TaskType.PROBE, status=TaskStatus.COMPLETED),
+    )
+    update: dict[str, object] = {
+        "tasks": tasks,
+        "run_status": RunStatus.RUNNING,
+        "checkpoint_ownership": (_owned("t1"),) if owner else (),
+    }
+    if status is TaskStatus.DEAD:
+        update["dead_letter_task_ids"] = ("t1",)
+    return clean().model_copy(update=update)
+
+
+def test_checkpointed_finding_survives_a_terminal_refusal() -> None:
+    # t1 checkpointed the finding, then its next call was a terminal provider refusal -> dead.
+    assert InvariantName.NO_LOST_FINDINGS not in names(_checkpoint_then(TaskStatus.DEAD))
+
+
+def test_checkpointed_finding_survives_a_worker_crash() -> None:
+    # A crashed worker leaves the task leased; the checkpoint is still durable.
+    assert InvariantName.NO_LOST_FINDINGS not in names(_checkpoint_then(TaskStatus.LEASED))
+
+
+def test_checkpoint_then_normal_completion_is_valid() -> None:
+    assert InvariantName.NO_LOST_FINDINGS not in names(_checkpoint_then(TaskStatus.COMPLETED))
+
+
+def test_finding_from_a_failed_task_with_no_checkpoint_owner_is_still_a_leak() -> None:
+    # A rolled-back/fenced checkpoint writes no ownership row: a genuine leak is still caught.
+    assert InvariantName.NO_LOST_FINDINGS in names(_checkpoint_then(TaskStatus.DEAD, owner=False))
+
+
+def test_checkpoint_owner_must_be_a_task_in_this_run() -> None:
+    # An ownership row naming a task not in this run's snapshot cannot justify the finding.
+    snap = _checkpoint_then(TaskStatus.DEAD).model_copy(
+        update={"checkpoint_ownership": (_owned("t-from-another-run"),)}
+    )
+    assert InvariantName.NO_LOST_FINDINGS in names(snap)
+
+
+def test_multiple_tasks_checkpointing_one_finding_is_valid() -> None:
+    snap = _checkpoint_then(TaskStatus.DEAD).model_copy(
+        update={"checkpoint_ownership": (_owned("t1"), _owned("t2"))}
+    )
+    assert InvariantName.NO_LOST_FINDINGS not in names(snap)
 
 
 def test_two_ids_for_one_natural_key_are_duplicates() -> None:

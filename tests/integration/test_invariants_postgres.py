@@ -164,6 +164,31 @@ async def test_unknown_run_is_not_found(loader: PostgresSnapshotLoader) -> None:
         await loader.load(RunId("nope"))
 
 
+async def _checkpoint_owned(conn: asyncpg.Connection, task: str, finding: str) -> None:
+    await conn.execute(
+        "INSERT INTO task_checkpoint_findings (run_id, task_id, finding_id) VALUES ('r1', $1, $2)",
+        task,
+        finding,
+    )
+
+
+async def test_a_checkpointed_finding_from_a_failed_task_is_not_a_leak(
+    conn: asyncpg.Connection, loader: PostgresSnapshotLoader
+) -> None:
+    """The live-failure fix end to end: the reporter did not complete, but a durable ownership row
+    (the same rows the real UoW checkpoint writes) makes the finding legitimate. The mirror case
+    without the row -- ``_leaked_finding`` in CASES -- still violates, so the loader distinguishes
+    a preserved checkpoint from a genuine leak."""
+    await seed_clean(conn)
+    await conn.execute("SET session_replication_role = replica")
+    await _task(conn, "t3", status="superseded")  # reporter ended without completing
+    await _finding(conn, LEAKED, "ftp", "t3")
+    await _cite(conn, LEAKED, EVIDENCE, "port 22")
+    await _checkpoint_owned(conn, "t3", LEAKED)
+    await conn.execute("SET session_replication_role = DEFAULT")
+    assert await _check(loader) == set()
+
+
 async def _lost_event(conn: asyncpg.Connection) -> None:
     await _event(conn, "finding_recorded", {"finding_id": "ghost"})
 

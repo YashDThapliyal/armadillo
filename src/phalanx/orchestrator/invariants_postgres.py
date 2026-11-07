@@ -14,6 +14,7 @@ import asyncpg
 
 from phalanx.core.errors import NotFoundError, PermanentError
 from phalanx.core.invariants import (
+    CheckpointOwnerRow,
     CitationRow,
     EnqueuedEvent,
     EvidenceRow,
@@ -44,6 +45,10 @@ _EXECUTIONS = (
     "FROM tool_executions WHERE run_id = $1 ORDER BY task_id, lease_version, step"
 )
 _CAPABILITIES = "SELECT capability FROM attacker_capabilities WHERE run_id = $1 ORDER BY capability"
+_CHECKPOINT_OWNERSHIP = (
+    "SELECT task_id, finding_id FROM task_checkpoint_findings WHERE run_id = $1 "
+    "ORDER BY task_id, finding_id"
+)
 _EVENTS = "SELECT type, payload FROM events WHERE run_id = $1 AND type = ANY($2) ORDER BY seq"
 
 
@@ -108,6 +113,10 @@ async def _read_snapshot(conn: DbConnection, run_id: RunId, *, timeout_ms: int) 
             ],
             "recorded_finding_ids": recorded,
             "enqueued": enqueued,
+            "checkpoint_ownership": [
+                CheckpointOwnerRow(**dict(r))
+                for r in await conn.fetch(_CHECKPOINT_OWNERSHIP, run_id)
+            ],
         }
     )
 

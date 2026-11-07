@@ -72,6 +72,15 @@ class FindingRow(Frozen):
     reported_by: str
 
 
+class CheckpointOwnerRow(Frozen):
+    """A durable ``task_checkpoint_findings`` association: a task that checkpointed a finding before
+    concluding. Written in the checkpoint's own transaction, so a rolled-back or fenced checkpoint
+    leaves none, and one finding may have several (more than one task may checkpoint it)."""
+
+    task_id: str
+    finding_id: str
+
+
 class EvidenceRow(Frozen):
     id: str
     content: str
@@ -126,6 +135,7 @@ class RunSnapshot(Frozen):
     attacker_capabilities: tuple[str, ...] = ()
     recorded_finding_ids: tuple[str, ...] = ()
     enqueued: tuple[EnqueuedEvent, ...] = ()
+    checkpoint_ownership: tuple[CheckpointOwnerRow, ...] = ()
 
 
 def final_search_id(run_id: RunId, findings: Iterable[str], generation: int) -> TaskId:
@@ -147,7 +157,21 @@ def _violation(name: InvariantName, ids: Collection[str], detail: str) -> tuple[
 def check_no_lost_findings(snapshot: RunSnapshot) -> tuple[Violation, ...]:
     existing = {f.id for f in snapshot.findings}
     completed = {t.id for t in snapshot.tasks if t.status is TaskStatus.COMPLETED}
-    unreported = {f.id for f in snapshot.findings if f.reported_by not in completed}
+    # A finding may be established before its task concludes, by a durable checkpoint. Ownership is
+    # the task_checkpoint_findings association, written in the checkpoint's own transaction, so a
+    # rolled-back or fenced checkpoint leaves no row. Require the owner to be a real task of this
+    # run's snapshot (the row's foreign keys already pin it to this run), so neither a cross-run
+    # association nor a phantom owner can launder a finding. This is not a blanket exemption for
+    # non-completed tasks: a finding from a failed task with no ownership row is still a leak.
+    task_ids = {t.id for t in snapshot.tasks}
+    checkpoint_owned = {
+        owner.finding_id for owner in snapshot.checkpoint_ownership if owner.task_id in task_ids
+    }
+    unowned = {
+        f.id
+        for f in snapshot.findings
+        if f.reported_by not in completed and f.id not in checkpoint_owned
+    }
     missing = set(snapshot.recorded_finding_ids) - existing
     return _violation(
         InvariantName.NO_LOST_FINDINGS,
@@ -155,8 +179,8 @@ def check_no_lost_findings(snapshot: RunSnapshot) -> tuple[Violation, ...]:
         "finding_recorded event names a finding with no row",
     ) + _violation(
         InvariantName.NO_LOST_FINDINGS,
-        unreported,
-        "finding was reported by a task that never completed",
+        unowned,
+        "finding has neither a completed-task commit nor a durable checkpoint owner",
     )
 
 
