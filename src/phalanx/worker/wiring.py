@@ -81,6 +81,7 @@ _KEY_ENV_NAMES = {
     Provider.ANTHROPIC: "ANTHROPIC_API_KEY",
     Provider.OPENAI: "OPENAI_API_KEY",
     Provider.OPENROUTER: "OPENROUTER_API_KEY",
+    Provider.ZAI: "Z_AI_API_KEY",
 }
 
 
@@ -195,6 +196,7 @@ def require_real_mode(settings: Settings, routing: RoutingConfig) -> None:
         Provider.ANTHROPIC: settings.anthropic_api_key,
         Provider.OPENAI: settings.openai_api_key,
         Provider.OPENROUTER: settings.openrouter_api_key,
+        Provider.ZAI: settings.zai_api_key,
     }
     providers = {route.provider for route in routing.all_routes()}
     missing = sorted(_KEY_ENV_NAMES[p] for p in providers if held.get(p) is None)

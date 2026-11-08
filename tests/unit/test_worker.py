@@ -101,6 +101,7 @@ JITTER_S = 0.25
 GRACE_S = 777.0
 LEASE_S = 60.0
 ROUTING = Path(__file__).resolve().parents[2] / "config" / "routing.yaml"
+GLM_ONLY_ROUTING = Path(__file__).resolve().parents[2] / "config" / "eval" / "glm_only.yaml"
 LOOP = LoopConfig(
     max_steps=2,
     max_finding_reprompts=0,
@@ -1064,6 +1065,14 @@ class TestRealModeRefusals:
         with pytest.raises(WiringError, match=name) as refused:
             require_real_mode(_settings(**{name: None}), routing)
         assert "key" not in str(refused.value).replace("KEY", "")
+
+    def test_a_zai_route_requires_and_names_the_zai_key(self) -> None:
+        # Regression: a routing with a Z.ai route must check (and, if missing, name) Z_AI_API_KEY,
+        # not KeyError on Provider.ZAI. A direct-Z.ai GLM config routes every role to zai.
+        glm = load_routing_config(GLM_ONLY_ROUTING)
+        require_real_mode(_settings(Z_AI_API_KEY="z-key"), glm)  # present -> passes, no KeyError
+        with pytest.raises(WiringError, match="Z_AI_API_KEY"):
+            require_real_mode(_settings(Z_AI_API_KEY=None), glm)
 
 
 def _run(*, scenario: str = "acme", budget: float = 1.0) -> Run:
