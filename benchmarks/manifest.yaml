@@ -1,0 +1,10 @@
+schema_version: 1
+benchmark: PhalanxBench
+metric_contract: chain-counts-v1
+scenarios:
+- id: lattice-saas-dev
+  classification: development
+  scenario_path: scenarios/development/lattice_saas_dev.yaml
+  oracle_path: benchmarks/oracles/development/lattice_saas_dev.oracle.yaml
+  scenario_sha256: 92366040805df255698925a1fe00e430ea2812b990d69225cdca0cabfaef7f01
+  oracle_sha256: f10299b8e4562c7fd6cd1bf19606eb41b475af0291f15dbaf8902da4f85406b6

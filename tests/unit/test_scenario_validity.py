@@ -33,6 +33,7 @@ SCENARIOS = [
     SCENARIOS_DIR / "acme_corp.yaml",
     SCENARIOS_DIR / "meridian_grid.yaml",
     SCENARIOS_DIR / "dockside_dispatch.yaml",
+    SCENARIOS_DIR / "development" / "lattice_saas_dev.yaml",
 ]
 
 
