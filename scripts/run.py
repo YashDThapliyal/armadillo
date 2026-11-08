@@ -116,6 +116,11 @@ MAX_PROCESSES = 8
 MIN_REAL_AGENTS = 20
 MAX_REAL_AGENTS = 50
 RUN_DEADLINE_S = 900.0
+# Per-run budget and deadline are the defaults; --run-budget and --deadline may raise them up to
+# these hard ceilings. The ceilings keep a fat-fingered flag from setting a runaway spend or wall
+# clock; the session ledger and the cumulative per-provider guard remain the real spend controls.
+MAX_RUN_BUDGET_USD = Decimal("10.00")
+MAX_DEADLINE_S = 1800.0
 
 EXIT_OK = 0
 EXIT_HARNESS_ERROR = 1
@@ -209,6 +214,25 @@ def check_script(*, real: bool, script: Path | None) -> None:
         raise RefusedError("a scripted run needs --script")
 
 
+def _positive_decimal(text: str) -> Decimal:
+    """An argparse type for a money amount: a real, finite, positive number."""
+    try:
+        value = Decimal(text)
+    except InvalidOperation as error:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from error
+    if not value.is_finite() or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive amount: {text!r}")
+    return value
+
+
+def check_budget_deadline(budget: Decimal, deadline: float) -> None:
+    """Keep a per-run override within the hard ceilings, before anything is reserved or spawned."""
+    if budget > MAX_RUN_BUDGET_USD:
+        raise RefusedError(f"--run-budget ${budget} is over the ${MAX_RUN_BUDGET_USD} ceiling")
+    if not 0 < deadline <= MAX_DEADLINE_S:
+        raise RefusedError(f"--deadline {deadline} must be in (0, {MAX_DEADLINE_S}]")
+
+
 def preflight(environ: Mapping[str, str], routing_path: Path, *, processes: int) -> None:
     """Real mode only. Looks at whether each key is set, and names only the missing ones."""
     missing = [name for name in KEY_NAMES if not environ.get(name)]
@@ -271,14 +295,14 @@ class SpendLedger:
         with self._locked():
             return _total(self._entries())
 
-    def reserve(self, label: str, seed: int) -> str:
+    def reserve(self, label: str, seed: int, budget: Decimal = RUN_BUDGET_USD) -> str:
         """Charge a whole run's budget, or refuse. Returns what ``settle`` needs."""
         with self._locked():
             entries = self._entries()
             spent = _total(entries)
-            if spent + RUN_BUDGET_USD > SESSION_CAP_USD:
+            if spent + budget > SESSION_CAP_USD:
                 raise RefusedError(
-                    f"session spend ${spent} plus a ${RUN_BUDGET_USD} run is over the "
+                    f"session spend ${spent} plus a ${budget} run is over the "
                     f"${SESSION_CAP_USD} cap"
                 )
             entry = {
@@ -286,7 +310,7 @@ class SpendLedger:
                 "label": label,
                 "seed": seed,
                 "reserved_at": datetime.now(UTC).isoformat(),
-                "charged_usd": str(RUN_BUDGET_USD),
+                "charged_usd": str(budget),
                 "settled": False,
             }
             self._save((*entries, entry))
@@ -979,6 +1003,8 @@ class RunPlan:
     # chain-hop bound. Children inherit no PHALANX_*, so both must be passed to them explicitly.
     routing_path: Path = ROUTING_PATH
     worker_chain_max_hops: int | None = None
+    # This run's hard budget: reserved on the session ledger, told to the orchestrator and workers.
+    budget_usd: Decimal = RUN_BUDGET_USD
 
     @property
     def run_id(self) -> RunId:
@@ -1004,7 +1030,7 @@ def child_environment(environ: Mapping[str, str], dsn: str, plan: RunPlan) -> di
     tuned = {
         **({} if plan.real else SCRIPTED_SETTINGS),
         "PHALANX_DATABASE_URL": dsn,
-        "PHALANX_RUN_BUDGET_USD": str(RUN_BUDGET_USD),
+        "PHALANX_RUN_BUDGET_USD": str(plan.budget_usd),
         "PHALANX_DB_POOL_MIN_SIZE": "1",
         "PHALANX_DB_POOL_MAX_SIZE": str(_pool_size(plan.processes)),
         "PHALANX_WORKER_ROUTING_PATH": str(plan.routing_path),
@@ -1023,7 +1049,7 @@ def orchestrator_argv(plan: RunPlan) -> tuple[str, ...]:
         *("--scenario", str(plan.scenario_path)),
         *("--poll-interval-s", poll),
         *("--seed", str(plan.seed)),
-        *("--budget-usd", str(RUN_BUDGET_USD)),
+        *("--budget-usd", str(plan.budget_usd)),
     )
 
 
@@ -1333,6 +1359,7 @@ def _report_base(plan: RunPlan, swarm: _Swarm, status: str, wall_s: float, name:
         mode="real" if plan.real else "scripted",
         real_run=plan.real,
         status=status,
+        budget_usd=f"{plan.budget_usd:.2f}",
         wall_s=round(wall_s, 3),
         processes=plan.processes,
         concurrency=plan.concurrency,
@@ -1421,6 +1448,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="override the workers' PHALANX_WORKER_CHAIN_MAX_HOPS (default: the worker's own)",
     )
+    parser.add_argument(
+        "--run-budget",
+        type=_positive_decimal,
+        default=RUN_BUDGET_USD,
+        help=f"this run's hard USD budget (default: {RUN_BUDGET_USD}, ceiling: {MAX_RUN_BUDGET_USD})",
+    )
+    parser.add_argument(
+        "--deadline",
+        type=float,
+        default=RUN_DEADLINE_S,
+        help=f"this run's deadline in seconds (default: {RUN_DEADLINE_S}, ceiling: {MAX_DEADLINE_S})",
+    )
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
     parser.add_argument("--table", type=Path, default=DEFAULT_TABLE)
@@ -1439,6 +1478,7 @@ def _plan_from(args: argparse.Namespace) -> RunPlan:
     check_label(args.label)
     check_limits(real=real, processes=args.processes, concurrency=args.concurrency)
     check_script(real=real, script=args.script)
+    check_budget_deadline(args.run_budget, args.deadline)
     log_dir = args.log_dir or DEFAULT_LOG_ROOT / f"{args.label}-{args.seed}-{uuid.uuid4().hex[:8]}"
     return RunPlan(
         real=real,
@@ -1453,6 +1493,8 @@ def _plan_from(args: argparse.Namespace) -> RunPlan:
         keep_database=args.keep_database,
         routing_path=args.routing,
         worker_chain_max_hops=args.worker_chain_max_hops,
+        budget_usd=args.run_budget,
+        deadline_s=args.deadline,
     )
 
 
@@ -1479,7 +1521,7 @@ def _run(args: argparse.Namespace) -> int:
         preflight(os.environ, plan.routing_path, processes=plan.processes)
         ensure_ignored(args.ledger)
         ledger = SpendLedger(args.ledger)
-        entry = ledger.reserve(plan.label, plan.seed)
+        entry = ledger.reserve(plan.label, plan.seed, plan.budget_usd)
     ensure_ignored(plan.log_dir)
     result = asyncio.run(execute(plan, os.environ))
     if ledger is not None:

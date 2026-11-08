@@ -202,10 +202,12 @@ class TestFixedLimits:
         assert (run.MIN_REAL_AGENTS, run.MAX_REAL_AGENTS) == (20, 50)
         assert 600 <= run.RUN_DEADLINE_S <= 1200
 
-    @pytest.mark.parametrize("flag", ["--budget-usd", "--budget", "--run-budget", "--bud"])
-    def test_no_argument_can_set_the_budget(
+    @pytest.mark.parametrize("flag", ["--budget-usd", "--budget", "--bud"])
+    def test_no_stray_budget_flag_exists(
         self, flag: str, capsys: pytest.CaptureFixture[str]
     ) -> None:
+        # The only budget flag is --run-budget, ceiling-bounded by check_budget_deadline. No
+        # abbreviation or near-miss sets a budget: allow_abbrev is off and these names do not exist.
         with pytest.raises(SystemExit) as stopped:
             run.build_parser().parse_args(["--mode", "scripted", flag, "100"])
         assert stopped.value.code == 2
@@ -223,6 +225,44 @@ class TestFixedLimits:
         assert argv[argv.index("--budget-usd") + 1] == "6.00"
         env = run.child_environment({"PHALANX_RUN_BUDGET_USD": "900"}, "dsn", plan)
         assert env["PHALANX_RUN_BUDGET_USD"] == "6.00"
+
+    def test_a_per_run_budget_and_deadline_override_the_defaults(self, tmp_path: Path) -> None:
+        plan = _plan(tmp_path, budget_usd=Decimal("8.00"), deadline_s=1200.0)
+        argv = run.orchestrator_argv(plan)
+        assert argv[argv.index("--budget-usd") + 1] == "8.00"
+        env = run.child_environment(FAKE_KEYS, "dsn", plan)
+        assert env["PHALANX_RUN_BUDGET_USD"] == "8.00"
+
+    def test_a_per_run_budget_and_deadline_flow_from_the_flags(self, tmp_path: Path) -> None:
+        script = tmp_path / "s.json"
+        script.write_text("{}", encoding="utf-8")
+        base = ["--mode", "scripted", "--label", "x", "--seed", "7"]
+        counts = ["--processes", "2", "--concurrency", "3", "--script", str(script)]
+        parser = run.build_parser()
+        assert parser.parse_args([*base, *counts]).run_budget == run.RUN_BUDGET_USD
+        assert parser.parse_args([*base, *counts]).deadline == run.RUN_DEADLINE_S
+        plan = run._plan_from(
+            parser.parse_args([*base, *counts, "--run-budget", "8", "--deadline", "1200"])
+        )
+        assert plan.budget_usd == Decimal("8")
+        assert plan.deadline_s == 1200.0
+
+    @pytest.mark.parametrize("budget", ["10.01", "999"])
+    def test_a_budget_over_the_ceiling_is_refused(self, budget: str) -> None:
+        with pytest.raises(run.RefusedError, match="ceiling"):
+            run.check_budget_deadline(Decimal(budget), run.RUN_DEADLINE_S)
+
+    @pytest.mark.parametrize("deadline", [0.0, -1.0, 1800.1])
+    def test_a_deadline_outside_the_bounds_is_refused(self, deadline: float) -> None:
+        with pytest.raises(run.RefusedError):
+            run.check_budget_deadline(run.RUN_BUDGET_USD, deadline)
+
+    @pytest.mark.parametrize("text", ["abc", "-5", "0", "nan", "inf"])
+    def test_a_bad_budget_string_is_rejected_at_parse_time(self, text: str) -> None:
+        import argparse as _argparse
+
+        with pytest.raises(_argparse.ArgumentTypeError):
+            run._positive_decimal(text)
 
     @pytest.mark.parametrize("real", [True, False])
     def test_more_than_eight_processes_is_refused_in_every_mode(self, real: bool) -> None:
