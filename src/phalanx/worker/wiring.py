@@ -17,7 +17,7 @@ import random
 import socket
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import httpx
 
-from phalanx.agents.loop import AgentDeps, LoopConfig
+from phalanx.agents.loop import AgentDeps, LoopConfig, Reconstructor
 from phalanx.agents.roles import (
     BaselineRole,
     ChainerRole,
@@ -39,7 +39,9 @@ from phalanx.benchmark.provenance import RunProvenance, build_run_provenance
 from phalanx.config import Settings
 from phalanx.core.errors import PermanentError
 from phalanx.core.hosts import HostCatalog
+from phalanx.core.reconstruction import ReconstructedHop, reconstruct_path
 from phalanx.core.types import (
+    AttackerState,
     Capability,
     ChainSearchPayload,
     HostId,
@@ -48,6 +50,8 @@ from phalanx.core.types import (
     Run,
     RunId,
     Task,
+    ToolCall,
+    ToolExecution,
     ValidatePayload,
     WorkerId,
 )
@@ -361,6 +365,24 @@ async def _open_model(
         )
 
 
+def _build_reconstructor(
+    simulator: Simulator, entry: frozenset[Capability], target: Capability
+) -> Reconstructor:
+    """Harness proof-reconstruction over a run's executions, driven by the simulator. The simulator
+    is used here exactly as it is in the gate -- as trusted execution infrastructure, to decide what
+    a recorded call grants from a given state -- never handed to an agent and never the scoring
+    oracle. The agent (chainer) only ever receives the resulting candidate path as data.
+    """
+
+    def trigger(call: ToolCall, held: frozenset[Capability]) -> frozenset[Capability]:
+        return simulator.execute(call, AttackerState(capabilities=held)).granted
+
+    def reconstruct(executions: Sequence[ToolExecution]) -> tuple[ReconstructedHop, ...]:
+        return reconstruct_path(executions, entry, target, trigger)
+
+    return reconstruct
+
+
 def _build_worker(
     options: WorkerOptions,
     settings: Settings,
@@ -369,6 +391,7 @@ def _build_worker(
     gate: SupervisedToolGate,
     roles: RoleResolver,
     host_catalog: HostCatalog,
+    reconstructor: Reconstructor,
 ) -> Worker:
     agents = AgentDeps(
         model=model,
@@ -380,6 +403,7 @@ def _build_worker(
         executions=stores.executions,
         events=stores.events,
         host_catalog=host_catalog,
+        reconstructor=reconstructor,
     )
     deps = WorkerDeps(
         agents=agents,
@@ -443,6 +467,13 @@ async def open_worker(
             catalog = HostCatalog.from_aliases(
                 (host.id, (host.hostname,)) for host in scenario.hosts
             )
-            yield _build_worker(options, settings, stores, model, gate, roles, catalog)
+            reconstructor = _build_reconstructor(
+                simulator,
+                simulator.entry_state().capabilities,
+                scenario.crown_jewel.capability,
+            )
+            yield _build_worker(
+                options, settings, stores, model, gate, roles, catalog, reconstructor
+            )
     finally:
         await db.close()

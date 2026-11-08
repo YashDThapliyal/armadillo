@@ -12,6 +12,7 @@ from typing import Protocol, Self
 
 from pydantic import Field, model_validator
 
+from phalanx.core.reconstruction import ReconstructedHop
 from phalanx.core.types import (
     Capability,
     Chain,
@@ -141,6 +142,11 @@ class TaskContext(Frozen):
     # execution its cited evidence supports. Set only for a chain-search task; the chainer replays
     # these over the model's recorded replay call. See ``core.anchoring.anchored_calls``.
     anchored_calls: Mapping[FindingId, ToolCall] = Field(default_factory=dict)
+    # An ordered, replay-valid path of the run's own executed calls to the objective, reconstructed
+    # deterministically from trusted execution records (``core.reconstruction``). Set only for a
+    # chain-search task when a reconstructor is wired. The chainer proposes it as an additional,
+    # separately-sourced candidate; the independent validator still decides it.
+    reconstructed_hops: tuple[ReconstructedHop, ...] = ()
 
 
 class CommitContext(Frozen):

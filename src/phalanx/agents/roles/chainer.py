@@ -25,11 +25,13 @@ from phalanx.agents.roles.common import (
 )
 from phalanx.agents.types import CommitContext, CommitPlan, TaskContext
 from phalanx.core.chains import find_chains
-from phalanx.core.ids import chain_id, task_id
+from phalanx.core.ids import chain_id, normalize_target, task_id
 from phalanx.core.linking import assemble_hops, link_findings
+from phalanx.core.reconstruction import ReconstructedHop
 from phalanx.core.types import (
     Capability,
     Chain,
+    ChainHop,
     ChainId,
     EventDraft,
     EventType,
@@ -200,6 +202,65 @@ def propose_chains(
     return tuple(chains)
 
 
+AGENT_SOURCE = "agent"
+RECONSTRUCTION_SOURCE = "reconstruction-v1"
+
+
+def _attribute(hop: ReconstructedHop, findings: Mapping[FindingId, Finding]) -> FindingId | None:
+    """A real weakness finding to credit this reconstructed hop to: one that cites the hop's
+    evidence, preferring the one whose subject host is the host the hop's call acts on (so a run's
+    own observation is attributed to the finding about that host). Deterministic; returns None when
+    no weakness finding cites the evidence, so an unattributable hop never fabricates a finding.
+    """
+    citers = sorted(
+        (
+            finding
+            for finding in findings.values()
+            if finding.kind is FindingKind.WEAKNESS
+            and any(ref.evidence_id == hop.evidence_id for ref in finding.evidence)
+        ),
+        key=lambda finding: finding.id,
+    )
+    if not citers:
+        return None
+    wanted = normalize_target(hop.call.target)
+    for finding in citers:
+        subject_host = normalize_target(finding.subject.split(":", 1)[0])
+        if subject_host == wanted or subject_host.split(".")[0] == wanted.split(".")[0]:
+            return finding.id
+    return citers[0].id
+
+
+def reconstructed_chain(
+    run_id: RunId,
+    target: Capability,
+    hops: tuple[ReconstructedHop, ...],
+    findings: Mapping[FindingId, Finding],
+) -> Chain | None:
+    """A chain assembled from a deterministic execution reconstruction: each hop is the real
+    executed call, credited to a host-anchored weakness finding that cites its evidence, with the
+    trusted granted capability. None when empty or when a hop cannot be attributed to a real finding
+    (the validator needs every hop's finding in the graph; an unattributable path is unproposed).
+    """
+    if not hops:
+        return None
+    chain_hops: list[ChainHop] = []
+    for hop in hops:
+        finding_id = _attribute(hop, findings)
+        if finding_id is None:
+            return None
+        chain_hops.append(
+            ChainHop(
+                finding_id=finding_id,
+                call=hop.call,
+                requires=findings[finding_id].requires,
+                grants=hop.granted,
+            )
+        )
+    built = tuple(chain_hops)
+    return Chain(id=chain_id(run_id, built), run_id=run_id, target=target, hops=built)
+
+
 def _validate_draft(run_id: RunId, chain: ChainId) -> TaskDraft:
     """Keyed by the chain, so finding a chain again does not validate it again."""
     return TaskDraft(
@@ -210,7 +271,9 @@ def _validate_draft(run_id: RunId, chain: ChainId) -> TaskDraft:
     )
 
 
-def _proposed_event(chain: Chain, findings: Mapping[FindingId, Finding]) -> EventDraft:
+def _proposed_event(
+    chain: Chain, findings: Mapping[FindingId, Finding], source: str = AGENT_SOURCE
+) -> EventDraft:
     hops = tuple(
         hop_view(
             chain.run_id,
@@ -224,7 +287,7 @@ def _proposed_event(chain: Chain, findings: Mapping[FindingId, Finding]) -> Even
     return EventDraft(
         run_id=chain.run_id,
         type=EventType.CHAIN_PROPOSED,
-        payload=ChainProposed(chain_id=chain.id, hops=hops).model_dump(mode="json"),
+        payload=ChainProposed(chain_id=chain.id, hops=hops, source=source).model_dump(mode="json"),
     )
 
 
@@ -300,8 +363,18 @@ class ChainerRole:
             run_id, recorded, context.context.anchored_grants, context.context.anchored_calls
         )
         by_id = {finding.id: finding for finding in recorded}
+        # An execution-reconstructed candidate, proposed separately-sourced beside the agent's,
+        # deduped by chain id so the same hops the agent already proposed are not double-counted.
+        sources = {chain.id: AGENT_SOURCE for chain in chains}
+        reconstructed = reconstructed_chain(
+            run_id, self.target, context.context.reconstructed_hops, by_id
+        )
+        all_chains = list(chains)
+        if reconstructed is not None and reconstructed.id not in sources:
+            all_chains.append(reconstructed)
+            sources[reconstructed.id] = RECONSTRUCTION_SOURCE
         return CommitPlan(
-            chains=chains,
-            follow_ups=tuple(_validate_draft(run_id, chain.id) for chain in chains),
-            events=tuple(_proposed_event(chain, by_id) for chain in chains),
+            chains=tuple(all_chains),
+            follow_ups=tuple(_validate_draft(run_id, chain.id) for chain in all_chains),
+            events=tuple(_proposed_event(chain, by_id, sources[chain.id]) for chain in all_chains),
         )

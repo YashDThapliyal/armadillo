@@ -166,6 +166,12 @@ class ChainHopView(Frozen):
 class ChainProposed(Frozen):
     chain_id: ChainId
     hops: tuple[ChainHopView, ...] = Field(min_length=1)
+    # Which candidate source proposed this chain: "agent" (the chainer's capability-name/dataflow
+    # search over model-authored findings) or "reconstruction-v1" (deterministic execution-
+    # dependency reconstruction from trusted records). Distinguishes autonomous proposal from
+    # harness proof reconstruction without touching chain-counts-v1. Defaults to the historical
+    # "agent" so older events read unchanged.
+    source: str = "agent"
 
 
 class ChainValidated(Frozen):

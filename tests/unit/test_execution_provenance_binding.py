@@ -20,20 +20,32 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from phalanx.agents.roles.chainer import propose_chains
+from phalanx.agents.roles.chainer import (
+    RECONSTRUCTION_SOURCE,
+    ChainerRole,
+    propose_chains,
+    reconstructed_chain,
+)
 from phalanx.agents.roles.replay_state import ReplayAwareState
 from phalanx.agents.roles.validator import rejection_reason
+from phalanx.agents.types import CommitContext, TaskContext
 from phalanx.core.anchoring import anchored_calls, anchored_grants
 from phalanx.core.ids import evidence_id, finding_id, task_id, tool_call_fingerprint
+from phalanx.core.reconstruction import ReconstructedHop
 from phalanx.core.types import (
     Capability,
     Chain,
     ChainId,
+    ChainSearchPayload,
     Decision,
+    EventType,
+    EvidenceId,
     EvidenceRef,
     ExecutionOutcome,
     Finding,
     FindingKind,
+    GraphSlice,
+    HostId,
     JudgeVerdict,
     Run,
     RunId,
@@ -49,6 +61,7 @@ from phalanx.core.types import (
     WorkerId,
 )
 from phalanx.events.memory import MemoryEventLog
+from phalanx.events.schema import ChainProposed
 from phalanx.evidence.memory import MemoryEvidenceStore
 from phalanx.graph.memory import MemoryGraphStore
 from phalanx.orchestrator.memory import MemoryRunStore
@@ -291,3 +304,79 @@ def test_binding_fails_closed_when_a_finding_cites_two_different_trusted_calls()
     )
     bound = anchored_calls([conflicted], [EXEC_A, EXEC_B])
     assert bound == {}  # two distinct trusted calls on the cited evidence -> fail closed
+
+
+# ---- execution-dependency reconstruction as a separate candidate source ----
+
+RECON_HOPS = (
+    ReconstructedHop(REAL_A, EV_A, frozenset({Capability("secret:alpha-key")})),
+    ReconstructedHop(REAL_B, EV_B, frozenset({TARGET})),
+)
+
+
+def test_reconstructed_chain_attributes_hops_to_host_anchored_findings() -> None:
+    by_id = {FINDING_A.id: FINDING_A, FINDING_B.id: FINDING_B}
+    chain = reconstructed_chain(RUN, TARGET, RECON_HOPS, by_id)
+    assert chain is not None
+    assert [h.finding_id for h in chain.hops] == [FINDING_A.id, FINDING_B.id]
+    assert [(h.call.target, h.call.path) for h in chain.hops] == [
+        ("alpha-1", "/leak"),
+        ("beta-1", "/read"),
+    ]
+
+
+def test_reconstructed_chain_is_none_when_a_hop_cannot_be_attributed() -> None:
+    # A hop whose evidence no weakness finding cites cannot borrow a finding id.
+    orphan = (ReconstructedHop(REAL_A, EvidenceId("nobody-cites-this"), frozenset({TARGET})),)
+    assert reconstructed_chain(RUN, TARGET, orphan, {FINDING_A.id: FINDING_A}) is None
+
+
+def _chainer() -> ChainerRole:
+    return ChainerRole(
+        entry=ENTRY,
+        target=TARGET,
+        max_hops=6,
+        max_output_tokens=512,
+        crown_jewel_host=HostId("beta-1"),
+    )
+
+
+def _search_commit(hops: tuple[ReconstructedHop, ...]) -> CommitContext:
+    task = Task(
+        id=task_id(RUN, TaskType.CHAIN_SEARCH, "s"),
+        run_id=RUN,
+        type=TaskType.CHAIN_SEARCH,
+        payload=ChainSearchPayload(),
+        max_attempts=1,
+    )
+    context = TaskContext(
+        task=task,
+        graph=GraphSlice(findings=(FINDING_A, FINDING_B)),
+        reconstructed_hops=hops,
+    )
+    return CommitContext(context=context)
+
+
+def test_chainer_proposes_a_reconstructed_candidate_when_the_agent_links_nothing() -> None:
+    # FINDING_A/B do not link by model names (no anchored grants passed), so the agent search is
+    # empty; the reconstructed path is still proposed, separately sourced, with one validate task.
+    plan = _chainer().build_commit(_search_commit(RECON_HOPS))
+    (chain,) = plan.chains
+    assert [(h.call.target, h.call.path) for h in chain.hops] == [
+        ("alpha-1", "/leak"),
+        ("beta-1", "/read"),
+    ]
+    (validate,) = plan.follow_ups
+    assert validate.payload == ValidatePayload(chain_id=chain.id)
+    (event,) = plan.events
+    assert event.type is EventType.CHAIN_PROPOSED
+    assert ChainProposed.model_validate(event.payload).source == RECONSTRUCTION_SOURCE
+
+
+def test_no_reconstructed_hops_proposes_nothing() -> None:
+    assert _chainer().build_commit(_search_commit(())).chains == ()
+
+
+async def test_the_reconstructed_candidate_validates_under_independent_replay() -> None:
+    (chain,) = _chainer().build_commit(_search_commit(RECON_HOPS)).chains
+    assert await _replay(chain) is None

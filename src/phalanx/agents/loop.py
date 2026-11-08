@@ -76,6 +76,7 @@ from phalanx.core.errors import (
 )
 from phalanx.core.hosts import EMPTY_CATALOG, HostCatalog
 from phalanx.core.ids import finding_id, normalize_target, task_id
+from phalanx.core.reconstruction import ReconstructedHop
 from phalanx.core.types import (
     Capability,
     ChainSearchPayload,
@@ -105,6 +106,7 @@ from phalanx.core.types import (
     TaskId,
     TaskType,
     ToolCall,
+    ToolExecution,
     ValidatePayload,
     Verdict,
 )
@@ -170,6 +172,14 @@ class UndecidedActionError(TransientError):
     """
 
 
+# Harness proof-reconstruction over a run's trusted executions: an ordered, replay-valid path of the
+# run's own executed calls to the objective, or empty when none exists. Closes over the engagement
+# entry/target and a Simulator-backed trigger in production (see worker wiring). This is NOT an
+# agent executing tools -- it is harness code building proof from existing records, so AgentDeps
+# staying "no Simulator" (tools go through the gate) is preserved: the agent model never sees it.
+Reconstructor = Callable[[Sequence[ToolExecution]], tuple[ReconstructedHop, ...]]
+
+
 @dataclass(frozen=True)
 class AgentDeps:
     """Everything an agent may touch. Deliberately no ``Simulator``: tools go through ``gate``."""
@@ -184,6 +194,9 @@ class AgentDeps:
     events: EventLog
     host_catalog: HostCatalog = EMPTY_CATALOG
     sleep: Sleep = asyncio.sleep
+    # Optional; when wired (real runs), chain-search tasks also get a deterministic execution-
+    # reconstructed candidate. None in tests/setups without a Simulator -> feature simply off.
+    reconstructor: Reconstructor | None = None
 
 
 @dataclass(frozen=True)
@@ -390,12 +403,17 @@ async def _load_context(deps: AgentDeps, task: Task, role: Role) -> TaskContext:
     # read from the whole run's log, so the chainer links hops on what happened, not on names.
     anchored: Mapping[FindingId, frozenset[Capability]] = {}
     bound_calls: Mapping[FindingId, ToolCall] = {}
+    reconstructed: tuple[ReconstructedHop, ...] = ()
     if isinstance(task.payload, ChainSearchPayload):
         executions = await deps.executions.for_run(task.run_id)
         anchored = dict(anchored_grants(all_findings, executions))
         # And bind each hop's replay to the real call its productive execution ran, so the chainer
         # proposes the action that happened rather than the one the model paraphrased.
         bound_calls = dict(anchored_calls(all_findings, executions))
+        # Separately, if a reconstructor is wired, deterministically reconstruct a replay-valid path
+        # from the run's own executed calls -- a candidate independent of finding structure.
+        if deps.reconstructor is not None:
+            reconstructed = deps.reconstructor(executions)
     return TaskContext(
         task=task,
         graph=graph,
@@ -403,6 +421,7 @@ async def _load_context(deps: AgentDeps, task: Task, role: Role) -> TaskContext:
         intel=intel,
         anchored_grants=anchored,
         anchored_calls=bound_calls,
+        reconstructed_hops=reconstructed,
     )
 
 
