@@ -638,6 +638,10 @@ class ToolExecution(Frozen):
     granted: frozenset[Capability] = frozenset()
     triggered: tuple[WeaknessId, ...] = ()
     outcome: ExecutionOutcome = ExecutionOutcome.BENIGN
+    # The exact authorized call that ran, recovered from the allow verdict by ``verdict_id`` when
+    # the log is read. None when not recovered (e.g. an older record); trusted code that binds a
+    # hop's replay to its real execution (``anchored_calls``) simply does not bind such a record.
+    call: ToolCall | None = None
 
     @model_validator(mode="before")
     @classmethod

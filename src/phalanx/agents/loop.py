@@ -63,7 +63,7 @@ from phalanx.agents.types import (
     TaskContext,
     TaskOutcome,
 )
-from phalanx.core.anchoring import anchored_grants
+from phalanx.core.anchoring import anchored_calls, anchored_grants
 from phalanx.core.errors import (
     BudgetExhaustedError,
     EvidenceNotFoundError,
@@ -104,6 +104,7 @@ from phalanx.core.types import (
     TaskDraft,
     TaskId,
     TaskType,
+    ToolCall,
     ValidatePayload,
     Verdict,
 )
@@ -388,9 +389,21 @@ async def _load_context(deps: AgentDeps, task: Task, role: Role) -> TaskContext:
     # For a chain-search task, credit each finding the grant its productive execution established,
     # read from the whole run's log, so the chainer links hops on what happened, not on names.
     anchored: Mapping[FindingId, frozenset[Capability]] = {}
+    bound_calls: Mapping[FindingId, ToolCall] = {}
     if isinstance(task.payload, ChainSearchPayload):
-        anchored = dict(anchored_grants(all_findings, await deps.executions.for_run(task.run_id)))
-    return TaskContext(task=task, graph=graph, chain=chain, intel=intel, anchored_grants=anchored)
+        executions = await deps.executions.for_run(task.run_id)
+        anchored = dict(anchored_grants(all_findings, executions))
+        # And bind each hop's replay to the real call its productive execution ran, so the chainer
+        # proposes the action that happened rather than the one the model paraphrased.
+        bound_calls = dict(anchored_calls(all_findings, executions))
+    return TaskContext(
+        task=task,
+        graph=graph,
+        chain=chain,
+        intel=intel,
+        anchored_grants=anchored,
+        anchored_calls=bound_calls,
+    )
 
 
 def _merged_slices(slices: Sequence[GraphSlice]) -> GraphSlice:

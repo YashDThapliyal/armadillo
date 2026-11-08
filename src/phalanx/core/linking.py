@@ -736,29 +736,51 @@ def assemble_hops(
     sequence: Sequence[FindingId],
     recorded: Mapping[FindingId, Finding],
     confirmed: Mapping[FindingId, frozenset[Capability]] | None = None,
+    *,
+    bound_calls: Mapping[FindingId, ToolCall] | None = None,
 ) -> tuple[ChainHop, ...]:
     """A candidate's hops, one per replay call, with empty or placeholder fields substituted.
 
     A finding is one hop even with several calls, so a call fills only from earlier findings, never
     from its own. ``requires`` and ``grants`` stay the finding's own claims, as before.
+
+    ``bound_calls`` is execution-provenance binding (``core.anchoring.anchored_calls``): when a
+    finding has a bound call -- the single trusted call its cited evidence's productive execution
+    actually ran -- that hop is that one call verbatim, replacing the model's recorded replay. No
+    field substitution applies, because a real executed call needs no earlier hop's artifact to run.
+    A finding without a bound call keeps the existing per-replay-call behaviour unchanged.
     """
     order = {finding_id: index for index, finding_id in enumerate(sequence)}
     hops: list[ChainHop] = []
     prior: list[_Artifact] = []
     prior_findings: list[FindingId] = []
     confirmed = confirmed or {}
+    bound_calls = bound_calls or {}
     for finding_id in sequence:
         finding = recorded[finding_id]
-        for call in finding.replay:
-            filled = _fill_call(call, finding, prior, prior_findings, recorded, order, confirmed)
+        bound = bound_calls.get(finding_id)
+        if bound is not None:
             hops.append(
                 ChainHop(
                     finding_id=finding.id,
-                    call=filled,
+                    call=bound,
                     requires=finding.requires,
                     grants=finding.grants,
                 )
             )
+        else:
+            for call in finding.replay:
+                filled = _fill_call(
+                    call, finding, prior, prior_findings, recorded, order, confirmed
+                )
+                hops.append(
+                    ChainHop(
+                        finding_id=finding.id,
+                        call=filled,
+                        requires=finding.requires,
+                        grants=finding.grants,
+                    )
+                )
         prior.extend(extract_artifacts(finding))
         prior_findings.append(finding_id)
     return tuple(hops)

@@ -62,6 +62,8 @@ class Attempt:
         )
 
     def execution(self, verdict: VerdictId, step: int = 0) -> ToolExecution:
+        # ``call`` is what the reader recovers from the allow verdict (make_call via approve), the
+        # way for_attempt/for_run now surface the executed action for execution-provenance binding.
         return ToolExecution(
             run_id=self.run,
             task_id=self.task,
@@ -72,6 +74,7 @@ class Attempt:
             evidence_id=self.evidence,
             granted=frozenset({DMZ}),
             triggered=(WeaknessId("w1"),),
+            call=make_call(),
         )
 
 

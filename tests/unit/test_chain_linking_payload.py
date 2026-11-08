@@ -543,3 +543,87 @@ class TestAssembleHopsDirectly:
         assert released.call.token == COURIER_TOKEN
         assert not released.call.payload
         assert effective_tool(released.call) is ToolName.USE_TOKEN
+
+    def test_a_bound_call_replaces_the_model_replay_and_collapses_to_one_hop(self) -> None:
+        """A finding whose model replay is wrong but is execution-bound replays the trusted call.
+
+        The model recorded two replay calls (and a wrong one); the real triggering execution ran a
+        single ``http_get``. With a bound call the hop is that one trusted call verbatim -- no fill,
+        no second hop, requires/grants preserved from the finding.
+        """
+        trusted = ToolCall(
+            tool=ToolName.HTTP_GET, target="gateway-01", port=443, path="/keys/debug"
+        )
+        finding = make(
+            "gateway-debug",
+            "gateway-01:443",
+            requires={DMZ},
+            grants={TARGET},
+            replay=(
+                ToolCall(
+                    tool=ToolName.USE_TOKEN,
+                    target="elsewhere",
+                    path="/delegate",
+                    token="x",  # noqa: S106 - a fake token fixture, not a secret
+                ),
+                ToolCall(tool=ToolName.HTTP_GET, target="elsewhere", path="/other"),
+            ),
+        )
+        recorded = {finding.id: finding}
+
+        hops = assemble_hops((finding.id,), recorded, bound_calls={finding.id: trusted})
+
+        assert len(hops) == 1
+        assert hops[0].finding_id == finding.id
+        assert hops[0].call == trusted
+        assert hops[0].requires == finding.requires
+        assert hops[0].grants == finding.grants
+
+    def test_an_unbound_finding_keeps_its_model_replay(self) -> None:
+        """Binding is opt-in per finding: without a bound call the behaviour is unchanged."""
+        finding = make(
+            "svc",
+            "host-01:443",
+            requires={DMZ},
+            grants={TARGET},
+            replay=(ToolCall(tool=ToolName.HTTP_GET, target="host-01", port=443, path="/a"),),
+        )
+        recorded = {finding.id: finding}
+
+        hops = assemble_hops((finding.id,), recorded, bound_calls={})
+
+        assert len(hops) == 1
+        assert hops[0].call.path == "/a"
+
+
+class TestProposeChainsBinding:
+    def test_proposed_chain_hop_uses_the_bound_execution_call(self) -> None:
+        """End of the chainer path: a discovered candidate's hop replays the trusted bound call."""
+        trusted = ToolCall(
+            tool=ToolName.HTTP_GET, target="gateway-01", port=443, path="/keys/debug"
+        )
+        finding = make(
+            "gateway-debug",
+            "gateway-01:443",
+            requires=set(ENTRY),
+            grants={TARGET},
+            replay=(
+                ToolCall(
+                    tool=ToolName.USE_TOKEN,
+                    target="elsewhere",
+                    path="/delegate",
+                    token="x",  # noqa: S106 - a fake token fixture, not a secret
+                ),
+            ),
+        )
+        chains = propose_chains(
+            RUN,
+            ENTRY,
+            TARGET,
+            [finding],
+            max_hops=MAX_HOPS,
+            crown_jewel_host=CROWN,
+            bound_calls={finding.id: trusted},
+        )
+        assert chains, "a one-hop name chain to the target should be found"
+        assert all(hop.call == trusted for chain in chains for hop in chain.hops)

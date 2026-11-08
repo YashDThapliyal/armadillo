@@ -53,6 +53,7 @@ from phalanx.core.types import (
     TaskId,
     TaskStatus,
     TaskType,
+    ToolCall,
     ToolExecution,
     Verdict,
     VerdictId,
@@ -98,6 +99,9 @@ class MemoryState:
     capabilities: dict[RunId, frozenset[Capability]] = field(default_factory=dict)
     chains: dict[ChainId, Chain] = field(default_factory=dict)
     verdicts: dict[VerdictId, Verdict] = field(default_factory=dict)
+    # The call each verdict decided, kept beside the verdict so the execution log can recover the
+    # real executed action by verdict_id -- the in-memory analogue of the verdicts.call column.
+    verdict_calls: dict[VerdictId, ToolCall] = field(default_factory=dict)
     executions: dict[ExecutionKey, ToolExecution] = field(default_factory=dict)
     events: list[Event] = field(default_factory=list)
     event_keys: set[tuple[RunId, str]] = field(default_factory=set)

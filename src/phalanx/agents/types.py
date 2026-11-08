@@ -137,6 +137,10 @@ class TaskContext(Frozen):
     # Weakness findings whose grant a productive execution established, by evidence. Set only for a
     # chain-search task; the chainer trusts these over the model's claimed grant names.
     anchored_grants: Mapping[FindingId, frozenset[Capability]] = Field(default_factory=dict)
+    # The real executed call to replay for a weakness finding, recovered from the productive
+    # execution its cited evidence supports. Set only for a chain-search task; the chainer replays
+    # these over the model's recorded replay call. See ``core.anchoring.anchored_calls``.
+    anchored_calls: Mapping[FindingId, ToolCall] = Field(default_factory=dict)
 
 
 class CommitContext(Frozen):

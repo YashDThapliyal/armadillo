@@ -41,6 +41,7 @@ from phalanx.core.types import (
     Task,
     TaskDraft,
     TaskType,
+    ToolCall,
     ValidatePayload,
     Weakness,
     WeaknessId,
@@ -149,6 +150,7 @@ def propose_chains(
     max_hops: int,
     crown_jewel_host: HostId | None = None,
     anchored: Mapping[FindingId, frozenset[Capability]] | None = None,
+    bound_calls: Mapping[FindingId, ToolCall] | None = None,
 ) -> tuple[Chain, ...]:
     """Every irredundant candidate chain, by capability-name and by evidence dataflow, deduped.
 
@@ -186,10 +188,11 @@ def propose_chains(
         sequences += _candidate_sequences(
             entry, target, credited, max_hops=max_hops, crown_jewel_host=crown_jewel_host
         )
+    bound_calls = bound_calls or {}
     chains: list[Chain] = []
     seen: set[ChainId] = set()
     for sequence in sequences:
-        hops = assemble_hops(sequence, recorded, anchored)
+        hops = assemble_hops(sequence, recorded, anchored, bound_calls=bound_calls)
         identity = chain_id(run_id, hops)
         if identity not in seen:
             seen.add(identity)
@@ -255,6 +258,7 @@ class ChainerRole:
         run_id: RunId,
         findings: Iterable[Finding],
         anchored: Mapping[FindingId, frozenset[Capability]],
+        bound_calls: Mapping[FindingId, ToolCall],
     ) -> tuple[Chain, ...]:
         return propose_chains(
             run_id,
@@ -264,10 +268,16 @@ class ChainerRole:
             max_hops=self.max_hops,
             crown_jewel_host=self.crown_jewel_host,
             anchored=anchored,
+            bound_calls=bound_calls,
         )
 
     def render_first_message(self, context: TaskContext) -> str:
-        chains = self._search(context.task.run_id, context.graph.findings, context.anchored_grants)
+        chains = self._search(
+            context.task.run_id,
+            context.graph.findings,
+            context.anchored_grants,
+            context.anchored_calls,
+        )
         if not chains:
             return prepend_intel(
                 context, "The search found no chain. Answer with an empty findings list."
@@ -286,7 +296,9 @@ class ChainerRole:
     def build_commit(self, context: CommitContext) -> CommitPlan:
         run_id = context.context.task.run_id
         recorded = context.context.graph.findings
-        chains = self._search(run_id, recorded, context.context.anchored_grants)
+        chains = self._search(
+            run_id, recorded, context.context.anchored_grants, context.context.anchored_calls
+        )
         by_id = {finding.id: finding for finding in recorded}
         return CommitPlan(
             chains=chains,

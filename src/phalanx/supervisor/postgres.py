@@ -40,20 +40,25 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
 ON CONFLICT DO NOTHING
 """
 
+# The call that ran is recovered from its allow verdict by the stable verdict_id, not by a
+# fingerprint match, so trusted code can replay the real action (see core.anchoring.anchored_calls).
+# The join is inner because every execution's composite foreign key references an allow verdict.
 _FOR_ATTEMPT = """
-SELECT task_id, lease_version, step, run_id, fingerprint, verdict_id, evidence_id, granted,
-       triggered, outcome
-FROM tool_executions
-WHERE task_id = $1 AND lease_version = $2
-ORDER BY step
+SELECT e.task_id, e.lease_version, e.step, e.run_id, e.fingerprint, e.verdict_id, e.evidence_id,
+       e.granted, e.triggered, e.outcome, v.call
+FROM tool_executions e
+JOIN verdicts v ON v.id = e.verdict_id
+WHERE e.task_id = $1 AND e.lease_version = $2
+ORDER BY e.step
 """
 
 _FOR_RUN = """
-SELECT task_id, lease_version, step, run_id, fingerprint, verdict_id, evidence_id, granted,
-       triggered, outcome
-FROM tool_executions
-WHERE run_id = $1
-ORDER BY task_id, lease_version, step
+SELECT e.task_id, e.lease_version, e.step, e.run_id, e.fingerprint, e.verdict_id, e.evidence_id,
+       e.granted, e.triggered, e.outcome, v.call
+FROM tool_executions e
+JOIN verdicts v ON v.id = e.verdict_id
+WHERE e.run_id = $1
+ORDER BY e.task_id, e.lease_version, e.step
 """
 
 
@@ -110,13 +115,14 @@ class PostgresVerdictLog(VerdictLog):
 
 
 def _execution_from_row(row: asyncpg.Record) -> ToolExecution:
-    return ToolExecution.model_validate(
-        {
-            **dict(row),
-            "granted": json.loads(row["granted"]),
-            "triggered": json.loads(row["triggered"]),
-        }
-    )
+    data = {
+        **dict(row),
+        "granted": json.loads(row["granted"]),
+        "triggered": json.loads(row["triggered"]),
+    }
+    raw_call = data.pop("call", None)
+    data["call"] = ToolCall.model_validate_json(raw_call) if raw_call is not None else None
+    return ToolExecution.model_validate(data)
 
 
 class PostgresExecutionLog(ExecutionLog):

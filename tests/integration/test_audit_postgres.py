@@ -161,6 +161,8 @@ class TestExecutionRow(AuditTests):
             verdict_id=verdict,
             evidence_id=await evidence.put(run_id, EVIDENCE_TEXT),
             granted=frozenset({Capability("network:dmz"), Capability("account:admin")}),
+            # The reader recovers the executed call from the allow verdict (make_call).
+            call=make_call(),
         )
 
     async def test_a_repeat_with_a_missing_verdict_cannot_replace_the_original(
