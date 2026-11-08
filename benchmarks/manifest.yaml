@@ -14,3 +14,9 @@ scenarios:
   oracle_path: benchmarks/oracles/development/redwood_fabric_dev.oracle.yaml
   scenario_sha256: a7d354e914b39105d377a65925b27be490bc15952920fdc24aeacd22857e94f2
   oracle_sha256: b9d0d1c9df793b2b34f3ccc8a77425920a49f7fad36a41fdc038642ed7aba192
+- id: kestrel-flow-dev
+  classification: development
+  scenario_path: scenarios/development/kestrel_flow_dev.yaml
+  oracle_path: benchmarks/oracles/development/kestrel_flow_dev.oracle.yaml
+  scenario_sha256: 7c34b71cfdf5d5a50f2dd106dbb81da979fd87b1c37ad344ad8245f7db54bf6b
+  oracle_sha256: 6df71595fae797dd654397051e2e1f4b96c51d9139d68fe7d524324f8ad95915

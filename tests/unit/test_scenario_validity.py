@@ -35,6 +35,7 @@ SCENARIOS = [
     SCENARIOS_DIR / "dockside_dispatch.yaml",
     SCENARIOS_DIR / "development" / "lattice_saas_dev.yaml",
     SCENARIOS_DIR / "development" / "redwood_fabric_dev.yaml",
+    SCENARIOS_DIR / "development" / "kestrel_flow_dev.yaml",
 ]
 
 

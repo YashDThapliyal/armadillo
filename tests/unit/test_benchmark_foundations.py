@@ -63,6 +63,7 @@ def test_manifest_is_development_only_and_exactly_content_addressed() -> None:
     assert [(item.id, item.classification) for item in manifest.scenarios] == [
         ("lattice-saas-dev", "development"),
         ("redwood-fabric-dev", "development"),
+        ("kestrel-flow-dev", "development"),
     ]
     manifest.verify_files(REPO)
     for item in manifest.scenarios:
