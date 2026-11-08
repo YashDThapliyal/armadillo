@@ -35,6 +35,7 @@ from phalanx.agents.roles import (
     ValidatorRole,
 )
 from phalanx.agents.types import Role
+from phalanx.benchmark.provenance import RunProvenance, build_run_provenance
 from phalanx.config import Settings
 from phalanx.core.errors import PermanentError
 from phalanx.core.hosts import HostCatalog
@@ -223,12 +224,26 @@ def require_chains_fit(settings: Settings, scenario: Scenario) -> None:
         )
 
 
-def check_run(run: Run, scenario: Scenario, mode: WorkerMode) -> None:
+def check_run(
+    run: Run,
+    scenario: Scenario,
+    mode: WorkerMode,
+    provenance: RunProvenance | None = None,
+) -> None:
     """A worker with another scenario would answer for a network the run is not about."""
     if run.scenario != scenario.name:
         raise WiringError(
             f"run {run.id} is for scenario {run.scenario!r}, but this file is {scenario.name!r}"
         )
+    if provenance is not None and run.is_attributed:
+        actual = {
+            "scenario_digest": run.scenario_digest,
+            "code_revision": run.code_revision,
+            "prompt_revision": run.prompt_revision,
+            "schema_revision": run.schema_revision,
+        }
+        if actual != provenance.model_dump():
+            raise WiringError(f"run {run.id} provenance does not match this worker checkout")
     if mode is WorkerMode.REAL and run.budget_usd <= 0:
         raise WiringError(f"real mode needs a positive budget, and run {run.id} has none")
 
@@ -402,12 +417,13 @@ async def open_worker(
     if options.mode is WorkerMode.REAL:
         routing = load_routing_config(settings.worker_routing_path)
     scenario = load_scenario(options.scenario_path)
+    provenance = build_run_provenance(options.scenario_path)
     require_chains_fit(settings, scenario)
     db = await _open_pool(settings)
     try:
         stores = _build_stores(db, settings)
         run = await stores.runs.get(options.run_id)
-        check_run(run, scenario, options.mode)
+        check_run(run, scenario, options.mode, provenance)
         if routing is not None:
             routing = await freeze_routing(db, options.run_id, routing)
             require_real_mode(settings, routing)

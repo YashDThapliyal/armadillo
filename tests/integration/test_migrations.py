@@ -29,6 +29,7 @@ async def test_applies_to_fresh_database(empty_dsn: str) -> None:
         "0005_resource_relevance",
         "0006_routing_snapshot",
         "0007_task_checkpoint_findings",
+        "0008_run_provenance",
     ]
     conn = await connect(empty_dsn)
     try:
@@ -72,13 +73,14 @@ async def test_re_running_is_a_no_op(empty_dsn: str) -> None:
         "0005_resource_relevance",
         "0006_routing_snapshot",
         "0007_task_checkpoint_findings",
+        "0008_run_provenance",
     ]
     assert await run(empty_dsn) == []
 
 
 async def test_concurrent_runners_apply_once(empty_dsn: str) -> None:
     results = await asyncio.gather(*(run(empty_dsn) for _ in range(8)))
-    assert sorted(len(applied) for applied in results) == [0] * 7 + [7]
+    assert sorted(len(applied) for applied in results) == [0] * 7 + [8]
 
 
 async def test_edited_migration_is_refused(empty_dsn: str, tmp_path: Path) -> None:

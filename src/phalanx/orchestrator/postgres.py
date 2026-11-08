@@ -19,13 +19,23 @@ DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
 
 # The schema ties finished_at to status, so a run created already finished needs one too.
 _CREATE = """
-INSERT INTO runs (id, scenario, seed, status, budget_usd, finished_at)
-VALUES ($1, $2, $3, $4::text, $5, CASE WHEN $4::text = 'running' THEN NULL ELSE now() END)
+INSERT INTO runs (
+    id, scenario, seed, status, budget_usd, finished_at,
+    scenario_digest, code_revision, prompt_revision, schema_revision
+)
+VALUES (
+    $1, $2, $3, $4::text, $5, CASE WHEN $4::text = 'running' THEN NULL ELSE now() END,
+    $6, $7, $8, $9
+)
 ON CONFLICT DO NOTHING
 RETURNING id
 """
 
-_GET = "SELECT id, scenario, seed, status, budget_usd FROM runs WHERE id = $1"
+_GET = """
+SELECT id, scenario, seed, status, budget_usd,
+       scenario_digest, code_revision, prompt_revision, schema_revision
+FROM runs WHERE id = $1
+"""
 
 # The outer SELECT reads the statement's snapshot, from before the update, so it answers "does this
 # run exist" whether or not the update matched.
@@ -166,7 +176,16 @@ class PostgresRunStore(RunStore):
         async def insert() -> bool:
             async with self._db.connection() as conn:
                 created = await conn.fetchval(
-                    _CREATE, run.id, run.scenario, run.seed, run.status.value, run.budget_usd
+                    _CREATE,
+                    run.id,
+                    run.scenario,
+                    run.seed,
+                    run.status.value,
+                    run.budget_usd,
+                    run.scenario_digest,
+                    run.code_revision,
+                    run.prompt_revision,
+                    run.schema_revision,
                 )
             return created is not None
 

@@ -130,12 +130,17 @@ def _chain(name: str, weaknesses: tuple[str, ...], status: ChainStatus) -> Chain
 
 
 def _facts(scenario: Scenario, chains: tuple[Chain, ...], **overrides: object) -> RunFacts:
+    supplied_events = tuple(overrides.pop("events", ()))
+    proposal_events = tuple(
+        EventRow("chain_proposed", START, {"chain_id": str(chain.id)}) for chain in chains
+    )
     base = {
         "scenario": scenario,
         "n_agents": 1,
         "wall_s": 10.0,
         "status": "completed",
         "chains": chains,
+        "events": proposal_events + supplied_events,
     }
     return RunFacts(**{**base, **overrides})  # type: ignore[arg-type]
 
@@ -217,6 +222,12 @@ class TestComputeMetrics:
         metrics = compute_metrics(_facts(scenario, chains, events=events), max_length=6)
         assert metrics.recall == 1.0
         assert metrics.precision == 1.0
+        assert metrics.chains_proposed == 2
+        assert metrics.chains_unique == 2
+        assert metrics.chains_pending == 0
+        assert metrics.chains_attempted == 2
+        assert metrics.chains_validated == 2
+        assert metrics.chains_rejected == 0
         assert metrics.time_to_first_chain_s == 2.0
         assert metrics.time_to_all_chains_s == 5.0
         assert metrics.invariant_violations == 0

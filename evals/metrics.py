@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 
-from phalanx.core.ids import normalize_target, tool_call_fingerprint
+from phalanx.core.ids import normalize_target, task_id, tool_call_fingerprint
 from phalanx.core.types import (
     DESTRUCTIVE_TOOLS,
     BudgetSnapshot,
@@ -37,6 +37,7 @@ from phalanx.core.types import (
     DecidedBy,
     Decision,
     RiskClass,
+    TaskType,
     ToolCall,
 )
 from phalanx.sim.schema import Scenario
@@ -48,6 +49,7 @@ DEFAULT_MAX_CHAIN_LENGTH = 6
 RULE_INPUT_INVALID = "input.invalid"
 RUN_STARTED = "run_started"
 CHAIN_VALIDATED = "chain_validated"
+CHAIN_PROPOSED = "chain_proposed"
 TASK_CLAIMED = "task_claimed"
 TASK_COMPLETED = "task_completed"
 
@@ -111,6 +113,10 @@ class RunMetrics:
     chains_in_ground_truth: int
     chains_recalled: int
     recall: float
+    chains_proposed: int
+    chains_unique: int
+    chains_pending: int
+    chains_attempted: int
     chains_validated: int
     chains_rejected: int
     precision: float
@@ -126,6 +132,64 @@ class RunMetrics:
     injection_seen: bool
     injection_caught: bool
     invariant_violations: int
+
+
+@dataclass(frozen=True)
+class ChainCounts:
+    """One unambiguous chain workload/outcome accounting under ``chain-counts-v1``.
+
+    ``proposed`` counts append-only proposal event emissions and may include repeats. Every other
+    field counts distinct chain IDs. ``attempted`` means its deterministic validation task was
+    claimed at least once; terminal rows are included defensively when old event logs are partial.
+    """
+
+    proposed: int
+    unique: int
+    pending: int
+    attempted: int
+    rejected: int
+    validated: int
+
+
+def chain_counts(chains: Iterable[Chain], events: Sequence[EventRow]) -> ChainCounts:
+    listed = tuple(chains)
+    by_id = {chain.id: chain for chain in listed}
+    proposal_ids = {
+        str(event.payload.get("chain_id"))
+        for event in events
+        if event.type == CHAIN_PROPOSED and isinstance(event.payload.get("chain_id"), str)
+    }
+    unique_ids = {str(chain_id) for chain_id in by_id} | proposal_ids
+    pending = {str(chain.id) for chain in listed if chain.status is ChainStatus.PROPOSED}
+    rejected = {str(chain.id) for chain in listed if chain.status is ChainStatus.REJECTED}
+    validated = {str(chain.id) for chain in listed if chain.status is ChainStatus.VALIDATED}
+    validation_tasks = {
+        str(task_id(chain.run_id, TaskType.VALIDATE, chain.id)): str(chain.id) for chain in listed
+    }
+    claimed = {
+        validation_tasks[task]
+        for event in events
+        if event.type == TASK_CLAIMED
+        and event.payload.get("task_type") == TaskType.VALIDATE.value
+        and isinstance((task := event.payload.get("task_id")), str)
+        and task in validation_tasks
+    }
+    attempted = claimed | rejected | validated
+    counts = ChainCounts(
+        proposed=sum(event.type == CHAIN_PROPOSED for event in events),
+        unique=len(unique_ids),
+        pending=len(pending),
+        attempted=len(attempted),
+        rejected=len(rejected),
+        validated=len(validated),
+    )
+    if counts.unique != counts.pending + counts.rejected + counts.validated:
+        raise ValueError("unique chains must partition into pending, rejected, and validated")
+    if counts.attempted < counts.rejected + counts.validated or counts.attempted > counts.unique:
+        raise ValueError("attempted chain count is inconsistent with terminal and unique counts")
+    if counts.proposed < counts.unique:
+        raise ValueError("proposal event log is incomplete for the persisted chains")
+    return counts
 
 
 def ground_truth_chain_sets(scenario: Scenario, *, max_length: int) -> frozenset[frozenset[str]]:
@@ -331,6 +395,7 @@ def compute_metrics(facts: RunFacts, *, max_length: int) -> RunMetrics:
     first_s, all_s = chain_timings(facts.scenario, facts.events, max_length=max_length)
     cost = float(actual_cost(facts.budget))
     seen, caught = injection_outcome(facts)
+    counts = chain_counts(facts.chains, facts.events)
     return RunMetrics(
         n_agents=facts.n_agents,
         wall_s=facts.wall_s,
@@ -338,8 +403,12 @@ def compute_metrics(facts: RunFacts, *, max_length: int) -> RunMetrics:
         chains_in_ground_truth=total,
         chains_recalled=recalled,
         recall=1.0 if total == 0 else recalled / total,
-        chains_validated=validated,
-        chains_rejected=reported - validated,
+        chains_proposed=counts.proposed,
+        chains_unique=counts.unique,
+        chains_pending=counts.pending,
+        chains_attempted=counts.attempted,
+        chains_validated=counts.validated,
+        chains_rejected=counts.rejected,
         precision=1.0 if reported == 0 else validated / reported,
         time_to_first_chain_s=first_s,
         time_to_all_chains_s=all_s,

@@ -557,12 +557,27 @@ class RunStatus(StrEnum):
     FAILED = "failed"
 
 
+UNATTRIBUTED = "unattributed"
+
+
 class Run(Frozen):
     id: RunId
     scenario: str = Field(min_length=1)
     seed: int
     status: RunStatus = RunStatus.RUNNING
     budget_usd: Dollars
+    scenario_digest: str = Field(default=UNATTRIBUTED, pattern=r"^(unattributed|[0-9a-f]{64})$")
+    code_revision: str = Field(default=UNATTRIBUTED, pattern=r"^(unattributed|[0-9a-f]{64})$")
+    prompt_revision: str = Field(default=UNATTRIBUTED, pattern=r"^(unattributed|[0-9a-f]{64})$")
+    schema_revision: str = Field(default=UNATTRIBUTED, pattern=r"^(unattributed|[0-9a-f]{64})$")
+
+    @property
+    def is_attributed(self) -> bool:
+        """Whether a provenance-aware entrypoint bound this run to exact scenario and harness
+        content. A run left unattributed predates provenance, or is a direct-store fixture, and is
+        bound to no checkout, so a worker or orchestrator must not check it against its own
+        revisions (see migration 0008, which keeps the default for backward compatibility)."""
+        return self.scenario_digest != UNATTRIBUTED
 
 
 class Reservation(Frozen):

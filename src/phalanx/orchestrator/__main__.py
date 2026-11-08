@@ -17,6 +17,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from phalanx.benchmark.provenance import build_run_provenance
 from phalanx.config import InvalidSettingsError, Settings, load_settings
 from phalanx.core.errors import PhalanxError
 from phalanx.core.types import RunId, RunStatus
@@ -77,7 +78,13 @@ def _build(database: Database, settings: Settings, args: argparse.Namespace) -> 
         max_task_attempts=settings.max_task_attempts,
         budget_floor_usd=args.budget_floor_usd,
     )
-    return Orchestrator(load_scenario(args.scenario), stores, config, sleep=asyncio.sleep)
+    return Orchestrator(
+        load_scenario(args.scenario),
+        stores,
+        config,
+        sleep=asyncio.sleep,
+        provenance=build_run_provenance(args.scenario),
+    )
 
 
 async def _drive(

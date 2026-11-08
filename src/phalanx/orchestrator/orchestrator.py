@@ -84,6 +84,7 @@ from dataclasses import dataclass, field
 
 from phalanx.agents.roles import recon_draft
 from phalanx.agents.types import BUDGET_REFUSED_KEY_PREFIX
+from phalanx.benchmark.provenance import RunProvenance
 from phalanx.core.chains import find_chains
 from phalanx.core.errors import (
     LeaseLostError,
@@ -311,12 +312,14 @@ class Orchestrator:
         *,
         sleep: Sleep,
         clock: Callable[[], float] = time.monotonic,
+        provenance: RunProvenance | None = None,
     ) -> None:
         self._scenario = scenario
         self._stores = stores
         self._config = config
         self._sleep = sleep
         self._clock = clock
+        self._provenance = provenance
         # Doubled by each sweep that cannot finish. Lost on a restart, which only costs a few
         # extra failed sweeps, so it is never stored.
         self._fence_lease_s = config.fence_lease_s
@@ -331,7 +334,14 @@ class Orchestrator:
         Raises ``PermanentError`` if the ID belongs to a run with other parameters, since quietly
         keeping the old ones would run something other than what was asked for.
         """
-        draft = Run(id=run_id, scenario=self._scenario.name, seed=seed, budget_usd=budget_usd)
+        attributed = {} if self._provenance is None else self._provenance.model_dump()
+        draft = Run(
+            id=run_id,
+            scenario=self._scenario.name,
+            seed=seed,
+            budget_usd=budget_usd,
+            **attributed,
+        )
         await self._stores.runs.create(draft)
         run = await self._matching_run(run_id)
         same_budget = math.isclose(run.budget_usd, budget_usd, abs_tol=_BUDGET_TOLERANCE_USD)
@@ -376,6 +386,15 @@ class Orchestrator:
             raise PermanentError(
                 f"run {run_id} uses scenario {run.scenario}, not {self._scenario.name}"
             )
+        if self._provenance is not None and run.is_attributed:
+            actual = {
+                "scenario_digest": run.scenario_digest,
+                "code_revision": run.code_revision,
+                "prompt_revision": run.prompt_revision,
+                "schema_revision": run.schema_revision,
+            }
+            if actual != self._provenance.model_dump():
+                raise PermanentError(f"run {run_id} provenance does not match this checkout")
         return run
 
     async def _seed_contents(self, run: Run) -> bool:
