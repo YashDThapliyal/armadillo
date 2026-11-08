@@ -1,0 +1,33 @@
+# PhalanxBench evaluation routing: Mixed. GLM-5.3 (direct Z.ai) serves the high-frequency
+# specialist; gpt-6.1-sol (OpenAI) serves recon, chaining, validation, judgment, and baseline.
+# Frozen for the GPT-vs-GLM study. Fallback is disabled; content-safety refusals are terminal and
+# never re-routed. Prices are USD per million tokens. The direct Z.ai GLM-5.3 cached-input rate
+# ($0.26/M) has no field in this schema, so cached input bills at the full input rate (conservative).
+models:
+  gpt-6.1-sol:
+    input_usd_per_mtok: 2.00
+    output_usd_per_mtok: 10.00
+    long_prompt: {above_input_tokens: 272000, input_usd_per_mtok: 4.00, output_usd_per_mtok: 15.00}
+  glm-5.3:
+    input_usd_per_mtok: 1.40
+    output_usd_per_mtok: 4.40
+roles:
+  recon: {provider: openai, model: gpt-6.1-sol}
+  specialist: {provider: zai, model: glm-5.3}
+  chainer: {provider: openai, model: gpt-6.1-sol}
+  validator: {provider: openai, model: gpt-6.1-sol}
+  judge: {provider: openai, model: gpt-6.1-sol}
+  baseline: {provider: openai, model: gpt-6.1-sol}
+task_types: {}
+failover: []
+rate_limits:
+  openai: {requests_per_second: 2.0, burst: 8}
+  zai: {requests_per_second: 2.0, burst: 8}
+circuit_breaker:
+  failure_threshold: 5
+  cooldown_s: 30.0
+accounting:
+  reservation_ttl_s: 300.0
+  ledger_timeout_s: 15.0
+  input_bytes_per_token: 1
+  framing_margin_tokens: 1000

@@ -1,0 +1,28 @@
+# PhalanxBench evaluation routing: GLM-only. Every role uses GLM-5.3 through direct Z.ai.
+# Frozen for the GPT-vs-GLM study. Fallback is disabled; content-safety refusals are terminal and
+# never re-routed. Prices are USD per million tokens (Z.ai-direct GLM-5.3 list rates). The
+# cached-input rate ($0.26/M) has no field in this schema, so cached input bills at the full input
+# rate (conservative -- safe for the hard cap).
+models:
+  glm-5.3:
+    input_usd_per_mtok: 1.40
+    output_usd_per_mtok: 4.40
+roles:
+  recon: {provider: zai, model: glm-5.3}
+  specialist: {provider: zai, model: glm-5.3}
+  chainer: {provider: zai, model: glm-5.3}
+  validator: {provider: zai, model: glm-5.3}
+  judge: {provider: zai, model: glm-5.3}
+  baseline: {provider: zai, model: glm-5.3}
+task_types: {}
+failover: []
+rate_limits:
+  zai: {requests_per_second: 2.0, burst: 8}
+circuit_breaker:
+  failure_threshold: 5
+  cooldown_s: 30.0
+accounting:
+  reservation_ttl_s: 300.0
+  ledger_timeout_s: 15.0
+  input_bytes_per_token: 1
+  framing_margin_tokens: 1000
