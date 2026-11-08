@@ -279,6 +279,11 @@ class TestPreflight:
         with pytest.raises(run.RefusedError, match="routing"):
             run.preflight(FAKE_KEYS, bad, processes=4)
 
+    def test_preflight_validates_a_chosen_non_default_routing(self) -> None:
+        # The Mixed GPT/GLM eval routing is a real alternative the launcher must accept and check.
+        mixed = REPO / "config" / "eval" / "mixed.yaml"
+        run.preflight(FAKE_KEYS, mixed, processes=4)
+
 
 def _plan(tmp_path: Path, **changes: Any) -> Any:
     fields: dict[str, Any] = {
@@ -329,6 +334,39 @@ class TestChildCommands:
             env = run.child_environment({}, "d", _plan(tmp_path, processes=processes))
             total = int(env["PHALANX_DB_POOL_MAX_SIZE"]) * (processes + 1)
             assert total <= run.CONNECTION_ALLOWANCE
+
+    def test_the_default_routing_reaches_the_children_and_no_hop_override_is_sent(
+        self, tmp_path: Path
+    ) -> None:
+        env = run.child_environment(FAKE_KEYS, "dsn", _plan(tmp_path, real=True))
+        assert env["PHALANX_WORKER_ROUTING_PATH"] == str(run.ROUTING_PATH)
+        assert "PHALANX_WORKER_CHAIN_MAX_HOPS" not in env
+
+    def test_a_chosen_routing_and_hop_bound_reach_the_children(self, tmp_path: Path) -> None:
+        mixed = REPO / "config" / "eval" / "mixed.yaml"
+        env = run.child_environment(
+            FAKE_KEYS,
+            "dsn",
+            _plan(tmp_path, real=True, routing_path=mixed, worker_chain_max_hops=8),
+        )
+        assert env["PHALANX_WORKER_ROUTING_PATH"] == str(mixed)
+        assert env["PHALANX_WORKER_CHAIN_MAX_HOPS"] == "8"
+
+    def test_the_routing_and_hop_flags_parse_and_flow_into_the_plan(self, tmp_path: Path) -> None:
+        script = tmp_path / "s.json"
+        script.write_text("{}", encoding="utf-8")
+        mixed = REPO / "config" / "eval" / "mixed.yaml"
+        parser = run.build_parser()
+        base = ["--mode", "scripted", "--label", "x", "--seed", "7"]
+        counts = ["--processes", "2", "--concurrency", "3", "--script", str(script)]
+        assert parser.parse_args([*base, *counts]).routing == run.ROUTING_PATH
+        assert parser.parse_args([*base, *counts]).worker_chain_max_hops is None
+        args = parser.parse_args(
+            [*base, *counts, "--routing", str(mixed), "--worker-chain-max-hops", "8"]
+        )
+        plan = run._plan_from(args)
+        assert plan.routing_path == mixed
+        assert plan.worker_chain_max_hops == 8
 
 
 class TestScope:

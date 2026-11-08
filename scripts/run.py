@@ -975,6 +975,10 @@ class RunPlan:
     deadline_s: float = RUN_DEADLINE_S
     worker_prefix: tuple[str, ...] = MODULE_WORKER
     keep_database: bool = False
+    # The routing the workers use and preflight validates, and an optional override of the worker's
+    # chain-hop bound. Children inherit no PHALANX_*, so both must be passed to them explicitly.
+    routing_path: Path = ROUTING_PATH
+    worker_chain_max_hops: int | None = None
 
     @property
     def run_id(self) -> RunId:
@@ -986,20 +990,28 @@ def _pool_size(processes: int) -> int:
 
 
 def child_environment(environ: Mapping[str, str], dsn: str, plan: RunPlan) -> dict[str, str]:
-    """What a child runs with: no stray settings, and API keys only in a real run."""
+    """What a child runs with: no stray settings, and API keys only in a real run.
+
+    The parent's own ``PHALANX_*`` are stripped, so the routing and the chain-hop bound a run needs
+    are passed in this controlled set rather than inherited. The chain-hop override is sent only
+    when given, leaving the worker's own default in place otherwise.
+    """
     kept = {
         name: value
         for name, value in environ.items()
         if not name.startswith("PHALANX_") and (plan.real or not name.endswith("_API_KEY"))
     }
-    return {
-        **kept,
+    tuned = {
         **({} if plan.real else SCRIPTED_SETTINGS),
         "PHALANX_DATABASE_URL": dsn,
         "PHALANX_RUN_BUDGET_USD": str(RUN_BUDGET_USD),
         "PHALANX_DB_POOL_MIN_SIZE": "1",
         "PHALANX_DB_POOL_MAX_SIZE": str(_pool_size(plan.processes)),
+        "PHALANX_WORKER_ROUTING_PATH": str(plan.routing_path),
     }
+    if plan.worker_chain_max_hops is not None:
+        tuned["PHALANX_WORKER_CHAIN_MAX_HOPS"] = str(plan.worker_chain_max_hops)
+    return {**kept, **tuned}
 
 
 def orchestrator_argv(plan: RunPlan) -> tuple[str, ...]:
@@ -1398,6 +1410,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=SCENARIO_PATH,
         help=f"scenario YAML to run and judge against (default: {SCENARIO_PATH.name})",
     )
+    parser.add_argument(
+        "--routing",
+        type=Path,
+        default=ROUTING_PATH,
+        help=f"routing config the workers use and preflight validates (default: {ROUTING_PATH.name})",
+    )
+    parser.add_argument(
+        "--worker-chain-max-hops",
+        type=int,
+        help="override the workers' PHALANX_WORKER_CHAIN_MAX_HOPS (default: the worker's own)",
+    )
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
     parser.add_argument("--table", type=Path, default=DEFAULT_TABLE)
@@ -1428,6 +1451,8 @@ def _plan_from(args: argparse.Namespace) -> RunPlan:
         scenario=load_scenario(args.scenario),
         log_dir=log_dir,
         keep_database=args.keep_database,
+        routing_path=args.routing,
+        worker_chain_max_hops=args.worker_chain_max_hops,
     )
 
 
@@ -1451,7 +1476,7 @@ def _run(args: argparse.Namespace) -> int:
     ledger = None
     entry = ""
     if plan.real:
-        preflight(os.environ, ROUTING_PATH, processes=plan.processes)
+        preflight(os.environ, plan.routing_path, processes=plan.processes)
         ensure_ignored(args.ledger)
         ledger = SpendLedger(args.ledger)
         entry = ledger.reserve(plan.label, plan.seed)
