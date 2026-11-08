@@ -23,6 +23,7 @@ class Provider(StrEnum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
     OPENROUTER = "openrouter"
+    ZAI = "zai"
     SCRIPTED = "scripted"
 
 

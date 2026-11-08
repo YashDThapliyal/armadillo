@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -22,9 +23,21 @@ from phalanx.llm.interface import Message, Provider, Usage
 DEFAULT_BASE_URL = "https://api.openai.com"
 # OpenRouter speaks the OpenAI Chat Completions API; this adapter reaches it by base_url.
 OPENROUTER_BASE_URL = "https://openrouter.ai/api"
+# Z.ai (GLM) also speaks the OpenAI Chat Completions API, but under its own path, and its models
+# honor only JSON mode -- not server-side ``json_schema`` -- so it uses ``json_object`` output.
+ZAI_BASE_URL = "https://api.z.ai/api/paas/v4"
 COMPLETIONS_PATH = "/v1/chat/completions"
+ZAI_COMPLETIONS_PATH = "/chat/completions"
 OUTPUT_SCHEMA_NAME = "structured_output"
 CONTENT_FILTER_CATEGORY = "content_filter"
+# Structured-output modes. ``json_schema`` is server-enforced (OpenAI, OpenRouter). ``json_object``
+# is JSON mode only, so the exact schema is stated to the model and validated by the caller.
+SCHEMA_ENFORCED = "json_schema"
+JSON_OBJECT = "json_object"
+_JSON_OBJECT_INSTRUCTION = (
+    "Reply with exactly one JSON object and nothing else: no prose, no code fences. "
+    "It must conform to this JSON schema:\n"
+)
 
 
 class _Envelope(BaseModel):
@@ -64,14 +77,19 @@ class OpenAIAdapter:
         deadline_s: float,
         base_url: str = DEFAULT_BASE_URL,
         provider: Provider = Provider.OPENAI,
+        completions_path: str = COMPLETIONS_PATH,
+        structured_output: str = SCHEMA_ENFORCED,
     ) -> None:
         self._client = client
         self._api_key = checked_api_key(api_key)
         self._model = model
         self._timeout = timeout
         self._deadline_s = checked_deadline(deadline_s)
-        self._url = f"{base_url}{COMPLETIONS_PATH}"
+        self._url = f"{base_url}{completions_path}"
         self._provider = provider
+        if structured_output not in (SCHEMA_ENFORCED, JSON_OBJECT):
+            raise ValueError(f"unknown structured_output mode: {structured_output}")
+        self._structured_output = structured_output
 
     @property
     def provider(self) -> Provider:
@@ -124,7 +142,20 @@ class OpenAIAdapter:
         schema: Mapping[str, Any],
         max_output_tokens: int,
     ) -> dict[str, Any]:
+        strict = strict_schema(schema)
         instructions = [{"role": "developer", "content": system}] if system else []
+        if self._structured_output == JSON_OBJECT:
+            # The provider does not enforce a schema server-side, so state it to the model; the
+            # caller still validates the parsed object against the same schema.
+            instructions.append(
+                {"role": "developer", "content": _JSON_OBJECT_INSTRUCTION + json.dumps(strict)}
+            )
+            response_format: dict[str, Any] = {"type": JSON_OBJECT}
+        else:
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": OUTPUT_SCHEMA_NAME, "strict": True, "schema": strict},
+            }
         return {
             "model": self._model,
             "max_completion_tokens": max_output_tokens,
@@ -132,14 +163,7 @@ class OpenAIAdapter:
                 *instructions,
                 *({"role": m.role, "content": m.content} for m in messages),
             ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": OUTPUT_SCHEMA_NAME,
-                    "strict": True,
-                    "schema": strict_schema(schema),
-                },
-            },
+            "response_format": response_format,
         }
 
 

@@ -73,7 +73,13 @@ from phalanx.llm.interface import (
     Provider,
     Usage,
 )
-from phalanx.llm.openai import OPENROUTER_BASE_URL, OpenAIAdapter
+from phalanx.llm.openai import (
+    JSON_OBJECT,
+    OPENROUTER_BASE_URL,
+    ZAI_BASE_URL,
+    ZAI_COMPLETIONS_PATH,
+    OpenAIAdapter,
+)
 from phalanx.llm.ratelimit import TokenBucket
 
 _LOG = logging.getLogger(__name__)
@@ -732,6 +738,19 @@ def _build_adapter(
             deadline_s=settings.llm_request_timeout_s,
             base_url=OPENROUTER_BASE_URL,
             provider=Provider.OPENROUTER,
+        )
+    if route.provider is Provider.ZAI and settings.zai_api_key is not None:
+        # Direct Z.ai GLM is OpenAI-compatible but under its own path and JSON-mode only.
+        return OpenAIAdapter(
+            client=http_client,
+            api_key=settings.zai_api_key,
+            model=route.model,
+            timeout=timeout,
+            deadline_s=settings.llm_request_timeout_s,
+            base_url=ZAI_BASE_URL,
+            provider=Provider.ZAI,
+            completions_path=ZAI_COMPLETIONS_PATH,
+            structured_output=JSON_OBJECT,
         )
     return None
 

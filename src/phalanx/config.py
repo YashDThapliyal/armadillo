@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     openrouter_api_key: SecretStr | None = Field(
         default=None, validation_alias="OPENROUTER_API_KEY"
     )
+    zai_api_key: SecretStr | None = Field(default=None, validation_alias="Z_AI_API_KEY")
     llm_request_timeout_s: Seconds = 60.0
     llm_max_retries: PositiveInt = 5
     llm_backoff_base_s: Seconds = 0.5
