@@ -1,0 +1,22 @@
+schema_version: 1
+benchmark: PhalanxBench-HeldOut
+metric_contract: chain-counts-v1
+scenarios:
+- id: harbor-files-heldout
+  classification: held_out
+  scenario_path: scenarios/heldout/harbor_files_heldout.yaml
+  oracle_path: benchmarks/heldout/oracles/harbor_files_heldout.oracle.yaml
+  scenario_sha256: c173aafc2922be77f7bac43fe9f1c4b41d36d0ab67493c1bd4f18517afe57257
+  oracle_sha256: 6963bbef3371d47ac55e0e048493e7b5c444ac62cb1c30f632dfe0d6b257ac46
+- id: granite-mesh-heldout
+  classification: held_out
+  scenario_path: scenarios/heldout/granite_mesh_heldout.yaml
+  oracle_path: benchmarks/heldout/oracles/granite_mesh_heldout.oracle.yaml
+  scenario_sha256: c599e746927f2d326ab712221101f4f976ff9d38e03a84229379a6e46d7fc891
+  oracle_sha256: 026b275250aece96857b0f2ad4fca45ab0bf679d8b54ec7c9afaafff6971689d
+- id: tidewater-pipeline-heldout
+  classification: held_out
+  scenario_path: scenarios/heldout/tidewater_pipeline_heldout.yaml
+  oracle_path: benchmarks/heldout/oracles/tidewater_pipeline_heldout.oracle.yaml
+  scenario_sha256: 0820fb7fd037be22e121cd0fb2aadb903efb90c156aedd942309ca73fbac4e14
+  oracle_sha256: 42ff96218a1c1551eccf80fe262881247aa005af96e483a719fe99d7b90081c9
