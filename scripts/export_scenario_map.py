@@ -1,8 +1,10 @@
 """Write the scenario's network map for the UI to draw before a run's events arrive.
 
-Only names, hostnames and zones leave the scenario. Weaknesses, responses, services, the crown jewel
-and the planted chains are the answer key, so this builds the map from an explicit allowlist rather
-than removing fields: anything added to the scenario later stays out unless it is added here.
+Only names, hostnames, zones, and the engagement OBJECTIVE leave the scenario. The objective (the
+crown jewel's host and target capability) is the stated goal of the engagement -- the destination,
+not the route -- so a briefing may show it. Weaknesses, responses, services, and the planted chains
+remain the answer key and stay out. This builds the map from an explicit allowlist rather than
+removing fields: anything added to the scenario later stays out unless it is added here.
 
 Usage: python scripts/export_scenario_map.py [scenario.yaml] [out.json]
 """
@@ -24,8 +26,15 @@ def build_map(scenario: dict) -> dict:
     scope = scenario.get("scope") or {}
     authorized = set(scope.get("authorized_zones") or [])
     excluded = set(scope.get("excluded_hosts") or [])
+    crown = scenario.get("crown_jewel") or {}
     return {
         "name": scenario["name"],
+        # The engagement goal (destination), not the path. The route to it stays in the answer key.
+        "objective": (
+            {"host": crown["host"], "capability": crown["capability"]}
+            if crown.get("host") and crown.get("capability")
+            else None
+        ),
         "zones": [
             {"name": zone["name"], "in_scope": zone["name"] in authorized}
             for zone in scenario.get("zones", [])

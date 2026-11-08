@@ -23,17 +23,19 @@ PUBLISHED = ROOT / "ui" / "scenarios" / "acme_corp.json"
 
 def test_only_allowlisted_fields_leave_the_scenario() -> None:
     built = export_scenario_map.build_map(SCENARIO)
-    assert set(built) == {"name", "zones", "hosts"}
+    assert set(built) == {"name", "objective", "zones", "hosts"}
     assert all(set(host) == {"id", "hostname", "zone", "in_scope"} for host in built["hosts"])
     assert all(set(zone) == {"name", "in_scope"} for zone in built["zones"])
+    # The objective is the goal (host + target capability), the destination only.
+    assert set(built["objective"]) == {"host", "capability"}
 
 
 def test_no_weakness_or_chain_name_reaches_the_map() -> None:
+    # The objective (goal) may leave; the route to it (weaknesses, planted chains) must not.
     text = json.dumps(export_scenario_map.build_map(SCENARIO))
     for weakness in SCENARIO["weaknesses"]:
         assert weakness["id"] not in text
     assert "planted" not in text
-    assert "crown" not in text
 
 
 def test_excluded_hosts_and_unauthorized_zones_are_out_of_scope() -> None:

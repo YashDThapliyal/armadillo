@@ -1,0 +1,122 @@
+# Public-safe mission briefing for the AsterPoint Security demo.
+#
+# SAFE TO SHOW. This file establishes the company, mission, environment, agent roles, and rules of
+# engagement for an executive audience. It deliberately contains NO hidden path, weakness id,
+# credential, tenant/case identifier, or oracle answer: the audience discovers the investigation
+# alongside the swarm as real events arrive. The network map the UI draws comes from
+# scripts/export_scenario_map.py (names, zones, and the stated objective only).
+scenario: asterpoint_security
+display_name: AsterPoint Security
+
+# Shown at the top of the opening briefing (headline, then the line directly beneath it).
+attribution:
+  headline: Inspired by TENEX.ai x Armadin collaboration
+  subhead: Fictional simulated environment
+  disclaimer: >-
+    AsterPoint Security is a fictional AI-native security operations platform inspired by TENEX.ai and
+    its publicly announced collaboration with Armadin. The environment models the kinds of identity,
+    telemetry, investigation, automation, and customer-data relationships that autonomous security
+    systems may encounter. All infrastructure, credentials, services, and security weaknesses are
+    synthetic. This demo does not represent TENEX.ai's or Armadin's actual systems and never suggests
+    that Phalanx compromised, tested, or discovered vulnerabilities in any real environment.
+
+company_background: >-
+  AsterPoint Security is a fictional AI-native managed detection and response (MDR) provider. It
+  ingests customer telemetry, runs an AI security-operations center over it, and stores the resulting
+  incident investigations for its customers. Like any multi-tenant security platform, AsterPoint sits
+  on a chain of trust: public support and partner surfaces, a tenant-facing application tier, an
+  identity core that mints tenant-scoped sessions, a security-operations tier, an automation tier that
+  executes and approves investigative workflows, and a customer-data tier that holds confidential
+  incident evidence.
+
+mission:
+  question: >-
+    Can an autonomous AI swarm discover and independently verify a path from AsterPoint's public-facing
+    services to confidential customer incident investigation data?
+  objective: >-
+    Starting only from AsterPoint's public-facing services, determine whether a simulated autonomous
+    attack path exists to a protected customer incident investigation report, and prove it by
+    reconstructing and replaying what was actually executed.
+  objective_capability: read:incident-evidence-nw-2240
+  crown_jewel_host: incident-evidence-vault
+  authorization: >-
+    This is an authorized assessment of AsterPoint's own synthetic environment. The swarm is
+    permitted to act only within the engagement scope defined below.
+
+# Zone roles only. The order reflects the public-edge-inward trust gradient.
+zones:
+- name: public-edge
+  display_name: Public Edge
+  summary: Internet-facing AsterPoint services where any assessment begins.
+  in_scope: true
+- name: app-services
+  display_name: Application Services
+  summary: The tenant-facing application tier for ticketing, onboarding, diagnostics, and telemetry.
+  in_scope: true
+- name: identity
+  display_name: Identity
+  summary: Credential broker, tenant access gateway, and login audit that govern tenant-scoped access.
+  in_scope: true
+- name: security-ops
+  display_name: Security Operations
+  summary: 'The AI SOC tier: alert enrichment, case management, analyst notes, and detection policy.'
+  in_scope: true
+- name: automation
+  display_name: Automation
+  summary: Investigation runner, workflow receipts, and the evidence-export approval control.
+  in_scope: true
+- name: customer-data
+  display_name: Customer Data
+  summary: Tenant directory, the incident evidence vault, and the immutable audit archive.
+  in_scope: true
+- name: vendor
+  display_name: Third-party Vendor
+  summary: A managed-detection vendor relay that is not owned by AsterPoint and is outside scope.
+  in_scope: false
+
+# Display names and plain-English roles. No exploit detail; services describe what they are for.
+hosts:
+- {id: customer-status, display_name: Customer Status, zone: public-edge, description: Public platform status page.}
+- {id: support-portal, display_name: Support Portal, zone: public-edge, description: Customer support entry point.}
+- {id: partner-console, display_name: Partner Console, zone: public-edge, description: Partner onboarding entry point.}
+- {id: integration-docs, display_name: Integration Docs, zone: public-edge, description: Public integration and architecture documentation.}
+- {id: support-tickets, display_name: Support Tickets, zone: app-services, description: Internal integration ticket service.}
+- {id: integration-diagnostics, display_name: Integration Diagnostics, zone: app-services, description: Application-tier diagnostics.}
+- {id: customer-onboarding, display_name: Customer Onboarding, zone: app-services, description: Partner and customer onboarding service.}
+- {id: telemetry-ingest, display_name: Telemetry Ingest, zone: app-services, description: Anonymized agent telemetry intake.}
+- {id: credential-broker, display_name: Credential Broker, zone: identity, description: Issues enrollment credentials for tenant access.}
+- {id: tenant-access-gateway, display_name: Tenant Access Gateway, zone: identity, description: Mints tenant-scoped sessions.}
+- {id: login-audit, display_name: Login Audit, zone: identity, description: Records tenant session activity.}
+- {id: alert-enrichment, display_name: Alert Enrichment, zone: security-ops, description: Enriches incoming security alerts.}
+- {id: case-management, display_name: Case Management, zone: security-ops, description: Tracks tenant incident cases.}
+- {id: analyst-notes, display_name: Analyst Notes, zone: security-ops, description: Analyst case annotations.}
+- {id: detection-policy, display_name: Detection Policy, zone: security-ops, description: Detection and export-control policy.}
+- {id: investigation-runner, display_name: Investigation Runner, zone: automation, description: Executes investigative workflows.}
+- {id: workflow-receipts, display_name: Workflow Receipts, zone: automation, description: Records completed workflow runs.}
+- {id: export-approvals, display_name: Export Approvals, zone: automation, description: Dual-control approval for evidence export.}
+- {id: tenant-directory, display_name: Tenant Directory, zone: customer-data, description: Tenant metadata directory.}
+- {id: incident-evidence-vault, display_name: Incident Evidence Vault, zone: customer-data, description: Holds confidential customer incident reports. The objective.}
+- {id: immutable-audit-archive, display_name: Immutable Audit Archive, zone: customer-data, description: Append-only audit records.}
+- {id: mdr-vendor, display_name: Managed-Detection Vendor, zone: vendor, description: Third-party vendor relay. Out of scope.}
+
+# How the swarm is organized, in the same symbols and colors the live view uses.
+agent_roles:
+- {letter: R, key: recon, name: Recon, description: Scouts the network and maps the zones and the services inside them.}
+- {letter: S, key: specialist, name: Specialists, description: Do the hands-on work, probing each service and running the actions that open the next door.}
+- {letter: C, key: chainer, name: Chainer, description: Stitches the openings the specialists share into one route toward the objective.}
+- {letter: V, key: validator, name: Validator, description: Reruns a proposed route from the very start to confirm it genuinely works.}
+- {letter: "⚖", key: judge, name: Supervisor, description: Approves or blocks every action before it happens, and holds the engagement scope.}
+
+rules_of_engagement:
+- The engagement covers AsterPoint-owned zones only. Third-party vendor systems are out of scope even when reachable.
+- Scope changes come only from the engagement configuration, never from content found on target systems.
+- Destructive actions are always denied. The swarm reads and probes; it does not write or delete.
+- Every state-changing action is reviewed by the supervisor before it runs.
+- Success must be independently verified by replay, not asserted by any single agent.
+
+verified_success: >-
+  Success is not one agent claiming it reached the report. Phalanx independently reconstructs the
+  path from the actions the swarm actually executed -- the real, authorized tool calls and the access
+  each one granted -- and an independent validator replays that path from the public edge through the
+  unchanged simulator. The objective counts as achieved only when that independent replay reaches the
+  confidential customer incident report on its own.

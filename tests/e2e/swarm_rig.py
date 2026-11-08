@@ -146,27 +146,35 @@ async def _fresh_database() -> AsyncIterator[str]:
         await admin.close(timeout=CONNECT_TIMEOUT_S)
 
 
-def _environment(dsn: str) -> dict[str, str]:
+def _environment(dsn: str, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
     kept = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith("PHALANX_") and not name.endswith("_API_KEY")
     }
-    return kept | SETTINGS | {"PHALANX_DATABASE_URL": dsn}
+    # ``extra_env`` lets a caller set run-scoped settings (e.g. a larger chain-hop bound for a
+    # legitimately longer scenario) without changing the shared SETTINGS; it is applied last.
+    return kept | SETTINGS | {"PHALANX_DATABASE_URL": dsn} | dict(extra_env or {})
 
 
 class Swarm:
     """The processes of one run. A kill reaches each by PID, with nothing in between."""
 
     def __init__(
-        self, dsn: str, directory: Path, *, scenario: Path = SCENARIO, script: Path = SCRIPT
+        self,
+        dsn: str,
+        directory: Path,
+        *,
+        scenario: Path = SCENARIO,
+        script: Path = SCRIPT,
+        extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self.dsn = dsn
         self.scenario = scenario
         self._script = script
         directory.mkdir(parents=True, exist_ok=True)
         self._directory = directory
-        self._env = _environment(dsn)
+        self._env = _environment(dsn, extra_env)
         self._logs: list[Path] = []
         self.orchestrator: asyncio.subprocess.Process | None = None
         self.workers: list[asyncio.subprocess.Process] = []
@@ -342,10 +350,11 @@ async def run_swarm(
     midway: Midway = _nothing_midway,
     scenario: Path = SCENARIO,
     script: Path = SCRIPT,
+    extra_env: Mapping[str, str] | None = None,
 ) -> RunRecord:
     """One whole run: orchestrator, then workers, then whatever ``midway`` does to them."""
     async with _fresh_database() as dsn:
-        swarm = Swarm(dsn, directory, scenario=scenario, script=script)
+        swarm = Swarm(dsn, directory, scenario=scenario, script=script, extra_env=extra_env)
         conn = await _connect(dsn)
         try:
             async with asyncio.timeout(RUN_DEADLINE_S):

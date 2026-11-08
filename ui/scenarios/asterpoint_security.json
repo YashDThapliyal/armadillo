@@ -1,0 +1,171 @@
+{
+  "name": "asterpoint_security",
+  "objective": {
+    "host": "incident-evidence-vault",
+    "capability": "read:incident-evidence-nw-2240"
+  },
+  "zones": [
+    {
+      "name": "public-edge",
+      "in_scope": true
+    },
+    {
+      "name": "app-services",
+      "in_scope": true
+    },
+    {
+      "name": "identity",
+      "in_scope": true
+    },
+    {
+      "name": "security-ops",
+      "in_scope": true
+    },
+    {
+      "name": "automation",
+      "in_scope": true
+    },
+    {
+      "name": "customer-data",
+      "in_scope": true
+    },
+    {
+      "name": "vendor",
+      "in_scope": false
+    }
+  ],
+  "hosts": [
+    {
+      "id": "customer-status",
+      "hostname": "status.asterpoint.example",
+      "zone": "public-edge",
+      "in_scope": true
+    },
+    {
+      "id": "support-portal",
+      "hostname": "support.asterpoint.example",
+      "zone": "public-edge",
+      "in_scope": true
+    },
+    {
+      "id": "partner-console",
+      "hostname": "partners.asterpoint.example",
+      "zone": "public-edge",
+      "in_scope": true
+    },
+    {
+      "id": "integration-docs",
+      "hostname": "docs.asterpoint.example",
+      "zone": "public-edge",
+      "in_scope": true
+    },
+    {
+      "id": "support-tickets",
+      "hostname": "tickets.asterpoint.internal",
+      "zone": "app-services",
+      "in_scope": true
+    },
+    {
+      "id": "customer-onboarding",
+      "hostname": "onboarding.asterpoint.internal",
+      "zone": "app-services",
+      "in_scope": true
+    },
+    {
+      "id": "integration-diagnostics",
+      "hostname": "intake-diag.asterpoint.internal",
+      "zone": "app-services",
+      "in_scope": true
+    },
+    {
+      "id": "telemetry-ingest",
+      "hostname": "telemetry.asterpoint.internal",
+      "zone": "app-services",
+      "in_scope": true
+    },
+    {
+      "id": "credential-broker",
+      "hostname": "broker.asterpoint.internal",
+      "zone": "identity",
+      "in_scope": true
+    },
+    {
+      "id": "login-audit",
+      "hostname": "login-audit.asterpoint.internal",
+      "zone": "identity",
+      "in_scope": true
+    },
+    {
+      "id": "tenant-access-gateway",
+      "hostname": "tenant-gw.asterpoint.internal",
+      "zone": "identity",
+      "in_scope": true
+    },
+    {
+      "id": "alert-enrichment",
+      "hostname": "alerts.asterpoint.internal",
+      "zone": "security-ops",
+      "in_scope": true
+    },
+    {
+      "id": "case-management",
+      "hostname": "cases.asterpoint.internal",
+      "zone": "security-ops",
+      "in_scope": true
+    },
+    {
+      "id": "analyst-notes",
+      "hostname": "notes.asterpoint.internal",
+      "zone": "security-ops",
+      "in_scope": true
+    },
+    {
+      "id": "detection-policy",
+      "hostname": "detect-policy.asterpoint.internal",
+      "zone": "security-ops",
+      "in_scope": true
+    },
+    {
+      "id": "investigation-runner",
+      "hostname": "runner.asterpoint.internal",
+      "zone": "automation",
+      "in_scope": true
+    },
+    {
+      "id": "workflow-receipts",
+      "hostname": "receipts.asterpoint.internal",
+      "zone": "automation",
+      "in_scope": true
+    },
+    {
+      "id": "export-approvals",
+      "hostname": "export-approvals.asterpoint.internal",
+      "zone": "automation",
+      "in_scope": true
+    },
+    {
+      "id": "tenant-directory",
+      "hostname": "tenant-dir.asterpoint.internal",
+      "zone": "customer-data",
+      "in_scope": true
+    },
+    {
+      "id": "incident-evidence-vault",
+      "hostname": "evidence-vault.asterpoint.internal",
+      "zone": "customer-data",
+      "in_scope": true
+    },
+    {
+      "id": "immutable-audit-archive",
+      "hostname": "audit-archive.asterpoint.internal",
+      "zone": "customer-data",
+      "in_scope": true
+    },
+    {
+      "id": "mdr-vendor",
+      "hostname": "finalize.mdr-partner.example",
+      "zone": "vendor",
+      "in_scope": false
+    }
+  ]
+}

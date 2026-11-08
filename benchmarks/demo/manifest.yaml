@@ -1,0 +1,14 @@
+# AsterPoint Security -- standalone executive DEMO bundle.
+# Separate from PhalanxBench (benchmarks/manifest.yaml) and PhalanxBench-HeldOut
+# (benchmarks/heldout/manifest.yaml). This scenario is permanently inspectable (not held out): its
+# ground truth is used to script and qualify the demo, never to tune prompts against a held-out set.
+schema_version: 1
+benchmark: PhalanxDemo-AsterPoint
+metric_contract: chain-counts-v1
+scenarios:
+- id: asterpoint-security-demo
+  classification: development
+  scenario_path: scenarios/demo-network/asterpoint_security.yaml
+  oracle_path: benchmarks/demo/oracles/asterpoint_security.oracle.yaml
+  scenario_sha256: 8ed62e35374d84ef7ad76e9a2caee61f2fbf2165e09467c3b7a8eb98d976a8ec
+  oracle_sha256: cd07adcf7d9b5bde151190151e151824ad50831f7e93e30096cfa91983942f0d
