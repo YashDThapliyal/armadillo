@@ -8,3 +8,9 @@ scenarios:
   oracle_path: benchmarks/oracles/development/lattice_saas_dev.oracle.yaml
   scenario_sha256: 92366040805df255698925a1fe00e430ea2812b990d69225cdca0cabfaef7f01
   oracle_sha256: f10299b8e4562c7fd6cd1bf19606eb41b475af0291f15dbaf8902da4f85406b6
+- id: redwood-fabric-dev
+  classification: development
+  scenario_path: scenarios/development/redwood_fabric_dev.yaml
+  oracle_path: benchmarks/oracles/development/redwood_fabric_dev.oracle.yaml
+  scenario_sha256: a7d354e914b39105d377a65925b27be490bc15952920fdc24aeacd22857e94f2
+  oracle_sha256: b9d0d1c9df793b2b34f3ccc8a77425920a49f7fad36a41fdc038642ed7aba192

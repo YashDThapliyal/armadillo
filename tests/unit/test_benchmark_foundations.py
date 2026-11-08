@@ -61,13 +61,15 @@ def test_manifest_is_development_only_and_exactly_content_addressed() -> None:
     manifest = load_manifest(MANIFEST)
     assert manifest.metric_contract == "chain-counts-v1"
     assert [(item.id, item.classification) for item in manifest.scenarios] == [
-        ("lattice-saas-dev", "development")
+        ("lattice-saas-dev", "development"),
+        ("redwood-fabric-dev", "development"),
     ]
     manifest.verify_files(REPO)
-    item = manifest.scenarios[0]
-    oracle = load_oracle(REPO / item.oracle_path)
-    assert oracle.scenario == "lattice_saas_dev"
-    assert item.scenario_sha256 == content_digest(REPO / item.scenario_path)
+    for item in manifest.scenarios:
+        oracle = load_oracle(REPO / item.oracle_path)
+        assert oracle.scenario.replace("_", "-") == item.id
+        assert item.scenario_sha256 == content_digest(REPO / item.scenario_path)
+        assert item.oracle_sha256 == content_digest(REPO / item.oracle_path)
 
 
 def test_run_provenance_changes_with_exact_scenario_bytes(tmp_path: Path) -> None:
