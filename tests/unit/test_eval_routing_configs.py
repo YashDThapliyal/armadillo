@@ -48,6 +48,25 @@ def test_glm_is_priced_at_zai_direct_rates_and_gpt_is_unchanged() -> None:
     assert (gpt.input_usd_per_mtok, gpt.output_usd_per_mtok) == (2.00, 10.00)
 
 
+def test_glm_reasoning_effort_and_timeout_are_frozen_and_gpt_has_none() -> None:
+    from phalanx.llm.router import ReasoningEffort
+
+    for name in ("mixed", "glm_only"):
+        glm = load_routing_config(CONFIG_DIR / f"{name}.yaml").models["glm-5.3"]
+        assert glm.reasoning_effort is ReasoningEffort.HIGH, name
+        assert glm.request_timeout_s == 240.0, name
+    gpt = load_routing_config(CONFIG_DIR / "gpt_only.yaml").models["gpt-6.1-sol"]
+    assert gpt.reasoning_effort is None  # GPT request semantics are unchanged
+    assert gpt.request_timeout_s is None
+
+
+def test_mixed_and_glm_only_use_the_same_glm_effort_for_corresponding_roles() -> None:
+    mixed = load_routing_config(CONFIG_DIR / "mixed.yaml").models["glm-5.3"]
+    glm_only = load_routing_config(CONFIG_DIR / "glm_only.yaml").models["glm-5.3"]
+    assert mixed.reasoning_effort == glm_only.reasoning_effort
+    assert mixed.request_timeout_s == glm_only.request_timeout_s
+
+
 def test_the_three_configs_have_distinct_frozen_fingerprints() -> None:
     fps = {
         name: routing_fingerprint(load_routing_config(CONFIG_DIR / f"{name}.yaml"))
