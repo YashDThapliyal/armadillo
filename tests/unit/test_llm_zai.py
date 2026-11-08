@@ -87,7 +87,7 @@ def _request(system: str = "be brief") -> ModelRequest:
     )
 
 
-async def _complete(server: Handler) -> ModelResponse[Host]:
+async def _complete(server: Handler, *, reasoning_effort: str | None = None) -> ModelResponse[Host]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
         adapter = OpenAIAdapter(
             client=http,
@@ -99,6 +99,7 @@ async def _complete(server: Handler) -> ModelResponse[Host]:
             provider=Provider.ZAI,
             completions_path=ZAI_COMPLETIONS_PATH,
             structured_output=JSON_OBJECT,
+            reasoning_effort=reasoning_effort,
         )
         return await StructuredClient(adapter, prices=PRICES, max_reprompts=0).complete(
             _request(), Host
@@ -132,6 +133,16 @@ async def test_usage_is_billed_at_glm_rates_with_cached_counted_as_full_input() 
     # 1M input tokens at $1.40/M; the 800 cached tokens reported are still billed as full input.
     assert float(response.usage.cost_usd) == pytest.approx(1.40)
     assert response.provider is Provider.ZAI
+
+
+async def test_reasoning_effort_is_sent_only_when_configured() -> None:
+    off = Server(completion(GOOD))
+    await _complete(off)
+    assert "reasoning_effort" not in off.body()
+
+    on = Server(completion(GOOD))
+    await _complete(on, reasoning_effort="high")
+    assert on.body()["reasoning_effort"] == "high"
 
 
 async def test_a_content_safety_refusal_is_terminal() -> None:

@@ -79,6 +79,7 @@ class OpenAIAdapter:
         provider: Provider = Provider.OPENAI,
         completions_path: str = COMPLETIONS_PATH,
         structured_output: str = SCHEMA_ENFORCED,
+        reasoning_effort: str | None = None,
     ) -> None:
         self._client = client
         self._api_key = checked_api_key(api_key)
@@ -90,6 +91,7 @@ class OpenAIAdapter:
         if structured_output not in (SCHEMA_ENFORCED, JSON_OBJECT):
             raise ValueError(f"unknown structured_output mode: {structured_output}")
         self._structured_output = structured_output
+        self._reasoning_effort = reasoning_effort
 
     @property
     def provider(self) -> Provider:
@@ -156,7 +158,7 @@ class OpenAIAdapter:
                 "type": "json_schema",
                 "json_schema": {"name": OUTPUT_SCHEMA_NAME, "strict": True, "schema": strict},
             }
-        return {
+        body: dict[str, Any] = {
             "model": self._model,
             "max_completion_tokens": max_output_tokens,
             "messages": [
@@ -165,6 +167,9 @@ class OpenAIAdapter:
             ],
             "response_format": response_format,
         }
+        if self._reasoning_effort is not None:
+            body["reasoning_effort"] = self._reasoning_effort
+        return body
 
 
 def _to_reply(body: _CompletionBody) -> AdapterReply:

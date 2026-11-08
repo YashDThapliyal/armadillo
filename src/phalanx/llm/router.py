@@ -32,6 +32,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, Self
 
@@ -107,17 +108,30 @@ class Route(Frozen):
     model: str = Field(min_length=1)
 
 
+class ReasoningEffort(StrEnum):
+    """A reasoning-model's effort level. GLM-5.3 defaults to ``max``; lower levels think less."""
+
+    LOW = "low"
+    HIGH = "high"
+    MAX = "max"
+
+
 class ModelSpec(ModelPrice):
     """A model's price and declared request bounds.
 
     ``tool_choice`` is consumed only by the Anthropic adapter. The optional context/output bounds
     let a route reject an impossible request before spending money; omitted bounds preserve legacy
-    configurations whose providers did not publish a stable limit.
+    configurations whose providers did not publish a stable limit. ``reasoning_effort`` and
+    ``request_timeout_s`` are per-model inference settings: the first is sent to providers that
+    accept it (Z.ai GLM), the second overrides the global request timeout for slow reasoning models.
+    Both are recorded in the frozen routing config, so they enter the routing fingerprint.
     """
 
     tool_choice: AnthropicToolChoice | None = None
     context_window_tokens: int | None = Field(default=None, ge=1)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: ReasoningEffort | None = None
+    request_timeout_s: float | None = Field(default=None, gt=0)
 
 
 class FailoverPair(Frozen):
@@ -711,31 +725,39 @@ def _build_adapter(
     http_client: httpx.AsyncClient,
     timeout: httpx.Timeout,
 ) -> ProviderAdapter | None:
-    """The adapter for a route, or ``None`` if its provider has no API key."""
+    """The adapter for a route, or ``None`` if its provider has no API key.
+
+    A model may override the global request timeout (``request_timeout_s``); a model without one
+    keeps the global, so GPT request semantics are unchanged. The per-route timeout bounds both
+    httpx inactivity and the total deadline.
+    """
+    spec = config.models[route.model]
+    deadline = spec.request_timeout_s or settings.llm_request_timeout_s
+    route_timeout = timeout if spec.request_timeout_s is None else httpx.Timeout(deadline)
     if route.provider is Provider.ANTHROPIC and settings.anthropic_api_key is not None:
         return AnthropicAdapter(
             client=http_client,
             api_key=settings.anthropic_api_key,
             model=route.model,
-            tool_choice=config.models[route.model].tool_choice or AnthropicToolChoice.AUTO,
-            timeout=timeout,
-            deadline_s=settings.llm_request_timeout_s,
+            tool_choice=spec.tool_choice or AnthropicToolChoice.AUTO,
+            timeout=route_timeout,
+            deadline_s=deadline,
         )
     if route.provider is Provider.OPENAI and settings.openai_api_key is not None:
         return OpenAIAdapter(
             client=http_client,
             api_key=settings.openai_api_key,
             model=route.model,
-            timeout=timeout,
-            deadline_s=settings.llm_request_timeout_s,
+            timeout=route_timeout,
+            deadline_s=deadline,
         )
     if route.provider is Provider.OPENROUTER and settings.openrouter_api_key is not None:
         return OpenAIAdapter(
             client=http_client,
             api_key=settings.openrouter_api_key,
             model=route.model,
-            timeout=timeout,
-            deadline_s=settings.llm_request_timeout_s,
+            timeout=route_timeout,
+            deadline_s=deadline,
             base_url=OPENROUTER_BASE_URL,
             provider=Provider.OPENROUTER,
         )
@@ -745,8 +767,9 @@ def _build_adapter(
             client=http_client,
             api_key=settings.zai_api_key,
             model=route.model,
-            timeout=timeout,
-            deadline_s=settings.llm_request_timeout_s,
+            timeout=route_timeout,
+            deadline_s=deadline,
+            reasoning_effort=None if spec.reasoning_effort is None else spec.reasoning_effort.value,
             base_url=ZAI_BASE_URL,
             provider=Provider.ZAI,
             completions_path=ZAI_COMPLETIONS_PATH,
@@ -770,6 +793,12 @@ def build_routed_client(
     """
     if config.accounting.reservation_ttl_s <= settings.llm_request_timeout_s:
         raise RoutingConfigError("reservation_ttl_s must outlast llm_request_timeout_s")
+    slowest = max(
+        (spec.request_timeout_s for spec in config.models.values() if spec.request_timeout_s),
+        default=0.0,
+    )
+    if slowest >= config.accounting.reservation_ttl_s:
+        raise RoutingConfigError("reservation_ttl_s must outlast every model's request_timeout_s")
     if config.accounting.ledger_timeout_s <= settings.db_command_timeout_s:
         raise RoutingConfigError("ledger_timeout_s must outlast db_command_timeout_s")
     timeout = httpx.Timeout(settings.llm_request_timeout_s)
