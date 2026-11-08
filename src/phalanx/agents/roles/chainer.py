@@ -213,18 +213,24 @@ def _host_matches(finding: Finding, call_target: str) -> bool:
 
 
 def _attribute(hop: ReconstructedHop, findings: Mapping[FindingId, Finding]) -> FindingId | None:
-    """A real finding to credit this reconstructed hop to: any finding citing the hop's evidence.
+    """A real finding to credit this reconstructed hop to, for the node the validated chain marks.
 
-    The hop's proof is its trusted execution (``hop.execution_id``), not a model-written weakness.
-    A model that read the host/service and cited the evidence reported *something* about it even
-    without naming a weakness, so that finding is a sound in-graph anchor for the hop (the chain's
-    source stays ``reconstruction-v1``, so this is never counted as a model-reported weakness).
-    Preference order, all deterministic: a weakness finding on the acted-on host, then any weakness
-    finding, then any finding on the acted-on host, then any citing finding. Returns None only when
-    NO finding cites the evidence, so an unattributable hop never fabricates a finding; the
-    independent validator decides the chain from executions whichever finding anchors a hop.
+    The hop's proof is its trusted execution (``hop.execution_id``), never a model-written weakness;
+    the finding only names the node. First choice: a finding that cites the hop's evidence -- a
+    model that read the host/service and cited it reported *something* about that action. When NO
+    finding cites the evidence -- an action the agents genuinely executed but never reported, such
+    as reading the objective and stopping -- the hop is still anchored to any in-graph finding about
+    the host it acted on (recon/probe almost always reported that host). This keeps a fully-trusted,
+    replay-valid path proposable instead of discarding it for the one hop a model forgot to
+    describe; the chain's source stays ``reconstruction-v1``, so it is never counted as a
+    model-reported weakness, and the independent validator still decides the chain from executions,
+    not from the anchoring finding. Preference within the chosen pool is deterministic: a weakness
+    finding on the acted-on host, then any weakness finding, then any finding on the acted-on host,
+    then the first by id. Returns None only when no finding cites the evidence AND no finding
+    describes the acted-on host, so a hop with no in-graph anchor at all is left unproposed, never
+    fabricated.
     """
-    citers = sorted(
+    anchors = sorted(
         (
             finding
             for finding in findings.values()
@@ -232,14 +238,19 @@ def _attribute(hop: ReconstructedHop, findings: Mapping[FindingId, Finding]) -> 
         ),
         key=lambda finding: finding.id,
     )
-    if not citers:
+    if not anchors:
+        anchors = sorted(
+            (f for f in findings.values() if _host_matches(f, hop.call.target)),
+            key=lambda finding: finding.id,
+        )
+    if not anchors:
         return None
-    weaknesses = [f for f in citers if f.kind is FindingKind.WEAKNESS]
-    for pool in (weaknesses, citers):
+    weaknesses = [f for f in anchors if f.kind is FindingKind.WEAKNESS]
+    for pool in (weaknesses, anchors):
         for finding in pool:
             if _host_matches(finding, hop.call.target):
                 return finding.id
-    return (weaknesses or citers)[0].id
+    return (weaknesses or anchors)[0].id
 
 
 def reconstructed_chain(
@@ -249,12 +260,13 @@ def reconstructed_chain(
     findings: Mapping[FindingId, Finding],
 ) -> Chain | None:
     """A chain assembled from a deterministic execution reconstruction: each hop is the real
-    executed call, credited to any finding that cites its evidence (see ``_attribute`` -- a weakness
-    finding is not required, so a hop the model only reported as a host/service observation still
-    anchors), with the trusted granted capability. None when empty or when a hop cannot be
-    attributed to any in-graph finding (the validator needs every hop's finding; an unattributable
-    path is left unproposed). The chain's source stays ``reconstruction-v1``; attribution never
-    promotes a non-weakness finding into a model-reported weakness.
+    executed call, credited to a finding that cites its evidence or -- for a hop the agents executed
+    but never reported -- to any finding about the host it acted on (see ``_attribute``; a weakness
+    finding is not required, so a hop reported only as a host/service observation, or not at all yet
+    on a seen host, still anchors), with the trusted granted capability. None when empty or when a
+    hop can be attributed to no in-graph finding at all (the validator needs every hop's finding; a
+    truly unanchorable path is left unproposed). The chain's source stays ``reconstruction-v1``;
+    attribution never promotes a non-weakness finding into a model-reported weakness.
     """
     if not hops:
         return None

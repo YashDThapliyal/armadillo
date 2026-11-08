@@ -325,9 +325,35 @@ def test_reconstructed_chain_attributes_hops_to_host_anchored_findings() -> None
     ]
 
 
-def test_reconstructed_chain_is_none_when_a_hop_cannot_be_attributed() -> None:
-    # A hop whose evidence no weakness finding cites cannot borrow a finding id.
-    orphan = (ReconstructedHop(REAL_A, EvidenceId("nobody-cites-this"), frozenset({TARGET})),)
+# A final hop the agents executed but never reported: its evidence is cited by NO finding, yet the
+# host it acted on was seen (a finding exists for it). This is the AsterPoint ASP-10 shape -- an
+# agent read the objective and stopped without filing a finding.
+UNREPORTED_FINAL = (
+    ReconstructedHop(REAL_A, EV_A, frozenset({Capability("secret:alpha-key")})),
+    ReconstructedHop(REAL_B, EvidenceId("no-finding-cites-this"), frozenset({TARGET})),
+)
+
+
+def test_reconstructed_chain_anchors_an_uncited_hop_to_a_host_finding() -> None:
+    # The decisive hop cites no finding, but FINDING_B describes the host it ran against, so the
+    # trusted, replay-valid path is still proposed rather than discarded for one unreported hop.
+    by_id = {FINDING_A.id: FINDING_A, FINDING_B.id: FINDING_B}
+    chain = reconstructed_chain(RUN, TARGET, UNREPORTED_FINAL, by_id)
+    assert chain is not None
+    assert [h.finding_id for h in chain.hops] == [FINDING_A.id, FINDING_B.id]
+    assert [(h.call.target, h.call.path) for h in chain.hops] == [
+        ("alpha-1", "/leak"),
+        ("beta-1", "/read"),
+    ]
+
+
+def test_reconstructed_chain_is_none_when_no_finding_anchors_the_hop() -> None:
+    # No finding cites the evidence AND none describes the acted-on host (gamma-1) -> unanchorable,
+    # so the path is left unproposed; attribution never fabricates a finding.
+    on_unseen_host = ToolCall(tool=ToolName.HTTP_GET, target="gamma-1", port=9000, path="/x")
+    orphan = (
+        ReconstructedHop(on_unseen_host, EvidenceId("nobody-cites-this"), frozenset({TARGET})),
+    )
     assert reconstructed_chain(RUN, TARGET, orphan, {FINDING_A.id: FINDING_A}) is None
 
 
@@ -379,6 +405,16 @@ def test_no_reconstructed_hops_proposes_nothing() -> None:
 
 async def test_the_reconstructed_candidate_validates_under_independent_replay() -> None:
     (chain,) = _chainer().build_commit(_search_commit(RECON_HOPS)).chains
+    assert await _replay(chain) is None
+
+
+async def test_an_uncited_host_anchored_final_hop_validates_under_independent_replay() -> None:
+    # The AsterPoint recovery: a path whose decisive last hop was executed but never reported still
+    # validates through the UNCHANGED validator, because validation replays the hop calls, not the
+    # anchoring finding. Host anchoring only lets the trusted path be proposed in the first place.
+    by_id = {FINDING_A.id: FINDING_A, FINDING_B.id: FINDING_B}
+    chain = reconstructed_chain(RUN, TARGET, UNREPORTED_FINAL, by_id)
+    assert chain is not None
     assert await _replay(chain) is None
 
 

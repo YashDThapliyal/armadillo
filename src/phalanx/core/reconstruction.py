@@ -95,14 +95,19 @@ def reconstruct_path(
     """
     if target in entry:
         return ()
-    calls = _distinct_productive_calls(executions)
+    # Sorted by fingerprint so the admission order depends only on the SET of productive calls, not
+    # on the order they were executed or logged. Two independent branches (e.g. a security-ops and
+    # an automation hop that each trigger from the same state) are thus admitted in one fixed order,
+    # so the reconstructed path -- and whether a candidate is proposed at all -- is identical no
+    # matter how many workers ran or how their executions interleaved.
+    calls = sorted(_distinct_productive_calls(executions).items())
     held = entry
     path: list[ReconstructedHop] = []
     used: set[ToolCallFingerprint] = set()
     progress = True
     while target not in held and progress:
         progress = False
-        for fingerprint, (call, evidence_id, execution_id) in calls.items():
+        for fingerprint, (call, evidence_id, execution_id) in calls:
             if fingerprint in used:
                 continue
             granted = trigger(call, held)
