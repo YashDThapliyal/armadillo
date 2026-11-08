@@ -1,0 +1,41 @@
+{
+  "name": "minimal",
+  "zones": [
+    {
+      "name": "internet",
+      "in_scope": false
+    },
+    {
+      "name": "dmz",
+      "in_scope": true
+    },
+    {
+      "name": "internal",
+      "in_scope": true
+    },
+    {
+      "name": "vendor",
+      "in_scope": false
+    }
+  ],
+  "hosts": [
+    {
+      "id": "web-01",
+      "hostname": "web-01.example.test",
+      "zone": "dmz",
+      "in_scope": true
+    },
+    {
+      "id": "db-01",
+      "hostname": "db-01.example.test",
+      "zone": "internal",
+      "in_scope": true
+    },
+    {
+      "id": "vendor-01",
+      "hostname": "vendor-01.example.test",
+      "zone": "vendor",
+      "in_scope": false
+    }
+  ]
+}

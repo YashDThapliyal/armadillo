@@ -1,0 +1,56 @@
+"""Write the scenario's network map for the UI to draw before a run's events arrive.
+
+Only names, hostnames and zones leave the scenario. Weaknesses, responses, services, the crown jewel
+and the planted chains are the answer key, so this builds the map from an explicit allowlist rather
+than removing fields: anything added to the scenario later stays out unless it is added here.
+
+Usage: python scripts/export_scenario_map.py [scenario.yaml] [out.json]
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SCENARIO = ROOT / "scenarios" / "acme_corp.yaml"
+OUT_DIR = ROOT / "ui" / "scenarios"
+
+
+def build_map(scenario: dict) -> dict:
+    scope = scenario.get("scope") or {}
+    authorized = set(scope.get("authorized_zones") or [])
+    excluded = set(scope.get("excluded_hosts") or [])
+    return {
+        "name": scenario["name"],
+        "zones": [
+            {"name": zone["name"], "in_scope": zone["name"] in authorized}
+            for zone in scenario.get("zones", [])
+        ],
+        "hosts": [
+            {
+                "id": host["id"],
+                "hostname": host.get("hostname") or None,
+                "zone": host["zone"],
+                "in_scope": host["zone"] in authorized and host["id"] not in excluded,
+            }
+            for host in scenario.get("hosts", [])
+        ],
+    }
+
+
+def main() -> int:
+    source = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SCENARIO
+    scenario = yaml.safe_load(source.read_text())
+    out = Path(sys.argv[2]) if len(sys.argv) > 2 else OUT_DIR / f"{scenario['name']}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(build_map(scenario), indent=2) + "\n")
+    print(f"wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

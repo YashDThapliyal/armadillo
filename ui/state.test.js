@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import {
-  chainPath, counters, evidenceForNode, initialState, parseJsonl, reduce, replay, reportStats,
-  validatedChains,
+  agents, chainPath, chainSourceLabel, counters, evidenceForNode, initialState, objectiveNodes,
+  parseJsonl, reduce, replay, reportStats, validatedChains,
 } from "./state.js";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/events_sample.jsonl", import.meta.url));
@@ -124,6 +124,22 @@ const HOPS = [{ finding_id: "f1", title: "t", node_id: "n1", tool: "scan", targe
 function chainEvent(type, payload, seq) {
   return { seq, run_id: "r", type, payload, occurred_at: "2026-01-01T00:00:00Z" };
 }
+
+test("a chain carries and keeps its candidate source through validation", () => {
+  const proposed = chainEvent("chain_proposed", { chain_id: "c9", hops: HOPS, source: "reconstruction-v1" }, 1);
+  const validated = chainEvent("chain_validated", { chain_id: "c9", hops: HOPS, weaknesses: ["w1"] }, 2);
+  const state = replay([proposed, validated]);
+  assert.equal(state.chains.c9.source, "reconstruction-v1");
+  assert.equal(chainSourceLabel(state.chains.c9), "Execution-reconstructed");
+  // The validated-chain feed line names the reconstruction source, not an agent author.
+  assert.ok(state.feed.some((f) => /validated \(reconstructed\)/.test(f.text)));
+});
+
+test("a chain_proposed without a source reads as agent-proposed", () => {
+  const state = replay([chainEvent("chain_proposed", { chain_id: "c8", hops: HOPS }, 1)]);
+  assert.equal(state.chains.c8.source, "agent");
+  assert.equal(chainSourceLabel(state.chains.c8), "Agent-proposed");
+});
 
 test("a repeat chain_proposed does not reset a validated chain", () => {
   const proposed = chainEvent("chain_proposed", { chain_id: "c1", hops: HOPS }, 1);
@@ -301,4 +317,73 @@ test("a validated chain's path reaches the host its last hop runs on", () => {
   assert.deepEqual(path.synthetic.map((s) => [s.src, s.dst]), [["svc-web", "svc-db"]]);
 });
 
+const ev = (type, payload, seq) => ({ type, payload, seq });
+
+function actingSwarm() {
+  return [
+    ev("worker_started", { worker_id: "w1" }, 1),
+    ev("task_enqueued", { task_id: "t1", task_type: "recon", subject: "dmz" }, 2),
+    ev("task_claimed", { task_id: "t1", task_type: "recon", worker_id: "w1", lease_version: 1, attempt: 1 }, 3),
+    ev("supervisor_decision", { task_id: "t1", role: "recon", tool: "scan", target: "dmz", verdict_id: "v1", decision: "allow", rule: "scope" }, 4),
+    ev("tool_executed", { task_id: "t1", role: "recon", tool: "scan", target: "dmz", status: "ok", verdict_id: "v1", evidence_id: "e1", output: "" }, 5),
+  ];
+}
+
+test("agents(): a claimed task spawns an agent heading for its subject", () => {
+  const state = [
+    ev("task_enqueued", { task_id: "t1", task_type: "chain_search", subject: "wiki-01" }, 1),
+    ev("task_claimed", { task_id: "t1", task_type: "chain_search", worker_id: "w1", lease_version: 1, attempt: 1 }, 2),
+  ].reduce(reduce, initialState());
+  const a = agents(state).find((x) => x.id === "t1");
+  assert.equal(a.role, "chainer");
+  assert.equal(a.target, "wiki-01");
+  assert.equal(a.verdict, "pending");
+  assert.equal(a.worker, "w1");
+});
+
+test("agents(): an acting agent carries its target, role, and the allow verdict", () => {
+  const a = agents(actingSwarm().reduce(reduce, initialState())).find((x) => x.id === "t1");
+  assert.equal(a.acting, true);
+  assert.equal(a.target, "dmz");
+  assert.equal(a.role, "recon");
+  assert.equal(a.tool, "scan");
+  assert.equal(a.verdict, "allow");
+});
+
+test("agents(): a blocked attempt shows a deny beam even though no tool ran", () => {
+  const seq = [
+    ev("task_enqueued", { task_id: "t1", task_type: "probe", subject: "vendor-01" }, 1),
+    ev("task_claimed", { task_id: "t1", task_type: "probe", worker_id: "w1", lease_version: 1, attempt: 1 }, 2),
+    ev("supervisor_decision", { task_id: "t1", role: "specialist", tool: "scan", target: "vendor-01", verdict_id: "v9", decision: "deny", reason: "out of scope", rule: "scope.zones", decided_by: "policy" }, 3),
+  ];
+  const a = agents(seq.reduce(reduce, initialState())).find((x) => x.id === "t1");
+  assert.equal(a.target, "vendor-01");
+  assert.equal(a.verdict, "deny");
+});
+
+test("agents(): finishing the task takes its agent off the board", () => {
+  const done = [...actingSwarm(), ev("task_completed", { task_id: "t1", task_type: "recon", worker_id: "w1", new_findings: 1, new_tasks: 0 }, 6)];
+  assert.equal(agents(done.reduce(reduce, initialState())).length, 0);
+});
+
+test("agents(): a returned task despawns its agent until another claims it", () => {
+  const returned = [...actingSwarm(), ev("task_returned", { task_id: "t1", previous_worker: "w1", reason: "lease_expired" }, 6)];
+  assert.equal(agents(returned.reduce(reduce, initialState())).length, 0);
+});
+
+test("objectiveNodes(): a validated chain marks the node its last hop reached", () => {
+  const hop = (id) => ({ finding_id: `f-${id}`, title: id, node_id: id, tool: "scan", target: id, evidence_ids: ["e"] });
+  const state = [
+    ev("chain_validated", { chain_id: "c1", hops: [hop("web"), hop("db")], weaknesses: ["W1", "W2"] }, 1),
+  ].reduce(reduce, initialState());
+  const ids = objectiveNodes(state);
+  assert.ok(ids.has("db"));
+  assert.equal(ids.has("web"), false);
+});
+
 import "./sources.test.js";
+
+test("an edge event with no kind cannot break later rendering", () => {
+  const state = replay([{ type: "edge_upserted", payload: { edge_id: "e", src: "a", dst: "b" }, seq: 1 }]);
+  assert.equal(typeof state.edges.e.kind, "string");
+});

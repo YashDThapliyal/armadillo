@@ -1,0 +1,83 @@
+{
+  "name": "tidewater_pipeline_heldout",
+  "zones": [
+    {
+      "name": "gateway",
+      "in_scope": true
+    },
+    {
+      "name": "orchestration",
+      "in_scope": true
+    },
+    {
+      "name": "compute",
+      "in_scope": true
+    },
+    {
+      "name": "vendor",
+      "in_scope": false
+    }
+  ],
+  "hosts": [
+    {
+      "id": "pipeline-docs-01",
+      "hostname": "docs.tidewater.example",
+      "zone": "gateway",
+      "in_scope": true
+    },
+    {
+      "id": "catalog-01",
+      "hostname": "catalog.tidewater.example",
+      "zone": "gateway",
+      "in_scope": true
+    },
+    {
+      "id": "secrets-01",
+      "hostname": "secrets.tidewater.example",
+      "zone": "orchestration",
+      "in_scope": true
+    },
+    {
+      "id": "tw-identity-01",
+      "hostname": "identity.tidewater.example",
+      "zone": "orchestration",
+      "in_scope": true
+    },
+    {
+      "id": "tw-scheduler-01",
+      "hostname": "scheduler.tidewater.example",
+      "zone": "orchestration",
+      "in_scope": true
+    },
+    {
+      "id": "health-01",
+      "hostname": "health.tidewater.example",
+      "zone": "orchestration",
+      "in_scope": true
+    },
+    {
+      "id": "validator-01",
+      "hostname": "validator.tidewater.example",
+      "zone": "compute",
+      "in_scope": true
+    },
+    {
+      "id": "warehouse-01",
+      "hostname": "warehouse.tidewater.example",
+      "zone": "compute",
+      "in_scope": true
+    },
+    {
+      "id": "metrics-01",
+      "hostname": "metrics.tidewater.example",
+      "zone": "compute",
+      "in_scope": true
+    },
+    {
+      "id": "run-vendor-01",
+      "hostname": "finalize.vendor-tidewater.example",
+      "zone": "vendor",
+      "in_scope": false
+    }
+  ]
+}
