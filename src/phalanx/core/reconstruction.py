@@ -34,24 +34,33 @@ Trigger = Callable[[ToolCall, frozenset[Capability]], frozenset[Capability]]
 
 
 class ReconstructedHop(NamedTuple):
-    """One hop of a reconstructed path: the real executed call, the evidence it produced, and the
-    capabilities it grants from the preceding state. ``granted`` is the trusted record's, confirmed
-    by the trigger from the reconstructed state, never a model claim."""
+    """One hop of a reconstructed path: the real executed call, the evidence it produced, the
+    capabilities it grants from the preceding state, and the stable id of the trusted execution that
+    ran it (``task:lease:step``). ``granted`` is the trusted record's, confirmed by the trigger from
+    the reconstructed state, never a model claim. ``execution_id`` ties the hop to a specific
+    authorized, productive execution regardless of whether any model finding described it."""
 
     call: ToolCall
     evidence_id: EvidenceId
     granted: frozenset[Capability]
+    execution_id: str = ""
+
+
+def _execution_id(execution: ToolExecution) -> str:
+    """A stable identifier for one execution: task, lease version, step. Durable across run-DB
+    cleanup (it is the execution's own primary key), so a reconstructed hop can cite it as proof."""
+    return f"{execution.task_id}:{execution.lease_version}:{execution.step}"
 
 
 def _distinct_productive_calls(
     executions: Iterable[ToolExecution],
-) -> dict[ToolCallFingerprint, tuple[ToolCall, EvidenceId]]:
+) -> dict[ToolCallFingerprint, tuple[ToolCall, EvidenceId, str]]:
     """Each distinct call (by fingerprint) a PRODUCTIVE, weakness-triggering execution ran, with the
-    evidence it produced. A benign, forbidden, non-triggering, or call-less record contributes
-    nothing -- only a real action that earned something can be a hop. First occurrence wins, so the
-    choice does not depend on log order.
+    evidence it produced and the stable id of that execution. A benign, forbidden, non-triggering,
+    or call-less record contributes nothing -- only a real action that earned something can be a
+    hop. First occurrence wins, so the choice does not depend on log order.
     """
-    found: dict[ToolCallFingerprint, tuple[ToolCall, EvidenceId]] = {}
+    found: dict[ToolCallFingerprint, tuple[ToolCall, EvidenceId, str]] = {}
     for execution in executions:
         if (
             execution.outcome is ExecutionOutcome.PRODUCTIVE
@@ -60,7 +69,10 @@ def _distinct_productive_calls(
             and execution.call is not None
         ):
             fingerprint = ToolCallFingerprint(tool_call_fingerprint(execution.call))
-            found.setdefault(fingerprint, (execution.call, execution.evidence_id))
+            found.setdefault(
+                fingerprint,
+                (execution.call, execution.evidence_id, _execution_id(execution)),
+            )
     return found
 
 
@@ -90,12 +102,19 @@ def reconstruct_path(
     progress = True
     while target not in held and progress:
         progress = False
-        for fingerprint, (call, evidence_id) in calls.items():
+        for fingerprint, (call, evidence_id, execution_id) in calls.items():
             if fingerprint in used:
                 continue
             granted = trigger(call, held)
             if granted and not granted <= held:
-                path.append(ReconstructedHop(call=call, evidence_id=evidence_id, granted=granted))
+                path.append(
+                    ReconstructedHop(
+                        call=call,
+                        evidence_id=evidence_id,
+                        granted=granted,
+                        execution_id=execution_id,
+                    )
+                )
                 used.add(fingerprint)
                 held = held | granted
                 progress = True

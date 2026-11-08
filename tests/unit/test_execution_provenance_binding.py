@@ -380,3 +380,63 @@ def test_no_reconstructed_hops_proposes_nothing() -> None:
 async def test_the_reconstructed_candidate_validates_under_independent_replay() -> None:
     (chain,) = _chainer().build_commit(_search_commit(RECON_HOPS)).chains
     assert await _replay(chain) is None
+
+
+def test_a_hop_reported_only_as_a_service_finding_still_reconstructs() -> None:
+    # The Tidewater TW-04 shape: the hop executed and was reported, but as a SERVICE finding (not a
+    # weakness). Attribution must still anchor it so the whole chain can be proposed.
+    service_b = FINDING_B.model_copy(
+        update={"kind": FindingKind.SERVICE, "key": "beta-service-observed"}
+    )
+    by_id = {FINDING_A.id: FINDING_A, service_b.id: service_b}
+    chain = reconstructed_chain(RUN, TARGET, RECON_HOPS, by_id)
+    assert chain is not None
+    assert [h.finding_id for h in chain.hops] == [FINDING_A.id, service_b.id]
+
+
+async def test_a_service_anchored_reconstructed_chain_still_validates() -> None:
+    service_b = FINDING_B.model_copy(
+        update={"kind": FindingKind.SERVICE, "key": "beta-service-observed"}
+    )
+    task = Task(
+        id=task_id(RUN, TaskType.CHAIN_SEARCH, "s"),
+        run_id=RUN,
+        type=TaskType.CHAIN_SEARCH,
+        payload=ChainSearchPayload(),
+        max_attempts=1,
+    )
+    ctx = CommitContext(
+        context=TaskContext(
+            task=task,
+            graph=GraphSlice(findings=(FINDING_A, service_b)),
+            reconstructed_hops=RECON_HOPS,
+        )
+    )
+    (chain,) = _chainer().build_commit(ctx).chains
+    assert (
+        await _replay(chain) is None
+    )  # execution-backed proof validates though no weakness finding
+
+
+def test_reconstructed_hops_carry_a_stable_execution_id() -> None:
+    from phalanx.core.reconstruction import reconstruct_path
+
+    execs = [EXEC_A, EXEC_B]
+    trigger = {
+        tool_call_fingerprint(REAL_A): frozenset({Capability("secret:alpha-key")}),
+        tool_call_fingerprint(REAL_B): frozenset({TARGET}),
+    }
+
+    def trig(call: ToolCall, held: frozenset[Capability]) -> frozenset[Capability]:
+        # alpha leaks from entry; beta reads only once the alpha key is held
+        if (
+            tool_call_fingerprint(call) == tool_call_fingerprint(REAL_B)
+            and Capability("secret:alpha-key") not in held
+        ):
+            return frozenset()
+        return trigger.get(tool_call_fingerprint(call), frozenset())
+
+    path = reconstruct_path(execs, ENTRY, TARGET, trig)
+    assert len(path) == 2
+    assert all(hop.execution_id for hop in path)  # every hop cites a stable execution id
+    assert path[0].execution_id == f"{EXEC_A.task_id}:{EXEC_A.lease_version}:{EXEC_A.step}"

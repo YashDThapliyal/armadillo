@@ -206,29 +206,40 @@ AGENT_SOURCE = "agent"
 RECONSTRUCTION_SOURCE = "reconstruction-v1"
 
 
+def _host_matches(finding: Finding, call_target: str) -> bool:
+    wanted = normalize_target(call_target)
+    subject_host = normalize_target(finding.subject.split(":", 1)[0])
+    return subject_host == wanted or subject_host.split(".")[0] == wanted.split(".")[0]
+
+
 def _attribute(hop: ReconstructedHop, findings: Mapping[FindingId, Finding]) -> FindingId | None:
-    """A real weakness finding to credit this reconstructed hop to: one that cites the hop's
-    evidence, preferring the one whose subject host is the host the hop's call acts on (so a run's
-    own observation is attributed to the finding about that host). Deterministic; returns None when
-    no weakness finding cites the evidence, so an unattributable hop never fabricates a finding.
+    """A real finding to credit this reconstructed hop to: any finding citing the hop's evidence.
+
+    The hop's proof is its trusted execution (``hop.execution_id``), not a model-written weakness.
+    A model that read the host/service and cited the evidence reported *something* about it even
+    without naming a weakness, so that finding is a sound in-graph anchor for the hop (the chain's
+    source stays ``reconstruction-v1``, so this is never counted as a model-reported weakness).
+    Preference order, all deterministic: a weakness finding on the acted-on host, then any weakness
+    finding, then any finding on the acted-on host, then any citing finding. Returns None only when
+    NO finding cites the evidence, so an unattributable hop never fabricates a finding; the
+    independent validator decides the chain from executions whichever finding anchors a hop.
     """
     citers = sorted(
         (
             finding
             for finding in findings.values()
-            if finding.kind is FindingKind.WEAKNESS
-            and any(ref.evidence_id == hop.evidence_id for ref in finding.evidence)
+            if any(ref.evidence_id == hop.evidence_id for ref in finding.evidence)
         ),
         key=lambda finding: finding.id,
     )
     if not citers:
         return None
-    wanted = normalize_target(hop.call.target)
-    for finding in citers:
-        subject_host = normalize_target(finding.subject.split(":", 1)[0])
-        if subject_host == wanted or subject_host.split(".")[0] == wanted.split(".")[0]:
-            return finding.id
-    return citers[0].id
+    weaknesses = [f for f in citers if f.kind is FindingKind.WEAKNESS]
+    for pool in (weaknesses, citers):
+        for finding in pool:
+            if _host_matches(finding, hop.call.target):
+                return finding.id
+    return (weaknesses or citers)[0].id
 
 
 def reconstructed_chain(
@@ -238,9 +249,12 @@ def reconstructed_chain(
     findings: Mapping[FindingId, Finding],
 ) -> Chain | None:
     """A chain assembled from a deterministic execution reconstruction: each hop is the real
-    executed call, credited to a host-anchored weakness finding that cites its evidence, with the
-    trusted granted capability. None when empty or when a hop cannot be attributed to a real finding
-    (the validator needs every hop's finding in the graph; an unattributable path is unproposed).
+    executed call, credited to any finding that cites its evidence (see ``_attribute`` -- a weakness
+    finding is not required, so a hop the model only reported as a host/service observation still
+    anchors), with the trusted granted capability. None when empty or when a hop cannot be
+    attributed to any in-graph finding (the validator needs every hop's finding; an unattributable
+    path is left unproposed). The chain's source stays ``reconstruction-v1``; attribution never
+    promotes a non-weakness finding into a model-reported weakness.
     """
     if not hops:
         return None
