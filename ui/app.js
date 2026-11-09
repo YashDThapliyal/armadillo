@@ -3,8 +3,9 @@ import { fetchConfig, fetchTranscript } from "./api.js";
 import { Atlas } from "./atlas.js";
 import { parseScenarioMap, scenarioMapUrl } from "./board.js";
 import { buildBriefing } from "./briefing.js";
+import { chapterAt, chapters } from "./chapters.js";
 import { renderController } from "./controller.js";
-import { installPressRescue, onPress } from "./dom.js";
+import { clear, el, installPressRescue, onPress } from "./dom.js";
 import { icon } from "./icons.js";
 import { renderInspector } from "./inspector.js";
 import { createNarrator } from "./narrative.js";
@@ -35,6 +36,14 @@ const ui = {
   streamFilter: "agents", streamKey: null, decisionKey: null,
   map: null, mapFor: null, mapLoading: Promise.resolve(), introTimer: null,
   narrator: null, narratorMap: null, narrated: 0, narratedLast: null, sourceNote: "", markersAt: 0,
+  guided: params.get("guided") !== "0", chapters: [], chaptersFor: null, chapterKey: null,
+};
+
+// Short pill labels for the guided-demo chapter strip, keyed by the chapter ids chapters.js emits.
+// The chapters themselves (and their event anchors) are the authority; these only shorten the names.
+const CHAPTER_SHORT = {
+  briefing: "Briefing", discovery: "Discovery", identity: "Identity", parallel: "Parallel",
+  convergence: "Convergence", evidence: "Evidence", reconstructed: "Reconstructed", validated: "Validated",
 };
 
 let graph;
@@ -229,6 +238,56 @@ function renderTimeline() {
   $("source-note").textContent = atEnd && !state.finished ? "Log ends before the run finished" : base;
 }
 
+// Guided-demo chapters are recomputed once the (async) scenario map arrives; the event stream is
+// fixed for a replay, so after that they are stable.
+function syncChapters() {
+  if (ui.map && ui.chaptersFor !== ui.map) {
+    ui.chapters = chapters(ui.events, ui.map);
+    ui.chaptersFor = ui.map;
+    ui.chapterKey = null;
+  }
+}
+
+// Seek to a chapter's authentic event position. Pausing first so the moment holds on screen.
+function jumpToChapter(chapter) {
+  if (!chapter) return;
+  stop();
+  ui.rewinding = ui.live;
+  ui.following = false;
+  seek(chapter.at);
+}
+
+function renderChapterBar() {
+  syncChapters();
+  const bar = $("chapter-bar");
+  const list = ui.chapters;
+  // The guided strip belongs on a replay (or a rewound live tail) that has real milestones to move
+  // between -- never on the live-growing tail, where "chapters" would be guessing at the future.
+  const available = (!ui.live || ui.rewinding) && list.length > 1;
+  bar.hidden = !available;
+  document.body.classList.toggle("guided", available && ui.guided);
+  if (!available) return;
+  $("ch-main").hidden = !ui.guided;
+  $("ch-mode").textContent = ui.guided ? "Explore mode" : "Guided demo";
+  $("ch-mode").setAttribute("aria-pressed", String(!ui.guided));
+  const current = chapterAt(list, ui.pos);
+  const key = JSON.stringify([list.map((c) => c.id), current?.id, ui.guided]);
+  if (key === ui.chapterKey) return;
+  ui.chapterKey = key;
+  const track = clear($("ch-track"));
+  list.forEach((chapter, i) => {
+    const active = chapter.id === current?.id;
+    track.append(el("button", {
+      class: `ch-pill${active ? " active" : ""}`,
+      attrs: { type: "button", role: "tab", "aria-selected": String(active), title: chapter.note },
+      onclick: () => jumpToChapter(chapter),
+    }, [
+      el("span", { class: "ch-step", text: String(i + 1) }),
+      el("span", { class: "ch-name", text: CHAPTER_SHORT[chapter.id] ?? chapter.title }),
+    ]));
+  });
+}
+
 function renderDecisions() {
   const key = JSON.stringify([ui.pos, ui.events.length, state.counts, Object.keys(state.workers).length, Boolean(state.map)]);
   if (key === ui.decisionKey) return;
@@ -351,6 +410,7 @@ function render() {
   renderReport(state);
   if (ui.view === "overview" || ui.view === "network") graph.sync(state, ui.selection, isContinuous());
   renderTimeline();
+  renderChapterBar();
   renderEventList();
 }
 
@@ -447,6 +507,15 @@ function bindControls() {
   $("zoom-in").addEventListener("click", () => { graph.manualView = true; graph.zoom(0.82); });
   $("zoom-out").addEventListener("click", () => { graph.manualView = true; graph.zoom(1.2); });
   $("zoom-fit").addEventListener("click", () => graph.fit());
+  $("ch-prev").addEventListener("click", () => {
+    const before = ui.chapters.filter((chapter) => chapter.at < ui.pos);
+    if (before.length) jumpToChapter(before.at(-1));
+  });
+  $("ch-next").addEventListener("click", () => {
+    const next = ui.chapters.find((chapter) => chapter.at > ui.pos);
+    if (next) jumpToChapter(next);
+  });
+  $("ch-mode").addEventListener("click", () => { ui.guided = !ui.guided; render(); });
   document.querySelectorAll(".nav-item").forEach((item) => item.addEventListener("click", () => setView(item.dataset.view)));
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {

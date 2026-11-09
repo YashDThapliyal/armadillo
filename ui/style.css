@@ -253,6 +253,20 @@ button.stream-row:hover { background: var(--raised); color: var(--text); }
 @keyframes map-in { from { opacity: 0; } to { opacity: 1; } }
 
 /* Replay */
+/* Guided-demo chapter strip: a restrained rail of authentic milestones above the scrubber. */
+.chapter-bar { display: flex; align-items: center; gap: 10px; padding: 7px 12px 5px; border-top: 1px solid var(--line); }
+.ch-main { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.ch-track { display: flex; align-items: stretch; gap: 5px; flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.ch-track::-webkit-scrollbar { display: none; }
+.ch-pill { display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto; padding: 4px 11px 4px 5px; border: 1px solid var(--line-strong); border-radius: 999px; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12.5px; white-space: nowrap; transition: border-color .15s, color .15s, background .15s; }
+.ch-pill:hover { color: var(--text); border-color: var(--blue); }
+.ch-pill .ch-step { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 999px; background: var(--raised); color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ch-pill.active { color: var(--text); border-color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, transparent); }
+.ch-pill.active .ch-step { background: var(--blue); color: #0b0e12; font-weight: 600; }
+.ch-nav { flex: 0 0 auto; width: 26px; height: 26px; border: 1px solid var(--line-strong); border-radius: 6px; background: transparent; color: var(--text-2); cursor: pointer; font-size: 15px; line-height: 1; }
+.ch-nav:hover { background: var(--raised); color: var(--text); }
+.ch-mode { flex: 0 0 auto; padding: 4px 11px; border: 1px solid var(--line-strong); border-radius: 6px; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12.5px; white-space: nowrap; }
+.ch-mode:hover { background: var(--raised); color: var(--text); }
 .replay-bar { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--line); }
 .play-button { width: 28px; height: 28px; flex: none; border-color: var(--crimson-line); border-radius: 50%; background: var(--crimson-wash); color: var(--crimson-soft); font-size: 11px; }
 .play-button.playing { background: var(--crimson); color: #fff; }
