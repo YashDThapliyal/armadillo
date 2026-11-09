@@ -301,6 +301,35 @@ def test_service_docs_disclose_no_working_credential(scenario: Scenario) -> None
     assert leaked == [], f"working credential leaked into free docs: {leaked}"
 
 
+def _host_docs(host: object) -> str:
+    """One host's own free, non-triggering http_get docs."""
+    texts: list[str] = []
+    for response in host.responses:
+        if response.tool is not ToolName.HTTP_GET or response.triggers:
+            continue
+        requires = [c.root for c in (response.requires or ())]
+        if any(req.startswith(kind) for req in requires for kind in SECRET_KINDS):
+            continue
+        if response.output:
+            texts.append(response.output)
+    return "\n".join(texts)
+
+
+def test_required_payload_shapes_are_documented(scenario: Scenario) -> None:
+    """Request-BODY discoverability, not just paths. A submit_job that gates on a payload value (the
+    incident case id) must say so on the acting host's own reachable index. This is the ASP-09 gap
+    the first v2 run exposed: agents combined the receipt and approver in a dozen formats but never
+    cited the case id, because export-approvals -- unlike the investigation runner -- did not ask
+    for it. Both hosts that require the case id in the body must now document it."""
+    checked = 0
+    for host in scenario.hosts:
+        if any(r.payload_contains == "case-nw-2240" for r in host.responses):
+            docs = _host_docs(host).lower()
+            assert "case id" in docs, f"{host.id} hides its case-id payload requirement"
+            checked += 1
+    assert checked >= 2, "expected the runner (ASP-08) and export-approvals (ASP-09) to be checked"
+
+
 def test_v2_adds_discoverability_that_v1_genuinely_lacked() -> None:
     """Exactly what became discoverable: v1's free docs omit several endpoints (agents had to guess
     them -- the observed stall points); v2's docs cover all of them. Difficulty is unchanged; only
