@@ -66,7 +66,11 @@ function describe(event, before, after) {
     }
     case "task_returned": return { kind: "failed", text: `${code(p.task_id)} returned to the queue: ${p.reason ?? "no reason recorded"}`, selection: agent };
     case "task_dead": return { kind: "failed", text: `${code(p.task_id)} failed: ${p.reason ?? "no reason recorded"}`, selection: agent };
-    case "worker_stopped": return { kind: "failed", text: `A worker stopped: ${p.reason ?? "no reason recorded"}` };
+    case "worker_stopped":
+      // A worker winding down because the run itself finished is routine, not a failure -- the
+      // run_finished line already reports the outcome, so normal completion stays out of the story.
+      // Only an unexpected stop (a kill or a crash) is worth a line.
+      return p.reason === "run_completed" ? null : { kind: "failed", text: `A worker stopped: ${p.reason ?? "no reason recorded"}` };
     case "chaos_injected": return { kind: "failed", text: `Chaos injected: ${p.kind ?? "unknown"}` };
     case "supervisor_decision":
       return p.decision === "deny" ? { kind: "blocked", text: `${code(p.task_id)} blocked from ${p.target ?? "an unrecorded target"}`, selection: agent, title: `Blocked ${code(p.task_id)}`, detail: `${p.tool ?? "tool"} on ${p.target ?? "an unrecorded target"}` } : null;

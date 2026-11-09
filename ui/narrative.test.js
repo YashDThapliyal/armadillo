@@ -22,6 +22,14 @@ test("routine traffic stays out of the story", () => {
   assert.deepEqual(story.map((item) => item.kind), ["run"]);
 });
 
+test("a worker winding down at run completion is not told as a failure", () => {
+  const routine = buildNarrative([started, ev("worker_stopped", { worker_id: "w1", reason: "run_completed" }, 2)]);
+  assert.deepEqual(routine.map((item) => item.kind), ["run"]);
+  const crashed = buildNarrative([started, ev("worker_stopped", { worker_id: "w1", reason: "killed" }, 2)]);
+  assert.equal(crashed.at(-1).kind, "failed");
+  assert.match(crashed.at(-1).text, /killed/);
+});
+
 test("a dispatch names the agent and its target and focuses the agent", () => {
   const [, dispatch] = buildNarrative([started, ...claimed]);
   assert.equal(dispatch.text, "S1 dispatched to www-01:443");
