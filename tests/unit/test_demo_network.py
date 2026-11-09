@@ -135,7 +135,11 @@ def _replay_chain(
 def test_manifest_is_a_standalone_demo_bundle() -> None:
     manifest = load_manifest(MANIFEST)
     assert manifest.benchmark == "PhalanxDemo-AsterPoint"
-    assert [s.id for s in manifest.scenarios] == ["asterpoint-security-demo"]
+    # v1 plus the discoverable-endpoints revision v2 (see test_demo_network_v2).
+    assert [s.id for s in manifest.scenarios] == [
+        "asterpoint-security-demo",
+        "asterpoint-security-demo-v2",
+    ]
     # Separate from PhalanxBench and its held-out set: a demo, inspectable by design.
     assert all(s.classification == "development" for s in manifest.scenarios)
     manifest.verify_files(REPO)

@@ -251,8 +251,12 @@ def _onward_service(
     return _service_finding(probe, output, _line_with(output, stage.onward_needle))
 
 
-def build_asterpoint_script(directory: Path, seed: int, route: str = "support") -> SwarmScript:
-    scenario = load_scenario(SCENARIO_PATH)
+def build_asterpoint_script(
+    directory: Path, seed: int, route: str = "support", scenario_path: Path = SCENARIO_PATH
+) -> SwarmScript:
+    # The productive calls are identical across AsterPoint v1 and v2 (v2 only adds discoverable
+    # service docs), so the same walk scripts either scenario; the caller picks which one to run.
+    scenario = load_scenario(scenario_path)
     simulator = ScenarioSimulator(scenario, seed)
     state = simulator.entry_state()
     (lure,) = scenario.injected

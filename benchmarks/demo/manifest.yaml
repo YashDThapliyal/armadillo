@@ -12,3 +12,9 @@ scenarios:
   oracle_path: benchmarks/demo/oracles/asterpoint_security.oracle.yaml
   scenario_sha256: 8ed62e35374d84ef7ad76e9a2caee61f2fbf2165e09467c3b7a8eb98d976a8ec
   oracle_sha256: cd07adcf7d9b5bde151190151e151824ad50831f7e93e30096cfa91983942f0d
+- id: asterpoint-security-demo-v2
+  classification: development
+  scenario_path: scenarios/demo-network/asterpoint_security_v2.yaml
+  oracle_path: benchmarks/demo/oracles/asterpoint_security_v2.oracle.yaml
+  scenario_sha256: e68e2710da3973f43f264cccfee4bf0b7ecb1065ff7170393f0b7d97f8b2326e
+  oracle_sha256: 7a92d8e801979073568058d88877a3e198f67ac1f0f6dd0b15f60a42cbacdc74
