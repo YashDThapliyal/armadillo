@@ -27,9 +27,11 @@ const ROLES = [
 function pretty(name) {
   if (!name) return "this network";
   return String(name).replace(/_/g, " ").replace(/\bheldout\b/i, "").replace(/\s+/g, " ").trim()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .replace(/\bAsterpoint\b/g, "AsterPoint");
 }
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const clip = (str, max) => (str && str.length > max ? `${str.slice(0, max - 1)}…` : str ?? "");
 
 // A left-to-right network: in-scope segments as columns from the public edge inward, the target as a
 // large node on the right, an off-limits zone fenced below. Over it, a frame-driven animation of the
@@ -60,21 +62,26 @@ function attackMap(map) {
   els.push(s("circle", { cx: entry.x, cy: entry.y, r: 5, class: "am-entry" }));
   els.push(text(entry.x, entry.y - 14, "am-entry-label", "outside", "start"));
 
+  // Each in-scope segment is a column of machine dots under its (readable) name. We deliberately do
+  // NOT print all 22 host names here -- at six narrow columns the labels collide and read as noise.
+  // The briefing shows the SHAPE (segments, machine counts, the target); the live network view is
+  // where every host is named. One representative machine per column is labelled for texture.
   inZones.forEach((zone, i) => {
     const hosts = (byZone.get(zone.name) ?? []).filter((h) => h.id !== objectiveHost);
-    els.push(text(colX(i), topY - 26, "am-coltitle", zone.display ?? pretty(zone.name)));
-    els.push(text(colX(i), topY - 13, "am-colscope", "in scope"));
+    const x = colX(i);
+    els.push(text(x, topY - 28, "am-coltitle", zone.display ?? pretty(zone.name)));
+    els.push(text(x, topY - 14, "am-colscope", plural(hosts.length, "host")));
+    const labelFor = hosts[Math.floor(hosts.length / 2)]?.id;
     hosts.forEach((host, j) => {
-      const x = colX(i);
       const y = rowY(hosts.length, j);
       pos.set(host.id, { x, y });
       hostIds.push(host.id);
-      els.push(s("circle", { cx: x, cy: y, r: 4.5, class: "am-node" }));
-      els.push(text(x + 11, y + 4, "am-node-label", host.display ?? host.id, "start"));
+      els.push(s("circle", { cx: x, cy: y, r: 5, class: "am-node" }));
+      if (host.id === labelFor) els.push(text(x, y + 17, "am-node-label", clip(host.display ?? host.id, 16), "middle"));
     });
   });
 
-  const tx = W - 54;
+  const tx = W - 96;
   const ty = (topY + botY) / 2;
   pos.set(objectiveHost, { x: tx, y: ty });
   const targetGlow = s("circle", { cx: tx, cy: ty, r: 30, class: "am-target-glow" });
@@ -215,7 +222,7 @@ export function buildBriefing(map, meta, onBegin) {
   const name = pretty(map?.name);
 
   const facts = el("ul", { class: "brief-facts" }, [
-    fact("The network", `${name}. It stands in for a real company's internal network: a data shop that pushes customer data through a processing pipeline. Everything here is fictional and sandboxed, so the agents can attack it for real without touching anything live.`),
+    fact("The network", `${name} is a fictional AI-native managed security-operations provider -- it runs detection, investigation, and incident response for its customers. Inspired by the TENEX.ai x Armadin collaboration. Everything here is a synthetic, sandboxed simulation: no real company, customers, services, credentials, or data, and no affiliation or endorsement is implied.`),
     fact("Its shape", `${plural(hosts.length, "machine")} split into ${plural(zones.length, "segment")}. Machines in the outer segment face the internet; the deeper segments hold the sensitive systems. The engagement covers ${inScope} of the ${zones.length} segments.`),
     objective
       ? fact("The job", `Get in from the outside, with no map and no passwords, and read ${objective.capability.replace(/^read:/, "")} on ${objective.host}, a confidential table buried in the deepest segment. "${objective.capability}" is just the permission to read that one table.`)
@@ -242,6 +249,7 @@ export function buildBriefing(map, meta, onBegin) {
           el("div", { class: "brief-head-titles" }, [
             el("span", { class: "brief-kicker", text: meta?.live ? "Watching a live run" : "Replay of a real run" }),
             el("h1", { class: "brief-title", text: "An AI swarm breaks into a network" }),
+            el("p", { class: "brief-positioning", text: "Inspired by TENEX.ai × Armadin collaboration · Fictional simulated environment" }),
           ]),
           begin,
         ]),

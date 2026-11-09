@@ -5,7 +5,7 @@ import { chainBlocks } from "./inspector.js";
 import { counters, reportStats } from "./state.js";
 
 const byId = (id) => document.getElementById(id);
-const titled = (name) => name.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+const titled = (name) => name.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()).replace(/\bAsterpoint\b/g, "AsterPoint");
 
 function elapsed(state) {
   if (!state.startedAt || !state.now) return "00:00";
