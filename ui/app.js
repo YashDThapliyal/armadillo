@@ -20,7 +20,11 @@ const LIVE_RENDER_MS = 90;
 const LIVE_MARKERS_MS = 1000;
 const MAP_HOLD_MS = 1600;
 const MAP_FETCH_TIMEOUT_MS = 5000;
-const DEFAULT_SOURCE = "fixtures/events_sample.jsonl";
+// The flagship Armadin demo opens on the genuine, live-validated AsterPoint v2 run (run
+// asterpoint-v2-mixed-final-1337): its run_started names scenario asterpoint_security_v2, so the
+// board loads scenarios/asterpoint_security_v2.json and the briefing is drawn from that safe map.
+// ?source= overrides it (e.g. the older fixtures/events_sample.jsonl the unit tests use).
+const DEFAULT_SOURCE = "fixtures/asterpoint-v2-primary.jsonl";
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
