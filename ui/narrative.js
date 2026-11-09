@@ -1,6 +1,6 @@
 // The run told as a story: the events a viewer should follow, in order, each saying what happened
 // and what to focus. Routine traffic (steps, allowed calls, budget ticks) stays in the full log.
-import { hostOf, zoneTitle } from "./board.js";
+import { displayName, hostOf, zoneTitle } from "./board.js";
 import { whyDispatched } from "./provenance.js";
 import { initialState, reduce } from "./state.js";
 
@@ -31,14 +31,21 @@ function repeatKey(event, before) {
   return null;
 }
 
-function dispatchText(code, task, payload) {
+function dispatchText(state, code, task, payload) {
   if (payload.attempt > 1) return `${code} reassigned, attempt ${payload.attempt}`;
   if (payload.task_type === "chain_search") return `${code} started searching for a chain`;
   if (payload.task_type === "validate") return `${code} started validating a chain`;
-  return task?.subject ? `${code} dispatched to ${zoneTitleIfZone(task.subject)}` : `${code} dispatched`;
+  return task?.subject ? `${code} dispatched to ${subjectName(state, task.subject)}` : `${code} dispatched`;
 }
 
-const zoneTitleIfZone = (subject) => (["dmz", "internal", "internet", "external"].includes(subject) ? zoneTitle(subject) : subject);
+// The readable name for a task's subject: a known host's friendly map label, a known zone's title,
+// or the raw subject unchanged (no invented name for an unknown target).
+function subjectName(state, subject) {
+  const named = displayName(state, subject);
+  if (named !== subject) return named;
+  if (state?.map?.zones?.some((zone) => zone.name === subject)) return zoneTitle(subject);
+  return subject;
+}
 
 function describe(event, before, after) {
   const p = event.payload ?? {};
@@ -52,7 +59,7 @@ function describe(event, before, after) {
       const subject = before.tasks[p.task_id]?.subject;
       const place = p.task_type === "validate" || p.task_type === "chain_search" ? null : subject;
       return {
-        kind: "dispatch", text: dispatchText(code(p.task_id), before.tasks[p.task_id], p), selection: agent,
+        kind: "dispatch", text: dispatchText(after, code(p.task_id), before.tasks[p.task_id], p), selection: agent,
         title: p.attempt > 1 ? `Reassigned ${code(p.task_id)}` : `Dispatched ${code(p.task_id)}`,
         detail: [place ?? (p.task_type === "validate" ? "Validate a reported chain" : p.task_type === "chain_search" ? "Search for a chain" : null), parent ? `queued by ${parent}` : null].filter(Boolean).join(", "),
       };
@@ -103,9 +110,11 @@ function extend(item, part, text) {
 
 // Builds the story one event at a time, so a live run costs one reducer step per event rather than
 // a replay of the whole log on every update.
-export function createNarrator() {
+export function createNarrator(map = null) {
   const story = [];
-  let state = initialState();
+  // Seed the safe scenario map so a subject can be told by its friendly name; it rides through the
+  // reducer untouched (the reducer never sets ``map``). Without a map, subjects read as their raw id.
+  let state = map ? { ...initialState(), map } : initialState();
   let index = 0;
   const append = (event) => {
     const before = state;

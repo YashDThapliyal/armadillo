@@ -38,7 +38,7 @@ const CHIP_GAP = 4;
 const CHIP_INSET = 8;
 const TRAY_LABEL_W = 96;
 
-export const zoneTitle = (zone) => ZONE_TITLES[zone] ?? String(zone ?? "").replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+export const zoneTitle = (zone) => ZONE_TITLES[zone] ?? String(zone ?? "").replaceAll(/[_-]/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 
 function bareName(target) {
   return String(target ?? "").trim()
@@ -64,8 +64,8 @@ export function parseScenarioMap(raw) {
   return {
     name: raw.name,
     objective,
-    zones: raw.zones.map((zone) => ({ name: zone.name, inScope: zone.in_scope !== false })),
-    hosts: raw.hosts.map((host) => ({ id: host.id, hostname: host.hostname ?? null, zone: host.zone, inScope: host.in_scope !== false })),
+    zones: raw.zones.map((zone) => ({ name: zone.name, display: typeof zone.display === "string" ? zone.display : null, inScope: zone.in_scope !== false })),
+    hosts: raw.hosts.map((host) => ({ id: host.id, display: typeof host.display === "string" ? host.display : null, hostname: host.hostname ?? null, zone: host.zone, inScope: host.in_scope !== false })),
   };
 }
 
@@ -126,11 +126,21 @@ export function hostRecord(state, id) {
       const next = state.nodes[nodeId].status;
       return (STATUS_RANK[next] ?? 0) > (STATUS_RANK[best] ?? -1) ? next : best;
     }, "mapped");
-    return { id: canonical, label: planned.id, hostname: planned.hostname, kind: "host", zone: planned.zone, status, observed: nodeIds.length > 0, nodeIds, inScope: planned.inScope };
+    return { id: canonical, label: planned.id, display: planned.display ?? null, hostname: planned.hostname, kind: "host", zone: planned.zone, status, observed: nodeIds.length > 0, nodeIds, inScope: planned.inScope };
   }
   const node = state.nodes[canonical];
   if (!node) return null;
-  return { id: canonical, label: node.label, hostname: null, kind: node.kind, zone: node.zone ?? null, status: node.status, observed: true, nodeIds: [node.id], inScope: true };
+  // Unmapped node: no friendly name is invented -- the raw label is shown as-is.
+  return { id: canonical, label: node.label, display: null, hostname: null, kind: node.kind, zone: node.zone ?? null, status: node.status, observed: true, nodeIds: [node.id], inScope: true };
+}
+
+// The human-readable name for a host id/hostname/label if the safe map knows it, else the raw name
+// unchanged (no invented names for unknown identifiers). ``bare`` strips a :port suffix first.
+export function displayName(state, name) {
+  if (!name) return name;
+  const bare = bareName(String(name));
+  const host = mapNames(state?.map).get(bare) ?? mapNames(state?.map).get(name);
+  return host?.display ?? name;
 }
 
 // Which observed host a tool target means, or null. Only names the run itself recorded are used; a

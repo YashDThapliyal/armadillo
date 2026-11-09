@@ -22,6 +22,13 @@ DEFAULT_SCENARIO = ROOT / "scenarios" / "acme_corp.yaml"
 OUT_DIR = ROOT / "ui" / "scenarios"
 
 
+def _display(identifier: str) -> str:
+    """A human-readable label from a safe id/zone name: words title-cased, hyphens/underscores to
+    spaces (e.g. support-portal -> Support Portal). A mechanical transform of the id, not an invented
+    name; the raw id stays in the map for technical details."""
+    return " ".join(word.capitalize() for word in str(identifier).replace("_", "-").split("-") if word)
+
+
 def build_map(scenario: dict) -> dict:
     scope = scenario.get("scope") or {}
     authorized = set(scope.get("authorized_zones") or [])
@@ -36,12 +43,13 @@ def build_map(scenario: dict) -> dict:
             else None
         ),
         "zones": [
-            {"name": zone["name"], "in_scope": zone["name"] in authorized}
+            {"name": zone["name"], "display": _display(zone["name"]), "in_scope": zone["name"] in authorized}
             for zone in scenario.get("zones", [])
         ],
         "hosts": [
             {
                 "id": host["id"],
+                "display": _display(host["id"]),
                 "hostname": host.get("hostname") or None,
                 "zone": host["zone"],
                 "in_scope": host["zone"] in authorized and host["id"] not in excluded,

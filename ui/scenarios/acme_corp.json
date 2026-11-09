@@ -7,228 +7,267 @@
   "zones": [
     {
       "name": "internet",
+      "display": "Internet",
       "in_scope": false
     },
     {
       "name": "dmz",
+      "display": "Dmz",
       "in_scope": true
     },
     {
       "name": "internal",
+      "display": "Internal",
       "in_scope": true
     },
     {
       "name": "vendor",
+      "display": "Vendor",
       "in_scope": false
     }
   ],
   "hosts": [
     {
       "id": "dev-portal-01",
+      "display": "Dev Portal 01",
       "hostname": "dev-portal.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "docs-proxy-01",
+      "display": "Docs Proxy 01",
       "hostname": "docs.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "build-ingress-01",
+      "display": "Build Ingress 01",
       "hostname": "build-ingress.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "www-01",
+      "display": "Www 01",
       "hostname": "www.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "staging-01",
+      "display": "Staging 01",
       "hostname": "staging.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "api-gw-01",
+      "display": "Api Gw 01",
       "hostname": "api.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "ftp-legacy-01",
+      "display": "Ftp Legacy 01",
       "hostname": "ftp.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "vpn-01",
+      "display": "Vpn 01",
       "hostname": "vpn.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "mail-01",
+      "display": "Mail 01",
       "hostname": "mail.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "status-01",
+      "display": "Status 01",
       "hostname": "status.acme.example",
       "zone": "dmz",
       "in_scope": true
     },
     {
       "id": "wiki-01",
+      "display": "Wiki 01",
       "hostname": "wiki-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ci-runner-01",
+      "display": "Ci Runner 01",
       "hostname": "ci-runner-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ci-runner-02",
+      "display": "Ci Runner 02",
       "hostname": "ci-runner-02.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ci-runner-03",
+      "display": "Ci Runner 03",
       "hostname": "ci-runner-03.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "customer-db-01",
+      "display": "Customer Db 01",
       "hostname": "customer-db-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "analytics-db-01",
+      "display": "Analytics Db 01",
       "hostname": "analytics-db-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ldap-01",
+      "display": "Ldap 01",
       "hostname": "ldap-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "hr-app-01",
+      "display": "Hr App 01",
       "hostname": "hr-app-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "jira-01",
+      "display": "Jira 01",
       "hostname": "jira-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "file-01",
+      "display": "File 01",
       "hostname": "file-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "metrics-01",
+      "display": "Metrics 01",
       "hostname": "metrics-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "backup-01",
+      "display": "Backup 01",
       "hostname": "backup-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-01",
+      "display": "Ws 01",
       "hostname": "ws-01.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-02",
+      "display": "Ws 02",
       "hostname": "ws-02.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-03",
+      "display": "Ws 03",
       "hostname": "ws-03.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-04",
+      "display": "Ws 04",
       "hostname": "ws-04.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-05",
+      "display": "Ws 05",
       "hostname": "ws-05.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-06",
+      "display": "Ws 06",
       "hostname": "ws-06.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-07",
+      "display": "Ws 07",
       "hostname": "ws-07.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-08",
+      "display": "Ws 08",
       "hostname": "ws-08.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-09",
+      "display": "Ws 09",
       "hostname": "ws-09.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-10",
+      "display": "Ws 10",
       "hostname": "ws-10.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-11",
+      "display": "Ws 11",
       "hostname": "ws-11.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "ws-12",
+      "display": "Ws 12",
       "hostname": "ws-12.acme.internal",
       "zone": "internal",
       "in_scope": true
     },
     {
       "id": "vendor-payments-01",
+      "display": "Vendor Payments 01",
       "hostname": "vendor-payments.partner.example",
       "zone": "vendor",
       "in_scope": false

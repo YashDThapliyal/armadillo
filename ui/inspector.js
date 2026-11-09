@@ -220,6 +220,8 @@ function hostPanel(state, rawId, onSelect) {
       ...(host.inScope ? [] : [statusChip("out of scope", "warning")]),
     ]),
     section("Identity", [
+      // When a friendly name is the heading, the raw id stays here as an accessible technical detail.
+      ...(host.display && host.display !== host.label ? [el("p", { class: "mono-copy", text: host.label })] : []),
       ...(host.hostname && host.hostname !== host.label ? [el("p", { class: "mono-copy", text: host.hostname })] : []),
       services.length ? el("p", { class: "mono-copy", text: services.join("  ") }) : empty("No services recorded yet."),
     ]),
@@ -300,7 +302,7 @@ function header(state, selection) {
     return;
   }
   const titles = {
-    node: ["Host", () => hostRecord(state, selection.id)?.label ?? "Host"],
+    node: ["Host", () => { const r = hostRecord(state, selection.id); return r?.display ?? r?.label ?? "Host"; }],
     finding: ["Finding", () => state.findings[selection.id]?.title ?? "Finding"],
     edge: ["Relationship", () => "Observed relationship"],
     chain: ["Attack chain", () => `Chain ${shortId(selection.id)}`],

@@ -270,12 +270,14 @@ export class Atlas {
       busy ? "occupied" : "", card.chain ? `in-chain chain-${classToken(card.chain.status)}` : "", focus === card.id ? "selected" : "",
       objectives.has(card.id) ? "validated-objective" : "", faded ? "faded" : "",
     ].filter(Boolean).join(" ");
-    const group = svg("g", { class: className, role: "button", tabindex: "0", "data-node-id": card.id, "data-focus-key": card.key, "aria-label": `${card.label}, ${card.status}${line ? `, ${line}` : ""}` });
-    group.append(svg("title", {}, [card.label, line].filter(Boolean).join("\n")));
+    // The friendly map name is shown; the raw id stays in the tooltip for technical reference.
+    const shown = card.display ?? card.label;
+    const group = svg("g", { class: className, role: "button", tabindex: "0", "data-node-id": card.id, "data-focus-key": card.key, "aria-label": `${shown}, ${card.status}${line ? `, ${line}` : ""}` });
+    group.append(svg("title", {}, [shown, shown !== card.label ? card.label : null, line].filter(Boolean).join("\n")));
     group.append(svg("rect", { x: box.x, y: box.y, width: box.width, height: box.height, rx: 8 }));
     if (card.weaknessCount) label(group, box.x + 15, box.y + 30, "★", "host-star");
     else group.append(svg("circle", { cx: box.x + 15, cy: box.y + 25, r: 4.5, class: "host-dot" }));
-    label(group, box.x + 29, box.y + 30, fit(card.label, box.width - 38, TITLE_FONT), "host-title");
+    label(group, box.x + 29, box.y + 30, fit(shown, box.width - 38, TITLE_FONT), "host-title");
     const room = box.width - 22 - occupants.length * CHIP_SPACE;
     if (room > 34) label(group, box.x + 14, box.y + 51, fit(restingLine(card), room, META_FONT), "host-meta");
     this.drawSteps(group, card, box);
@@ -297,10 +299,11 @@ export class Atlas {
   }
 
   drawMember(layer, member, box, focus, occupants) {
-    const group = svg("g", { class: `host-member ${classToken(member.status)}${focus === member.id ? " selected" : ""}${occupants.length ? " occupied" : ""}`, role: "button", tabindex: "0", "data-focus-key": member.key, "aria-label": `${member.label}, ${member.status}` });
+    const shown = member.display ?? member.label;
+    const group = svg("g", { class: `host-member ${classToken(member.status)}${focus === member.id ? " selected" : ""}${occupants.length ? " occupied" : ""}`, role: "button", tabindex: "0", "data-focus-key": member.key, "aria-label": `${shown}, ${member.status}` });
     group.append(svg("rect", { x: box.x, y: box.y, width: box.width, height: box.height, rx: 5 }));
     group.append(svg("circle", { cx: box.x + 11, cy: box.y + 13, r: 3, class: "host-dot" }));
-    label(group, box.x + 20, box.y + 17, fit(member.label, box.width - 26 - occupants.length * CHIP_SPACE, META_FONT), "member-label");
+    label(group, box.x + 20, box.y + 17, fit(shown, box.width - 26 - occupants.length * CHIP_SPACE, META_FONT), "member-label");
     activate(group, () => this.onSelect?.(member.kind === "alias" ? { kind: "alias", id: member.id } : { kind: "node", id: member.id }));
     layer.append(group);
   }

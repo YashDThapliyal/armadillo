@@ -34,7 +34,7 @@ const ui = {
   reportAuto: params.get("report") === "1", drawerOpen: false, drawerPanel: "events",
   streamFilter: "agents", streamKey: null, decisionKey: null,
   map: null, mapFor: null, mapLoading: Promise.resolve(), introTimer: null,
-  narrator: null, narrated: 0, narratedLast: null, sourceNote: "", markersAt: 0,
+  narrator: null, narratorMap: null, narrated: 0, narratedLast: null, sourceNote: "", markersAt: 0,
 };
 
 let graph;
@@ -197,10 +197,12 @@ function clockAt(position) {
 // Live events usually append, so only new ones are told. A late event that lands earlier in the log
 // changes what came before it, and that retells the story from the start.
 function narrative() {
-  const extendsPrior = ui.narrator && ui.events.length >= ui.narrated
+  const extendsPrior = ui.narrator && ui.narratorMap === ui.map && ui.events.length >= ui.narrated
     && (ui.narrated === 0 || ui.events[ui.narrated - 1] === ui.narratedLast);
   if (!extendsPrior) {
-    ui.narrator = createNarrator();
+    // Rebuild when the scenario map arrives (async) so the story retells with friendly names.
+    ui.narrator = createNarrator(ui.map);
+    ui.narratorMap = ui.map;
     ui.narrated = 0;
   }
   ui.events.slice(ui.narrated).forEach(ui.narrator.append);
