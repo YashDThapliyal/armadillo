@@ -62,7 +62,7 @@ function attackMap(map) {
 
   inZones.forEach((zone, i) => {
     const hosts = (byZone.get(zone.name) ?? []).filter((h) => h.id !== objectiveHost);
-    els.push(text(colX(i), topY - 26, "am-coltitle", pretty(zone.name)));
+    els.push(text(colX(i), topY - 26, "am-coltitle", zone.display ?? pretty(zone.name)));
     els.push(text(colX(i), topY - 13, "am-colscope", "in scope"));
     hosts.forEach((host, j) => {
       const x = colX(i);
@@ -70,7 +70,7 @@ function attackMap(map) {
       pos.set(host.id, { x, y });
       hostIds.push(host.id);
       els.push(s("circle", { cx: x, cy: y, r: 4.5, class: "am-node" }));
-      els.push(text(x + 11, y + 4, "am-node-label", host.id, "start"));
+      els.push(text(x + 11, y + 4, "am-node-label", host.display ?? host.id, "start"));
     });
   });
 
@@ -81,7 +81,8 @@ function attackMap(map) {
   els.push(targetGlow);
   els.push(s("circle", { cx: tx, cy: ty, r: 18, class: "am-target" }));
   els.push(text(tx, ty + 5, "am-target-mark", "★"));
-  els.push(text(tx, ty + 44, "am-target-label", objectiveHost ?? "the target", "middle"));
+  const objectiveLabel = [...byZone.values()].flat().find((h) => h.id === objectiveHost)?.display ?? objectiveHost ?? "the target";
+  els.push(text(tx, ty + 44, "am-target-label", objectiveLabel, "middle"));
   els.push(text(tx, ty + 59, "am-target-sub", "THE TARGET", "middle"));
 
   // Nothing is drawn ahead of time. A red agent circles a host in each segment; those agents link to
@@ -121,7 +122,7 @@ function attackMap(map) {
     fenced.forEach((host, k) => {
       const x = W - 170 + k * 150;
       els.push(s("circle", { cx: x, cy: fy + 1, r: 4, class: "am-node out" }));
-      els.push(text(x + 10, fy + 4.5, "am-node-label out", host.id, "start"));
+      els.push(text(x + 10, fy + 4.5, "am-node-label out", host.display ?? host.id, "start"));
     });
   }
 
