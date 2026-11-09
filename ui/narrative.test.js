@@ -53,8 +53,18 @@ test("a rejected chain says rejected, and a proposed one does not claim validati
     ev("chain_proposed", { chain_id: "c", hops: [{}, {}] }, 2),
     ev("chain_rejected", { chain_id: "c", reason: "replay failed" }, 3),
     ev("chain_validated", { chain_id: "d", hops: [{}], weaknesses: ["w"] }, 4)]);
-  assert.deepEqual(story.slice(1).map((item) => item.text), ["Chain reported, 2 steps", "Chain rejected at validation", "Chain independently validated"]);
+  assert.deepEqual(story.slice(1).map((item) => item.text), [
+    "An agent proposed a 2-step chain",
+    "Chain rejected at validation",
+    "Attack path independently validated — replayed from the start and reached the objective",
+  ]);
   assert.deepEqual(story[2].selection, { kind: "chain", id: "c" });
+});
+
+test("a reconstructed chain proposal is told as reconstructed from executions", () => {
+  const story = buildNarrative([started,
+    ev("chain_proposed", { chain_id: "r", hops: [{}, {}, {}], source: "reconstruction-v1" }, 2)]);
+  assert.equal(story.at(-1).text, "Reconstructed a 3-step attack path from what actually executed");
 });
 
 test("a block is told as a block and names the agent", () => {

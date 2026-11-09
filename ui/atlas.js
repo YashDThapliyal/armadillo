@@ -387,7 +387,10 @@ export class Atlas {
       [...this.boardLayer.querySelectorAll("[data-focus-key]")]
         .find((node) => node.getAttribute("data-focus-key") === focused)?.focus({ preventScroll: true });
     }
-    const origin = { x: 0, y: layout.world.height / 2 };
+    // Agents launch from the Orchestrator, shown above the board, so they enter from the top-centre
+    // and travel down into the zone they were dispatched to. A reassigned agent routes back through
+    // here first (see Movement.route).
+    const origin = { x: layout.world.width / 2, y: -28 };
     const names = workerLabels(state);
     const spotlight = agentFocus(state, selected);
     const focusHost = selected?.kind === "node" ? focusFor(state, selected) : null;

@@ -74,8 +74,14 @@ function describe(event, before, after) {
       return TOLD_FINDINGS.has(p.kind) ? { kind: "finding", text: p.title ?? "Finding recorded", selection: { kind: "finding", id: p.finding_id } } : null;
     case "chain_proposed":
       if (before.chains[p.chain_id]) return null; // every later search proposes it again
-      return { kind: "chain", text: `Chain reported, ${p.hops?.length ?? 0} steps`, selection: { kind: "chain", id: p.chain_id } };
-    case "chain_validated": return { kind: "validated", text: "Chain independently validated", selection: { kind: "chain", id: p.chain_id } };
+      return {
+        kind: "chain",
+        text: p.source === "reconstruction-v1"
+          ? `Reconstructed a ${p.hops?.length ?? 0}-step attack path from what actually executed`
+          : `An agent proposed a ${p.hops?.length ?? 0}-step chain`,
+        selection: { kind: "chain", id: p.chain_id },
+      };
+    case "chain_validated": return { kind: "validated", text: "Attack path independently validated — replayed from the start and reached the objective", selection: { kind: "chain", id: p.chain_id } };
     case "chain_rejected": return { kind: "chain", text: "Chain rejected at validation", selection: { kind: "chain", id: p.chain_id }, detail: p.reason ?? "" };
     default: return null;
   }

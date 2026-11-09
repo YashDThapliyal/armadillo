@@ -418,3 +418,184 @@ button.activity-row:hover { background: var(--raised); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
+
+/* ---- Mission briefing (onboarding overlay shown before the run plays) ---- */
+.briefing { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 28px;
+  background: radial-gradient(1200px 700px at 70% -10%, color-mix(in srgb, var(--blue) 10%, transparent), transparent),
+              color-mix(in srgb, var(--bg) 86%, black); backdrop-filter: blur(3px); animation: brief-in .28s ease; }
+@keyframes brief-in { from { opacity: 0; } to { opacity: 1; } }
+.brief-card { width: min(1040px, 96vw); max-height: 92vh; overflow: auto; background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 96%, var(--blue) 4%), var(--panel));
+  border: 1px solid var(--line-strong); border-radius: 18px; padding: 30px 34px; box-shadow: 0 30px 80px rgba(0,0,0,.55); }
+.brief-kicker { color: var(--blue); font-size: 12px; letter-spacing: .18em; text-transform: uppercase; }
+.brief-title { font-size: 30px; line-height: 1.12; margin: 8px 0 10px; letter-spacing: -0.01em; }
+.brief-lede { color: var(--text-2); font-size: 15.5px; line-height: 1.55; max-width: 62ch; margin: 0; }
+.brief-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 30px; margin: 24px 0 8px; align-items: start; }
+.brief-facts { list-style: none; margin: 0 0 20px; padding: 0; display: grid; gap: 12px; }
+.brief-facts li { display: grid; grid-template-columns: 96px 1fr; gap: 12px; align-items: baseline; }
+.brief-fact-label { color: var(--text-3); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+.brief-fact-text { color: var(--text); font-size: 14.5px; line-height: 1.45; }
+.brief-subhead { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; color: var(--text-3); margin: 6px 0 10px; }
+.brief-roles { display: grid; gap: 8px; }
+.brief-role { display: grid; grid-template-columns: 92px 1fr; gap: 10px; align-items: baseline; }
+.brief-role strong { color: var(--text); font-size: 13.5px; }
+.brief-role span { color: var(--text-2); font-size: 13px; line-height: 1.4; }
+.brief-map-wrap { border: 1px solid var(--line); border-radius: 14px; background: color-mix(in srgb, var(--bg) 70%, black); padding: 8px 6px 2px; }
+.brief-map-note { color: var(--text-3); font-size: 12.5px; margin: 8px 2px 0; line-height: 1.4; }
+.bmap { width: 100%; height: auto; display: block; }
+.bmap-edge { stroke: color-mix(in srgb, var(--line-strong) 70%, transparent); stroke-width: 1; }
+.bmap-zone { fill: var(--text-3); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+.bmap-zone.out { fill: color-mix(in srgb, var(--text-3) 60%, transparent); }
+.bmap-node { fill: color-mix(in srgb, var(--text-2) 55%, transparent); stroke: var(--line-strong); stroke-width: 1; }
+.bmap-node.out { fill: none; stroke: var(--line-strong); stroke-dasharray: 2 2; }
+.bmap-node.goal { fill: var(--amber); stroke: var(--amber); }
+.bmap-goal-ring { fill: none; stroke: color-mix(in srgb, var(--amber) 55%, transparent); stroke-width: 1.5; }
+.bmap-host { fill: var(--text-3); font-size: 10.5px; font-family: var(--mono, ui-monospace, monospace); }
+.brief-begin { margin-top: 22px; display: inline-flex; align-items: center; gap: 10px; padding: 12px 22px; border-radius: 10px;
+  background: var(--blue); color: #06101e; border: none; font-size: 15px; font-weight: 600; cursor: pointer; transition: transform .08s ease, filter .15s ease; }
+.brief-begin:hover { filter: brightness(1.08); }
+.brief-begin:active { transform: translateY(1px); }
+.brief-begin-arrow { font-size: 17px; }
+.brief-nomap { color: var(--text-3); padding: 40px 12px; text-align: center; }
+@media (max-width: 760px) { .brief-body { grid-template-columns: 1fr; } .brief-title { font-size: 24px; } }
+
+/* ---- Mission strip: objective + plain-English "now", under the network header ---- */
+.mission-strip { display: flex; align-items: baseline; gap: 14px; padding: 7px 2px 10px; min-width: 0; }
+.mission-goal { color: var(--text-2); font-size: 12.5px; white-space: nowrap; flex: none;
+  padding-right: 14px; border-right: 1px solid var(--line); }
+.mission-goal::before { content: "◎ "; color: var(--amber); }
+.mission-now { color: var(--text); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.mission-now:empty { display: none; }
+
+/* ---- Briefing: role badges (same letters/colors as the live visualizer) ---- */
+.brief-role { display: grid; grid-template-columns: 24px 92px 1fr; gap: 10px; align-items: baseline; }
+.role-badge { width: 20px; height: 20px; border-radius: 5px; display: inline-grid; place-items: center;
+  font-size: 11px; font-weight: 700; color: #fff; background: var(--role, var(--text-3)); align-self: center; }
+.role-badge.role-recon { --role: #3d78b8; }
+.role-badge.role-specialist { --role: #c4434d; }
+.role-badge.role-chainer { --role: #7d62c4; }
+.role-badge.role-validator { --role: #2d8a70; }
+.role-badge.role-judge { --role: #b98a32; }
+.brief-role-what { color: var(--text-2); font-size: 13px; line-height: 1.4; }
+
+/* ---- Briefing: tiered environment map (zones as tiers, hosts as chips; no route shown) ---- */
+.tiermap { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 10px; align-items: start; }
+.tier { border: 1px solid var(--line); border-radius: 12px; padding: 10px 9px; background: color-mix(in srgb, var(--panel) 80%, black);
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.tier.in { border-color: color-mix(in srgb, var(--blue) 30%, var(--line)); }
+.tier.out { border-style: dashed; opacity: .72; }
+.tier-head { display: flex; flex-direction: column; gap: 2px; }
+.tier-name { color: var(--text); font-size: 13px; font-weight: 600; letter-spacing: .01em; }
+.tier-scope { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+.tier-scope.in { color: var(--blue); }
+.tier-scope.out { color: var(--amber); }
+.tier-hosts { display: flex; flex-direction: column; gap: 6px; }
+.host-chip { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px;
+  border: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 60%, black); min-width: 0; }
+.host-chip.out { border-style: dashed; }
+.host-chip.goal { border-color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+.host-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: color-mix(in srgb, var(--text-3) 70%, transparent); border: 1px solid var(--line-strong); }
+.host-chip.goal .host-dot { background: var(--amber); border-color: var(--amber); }
+.host-id { font-family: var(--mono, ui-monospace, monospace); font-size: 11.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-chip.goal .host-id { color: var(--text); }
+.host-goal { margin-left: auto; font-size: 9.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--amber); flex: none; }
+.tier-meta { color: var(--text-3); font-size: 11px; margin-top: 2px; }
+
+/* ---- Briefing: concentric "segments around the target" map ---- */
+.ringsmap { width: 100%; height: auto; display: block; }
+.rm-ring { fill: none; stroke: color-mix(in srgb, var(--line-strong) 55%, transparent); stroke-width: 1; }
+.rm-ringlabel { fill: var(--text-3); font-size: 10.5px; letter-spacing: .05em; text-transform: uppercase; }
+.rm-spoke { stroke: color-mix(in srgb, var(--line) 60%, transparent); stroke-width: 1; }
+.rm-node { fill: color-mix(in srgb, var(--text-2) 55%, transparent); stroke: var(--line-strong); stroke-width: 1; }
+.rm-node.out { fill: none; stroke: var(--amber); stroke-dasharray: 2 2; }
+.rm-node-label { fill: var(--text-2); font-size: 11px; font-family: var(--mono, ui-monospace, monospace); }
+.rm-node-label.out { fill: color-mix(in srgb, var(--text-3) 85%, transparent); }
+.rm-core { fill: var(--amber); stroke: none; }
+.rm-core-glow { fill: color-mix(in srgb, var(--amber) 22%, transparent); }
+.rm-core-mark { fill: #1a1206; font-size: 16px; font-weight: 700; }
+.rm-core-label { fill: var(--text); font-size: 13px; font-family: var(--mono, ui-monospace, monospace); font-weight: 600; }
+.rm-core-sub { fill: var(--amber); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; }
+.rm-entry { fill: var(--blue); stroke: color-mix(in srgb, var(--blue) 40%, transparent); stroke-width: 4; }
+.rm-entry-label { fill: var(--blue); font-size: 11px; }
+.rm-fence { fill: color-mix(in srgb, var(--amber) 6%, transparent); stroke: var(--amber-line); stroke-width: 1; stroke-dasharray: 4 3; }
+.rm-fence-label { fill: var(--amber); font-size: 10px; letter-spacing: .1em; }
+
+/* ---- Orchestrator band: the dispatch hub above the network; agents launch from here ---- */
+.orch-band { position: relative; display: flex; align-items: center; justify-content: center; gap: 11px; padding: 6px 0 14px; }
+.orch-core { position: relative; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; flex: none;
+  background: radial-gradient(circle, color-mix(in srgb, var(--blue) 38%, transparent), transparent 72%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 45%, transparent); }
+.orch-core::after { content: ""; position: absolute; inset: -6px; border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--blue) 40%, transparent); animation: orch-pulse 2.4s ease-out infinite; }
+@keyframes orch-pulse { 0% { transform: scale(.8); opacity: .7; } 100% { transform: scale(1.5); opacity: 0; } }
+.orch-icon { width: 21px; height: 21px; fill: none; stroke: var(--blue); stroke-width: 1.5; }
+.orch-icon circle:first-child { fill: var(--blue); stroke: none; }
+.orch-ring { opacity: .55; }
+.orch-text { display: flex; flex-direction: column; line-height: 1.18; }
+.orch-text strong { font-size: 13px; letter-spacing: .03em; color: var(--text); }
+.orch-text span { color: var(--text-3); font-size: 11.5px; }
+.orch-flow { position: absolute; left: 50%; bottom: 0; width: 2px; height: 16px; transform: translateX(-50%);
+  background: linear-gradient(color-mix(in srgb, var(--blue) 60%, transparent), transparent); }
+@media (prefers-reduced-motion: reduce) { .orch-core::after { animation: none; } }
+
+/* Orchestrator band layout: hub + live "now" on the left, objective on the right (no overlap). */
+.orch-band { justify-content: flex-start; padding: 6px 16px 14px; gap: 11px; }
+.orch-text { min-width: 0; flex: 1 1 auto; }
+.orch-now { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orch-goal { margin-left: auto; flex: none; color: var(--text-2); font-size: 12px; white-space: nowrap; align-self: center;
+  padding: 3px 11px; border: 1px solid var(--line); border-radius: 999px; }
+.orch-goal:empty { display: none; }
+.orch-goal::before { content: "\25CE "; color: var(--amber); }
+
+/* ---- Briefing: left-to-right attack map with an animated, glowing chain ---- */
+.attackmap { width: 100%; height: auto; display: block; }
+.am-entry { fill: var(--blue); stroke: color-mix(in srgb, var(--blue) 40%, transparent); stroke-width: 4; }
+.am-entry-label { fill: var(--blue); font-size: 10.5px; letter-spacing: .04em; }
+.am-coltitle { fill: var(--text-2); font-size: 11.5px; font-weight: 600; letter-spacing: .03em; }
+.am-colscope { fill: color-mix(in srgb, var(--blue) 85%, transparent); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; }
+.am-node { fill: color-mix(in srgb, var(--text-2) 55%, transparent); stroke: var(--line-strong); stroke-width: 1; }
+.am-node.out { fill: none; stroke: var(--amber); stroke-dasharray: 2 2; }
+.am-node-label { fill: var(--text-2); font-size: 11px; font-family: var(--mono, ui-monospace, monospace); }
+.am-node-label.out { fill: color-mix(in srgb, var(--text-3) 85%, transparent); }
+.am-target { fill: var(--amber); stroke: none; }
+.am-target-glow { fill: color-mix(in srgb, var(--amber) 20%, transparent); animation: am-flare 6s ease-in-out infinite; }
+.am-target-mark { fill: #1a1206; font-size: 18px; font-weight: 700; }
+.am-target-label { fill: var(--text); font-size: 12.5px; font-family: var(--mono, ui-monospace, monospace); font-weight: 600; }
+.am-target-sub { fill: var(--amber); font-size: 9.5px; letter-spacing: .1em; }
+.am-chain { fill: none; stroke: color-mix(in srgb, var(--crimson) 22%, transparent); stroke-width: 1.5; }
+.am-chain-draw { fill: none; stroke: var(--crimson-soft); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round;
+  stroke-dasharray: 1; stroke-dashoffset: 1; filter: drop-shadow(0 0 5px color-mix(in srgb, var(--crimson) 80%, transparent));
+  animation: am-draw 6s ease-in-out infinite; }
+.am-probe { fill: none; stroke: var(--crimson-soft); stroke-width: 2; transform-box: fill-box; transform-origin: center;
+  animation: am-probe 6s ease-out infinite; animation-delay: var(--d, 0s); filter: drop-shadow(0 0 4px color-mix(in srgb, var(--crimson) 70%, transparent)); }
+.am-fence { fill: color-mix(in srgb, var(--amber) 6%, transparent); stroke: var(--amber-line); stroke-width: 1; stroke-dasharray: 4 3; }
+.am-fence-label { fill: var(--amber); font-size: 10px; letter-spacing: .04em; }
+@keyframes am-draw { 0%, 8% { stroke-dashoffset: 1; opacity: 0; } 16% { opacity: 1; } 52% { stroke-dashoffset: 0; opacity: 1; } 82% { stroke-dashoffset: 0; opacity: 1; } 94% { opacity: 0; } 100% { stroke-dashoffset: 1; opacity: 0; } }
+@keyframes am-probe { 0%, 100% { opacity: 0; r: 5px; } 10% { opacity: .9; } 30% { opacity: 0; r: 16px; } 31%, 100% { opacity: 0; r: 5px; } }
+@keyframes am-flare { 0%, 50% { opacity: .2; } 60% { opacity: .85; } 72% { opacity: .2; } 100% { opacity: .2; } }
+@media (prefers-reduced-motion: reduce) { .am-chain-draw, .am-probe, .am-target-glow { animation: none; } .am-chain-draw { stroke-dashoffset: 0; opacity: 1; } }
+
+/* ---- Pin the network legend to the top-right so it is always visible ---- */
+.network-panel { position: relative; }
+.network-panel .panel-head .legend { position: absolute; top: 12px; right: 118px; margin: 0; z-index: 6;
+  background: color-mix(in srgb, var(--panel) 92%, transparent); border: 1px solid var(--line); border-radius: 8px;
+  padding: 5px 10px; backdrop-filter: blur(2px); }
+
+/* Attack map is now frame-driven (JS sets dashoffset/opacity/filter inline); drop the CSS loops. */
+.am-chain-draw { animation: none; stroke-dashoffset: 1; opacity: 0; }
+.am-target-glow { animation: none; }
+.am-agent { fill: var(--crimson-soft); filter: drop-shadow(0 0 4px rgba(217,80,90,.85)); }
+.am-decoy { stroke: color-mix(in srgb, var(--crimson) 55%, transparent); stroke-width: 1; opacity: 0; }
+
+/* Dot-to-dot chain links: formed between the agents, not drawn ahead of time. */
+.am-link { stroke: var(--crimson-soft); stroke-width: 2; stroke-linecap: round; opacity: 0; }
+.am-agent.chain { fill: var(--crimson-soft); }
+
+/* Briefing: team moved under the network map; Begin lifted under the facts. */
+.brief-subhead.team-under { margin-top: 16px; }
+.brief-left .brief-begin { margin-top: 18px; }
+
+/* Briefing header: Begin sits to the right of the title, above everything else. */
+.brief-head-top { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.brief-head-titles { min-width: 0; }
+.brief-head-top .brief-begin { margin-top: 0; flex: none; }
+@media (max-width: 760px) { .brief-head-top { flex-wrap: wrap; } }

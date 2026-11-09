@@ -58,8 +58,12 @@ export function parseScenarioMap(raw) {
   if (!raw || !isText(raw.name) || !Array.isArray(raw.zones) || !Array.isArray(raw.hosts)) return null;
   if (!raw.zones.every((zone) => isText(zone?.name))) return null;
   if (!raw.hosts.every((host) => isText(host?.id) && isText(host?.zone))) return null;
+  const objective = raw.objective && isText(raw.objective.host) && isText(raw.objective.capability)
+    ? { host: raw.objective.host, capability: raw.objective.capability }
+    : null;
   return {
     name: raw.name,
+    objective,
     zones: raw.zones.map((zone) => ({ name: zone.name, inScope: zone.in_scope !== false })),
     hosts: raw.hosts.map((host) => ({ id: host.id, hostname: host.hostname ?? null, zone: host.zone, inScope: host.in_scope !== false })),
   };

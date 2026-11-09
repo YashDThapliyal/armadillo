@@ -2,6 +2,7 @@
 import { fetchConfig, fetchTranscript } from "./api.js";
 import { Atlas } from "./atlas.js";
 import { parseScenarioMap, scenarioMapUrl } from "./board.js";
+import { buildBriefing } from "./briefing.js";
 import { renderController } from "./controller.js";
 import { installPressRescue, onPress } from "./dom.js";
 import { icon } from "./icons.js";
@@ -154,11 +155,23 @@ function clearIntro() {
   graph?.setIntro(false);
 }
 
+function showBriefing(onBegin) {
+  document.querySelector(".briefing")?.remove();
+  const overlay = buildBriefing(ui.map, { live: ui.live }, () => { overlay.remove(); onBegin(); });
+  document.body.append(overlay);
+}
+
 function playAfterMap() {
   if (!ui.map) { play(); return; }
   seek(0);
   graph.setIntro(true);
-  ui.introTimer = setTimeout(() => { clearIntro(); play(); }, MAP_HOLD_MS);
+  // The briefing holds the run at the start until the viewer chooses to begin, so they get context
+  // before the swarm moves. ?brief=0 keeps the old timed intro for anyone who wants to skip it.
+  if (params.get("brief") === "0") {
+    ui.introTimer = setTimeout(() => { clearIntro(); play(); }, MAP_HOLD_MS);
+    return;
+  }
+  showBriefing(() => { clearIntro(); play(); });
 }
 
 function stateAt(pos) {
@@ -214,10 +227,17 @@ function renderDecisions() {
   const key = JSON.stringify([ui.pos, ui.events.length, state.counts, Object.keys(state.workers).length, Boolean(state.map)]);
   if (key === ui.decisionKey) return;
   ui.decisionKey = key;
+  const story = narrative();
+  // The latest story beat that has happened by the playhead -- the plain-English "what's happening
+  // now" the mission strip shows. Live follows the newest; replay follows the scrubbed position.
+  const reached = ui.live ? story : story.filter((item) => (item.index ?? 0) < ui.pos);
+  const now = reached.at(-1) ?? null;
+  const nowEl = $("orch-now");
+  if (nowEl) nowEl.textContent = now ? now.text : "launches the agents and routes them into the network";
   const scroller = $("decision-list").parentElement;
   const before = scroller.scrollHeight;
   const { scrollTop } = scroller;
-  renderController(state, narrative(), ui.pos, select);
+  renderController(state, story, ui.pos, select);
   scroller.scrollTop = scrollTop > 0 ? scrollTop + scroller.scrollHeight - before : 0;
 }
 

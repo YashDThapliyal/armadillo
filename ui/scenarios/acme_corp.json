@@ -1,5 +1,9 @@
 {
   "name": "acme_corp",
+  "objective": {
+    "host": "customer-db-01",
+    "capability": "access:customer-db"
+  },
   "zones": [
     {
       "name": "internet",

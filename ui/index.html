@@ -45,7 +45,7 @@
       <section class="controller-head">
         <span class="controller-icon" id="controller-icon"></span>
         <div>
-          <h2 title="Agents queue follow-up tasks when they finish, workers claim tasks from a shared queue, and a supervisor rules on each action.">Swarm Controller</h2>
+          <h2 title="Agents queue follow-up tasks when they finish, workers claim tasks from a shared queue, and a supervisor rules on each action.">Orchestrator</h2>
           <p id="controller-summary">Waiting for a run</p>
         </div>
       </section>
@@ -80,6 +80,17 @@
             <button id="zoom-fit" class="tool-button" type="button">Fit</button>
             <button id="zoom-in" class="tool-button" type="button" aria-label="Zoom in">+</button>
           </div>
+        </div>
+        <div id="orchestrator-band" class="orch-band">
+          <span class="orch-core" aria-hidden="true">
+            <svg class="orch-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><circle cx="12" cy="12" r="8.2" class="orch-ring"/><path d="M12 4.2v3.4M12 16.4v3.4M4.2 12h3.4M16.4 12h3.4"/></svg>
+          </span>
+          <div class="orch-text">
+            <strong>Orchestrator</strong>
+            <span id="orch-now" class="orch-now" role="status">launches the agents and routes them into the network</span>
+          </div>
+          <span id="orch-goal" class="orch-goal"></span>
+          <span class="orch-flow" aria-hidden="true"></span>
         </div>
         <div id="cy" class="atlas" aria-live="off"></div>
         <div id="replay-bar" class="replay-bar" aria-label="Replay controls" hidden>

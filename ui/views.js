@@ -20,6 +20,20 @@ export function renderHeader(state) {
   byId("run-status").textContent = state.finished ? state.finished.status : state.scenario ? "running" : "idle";
   byId("elapsed").textContent = elapsed(state);
   byId("elapsed").title = `Time since the run started. ${c.chainsFound} of ${c.chainsTotal} chains validated, $${c.spentUsd.toFixed(2)} spent.`;
+  // The objective rides on the right of the Orchestrator band: the destination (from the safe map)
+  // plus how many hosts the swarm has uncovered so far.
+  const objective = state.map?.objective ?? null;
+  const goal = byId("orch-goal");
+  if (goal) {
+    if (objective) {
+      const discovered = Object.values(state.nodes ?? {}).filter((n) => n.kind === "host").length;
+      const total = state.map?.hosts?.length ?? 0;
+      const seen = total ? ` · ${discovered}/${total} hosts found` : "";
+      goal.textContent = `Goal: read ${objective.capability.replace(/^read:/, "")} on ${objective.host}${seen}`;
+    } else {
+      goal.textContent = "";
+    }
+  }
 }
 
 export function renderReport(state) {

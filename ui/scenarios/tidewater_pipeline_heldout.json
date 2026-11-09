@@ -1,5 +1,9 @@
 {
   "name": "tidewater_pipeline_heldout",
+  "objective": {
+    "host": "warehouse-01",
+    "capability": "read:warehouse-table-88"
+  },
   "zones": [
     {
       "name": "gateway",
