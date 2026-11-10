@@ -442,6 +442,9 @@ async def open_worker(
     routing = None
     if options.mode is WorkerMode.REAL:
         routing = load_routing_config(settings.worker_routing_path)
+        # Refuse a missing budget or key before any connection. The frozen routing is checked
+        # again below, since the run may have frozen a different one; this only refuses sooner.
+        require_real_mode(settings, routing)
     scenario = load_scenario(options.scenario_path)
     provenance = build_run_provenance(options.scenario_path)
     require_chains_fit(settings, scenario)
