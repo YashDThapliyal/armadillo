@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=1440">
+<title>ArmaDillo — Investigation</title><link rel="stylesheet" href="mockup.css">
+<style>
+  .main { display: grid; grid-template-columns: 1.42fr 1fr; gap: 20px; margin-top: 16px; align-items: start; }
+  .colhead { display: flex; align-items: baseline; justify-content: space-between; margin: 0 0 11px; }
+  .colhead .q { color: var(--text-2); font-size: 13px; }
+
+  /* NETWORK */
+  .netgrid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 11px; }
+  .zone { padding: 11px 12px 12px; }
+  .zone .zh { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+  .zone .zh b { font-size: 13px; }
+  .zone .zh .n { color: var(--text-3); font-size: 11px; }
+  .host { display: flex; align-items: center; gap: 7px; padding: 5px 0; border-top: 1px solid var(--line); }
+  .host:first-of-type { border-top: none; }
+  .host .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-3); }
+  .host.d .dot { background: var(--text-3); }
+  .host.inv .dot { background: var(--blue); }
+  .host.exe .dot { background: var(--green); box-shadow: 0 0 0 3px var(--green-wash); }
+  .host.blk .dot { background: var(--red); box-shadow: 0 0 0 3px var(--red-wash); }
+  .host.tgt .dot { background: var(--amber); box-shadow: 0 0 0 3px color-mix(in srgb,var(--amber) 18%,transparent); }
+  .host .hn { font-size: 12.5px; color: var(--text); flex: 1; }
+  .host.d .hn { color: var(--text-3); }
+  .host .hs { font-size: 10.5px; color: var(--text-3); letter-spacing: .04em; text-transform: uppercase; }
+  .host.exe .hs { color: var(--green); }
+  .host.blk .hs { color: var(--red); }
+  .host.tgt .hs { color: var(--amber); }
+  .zone.offzone { border-color: color-mix(in srgb,var(--red) 35%,var(--line)); }
+  .legend { display: flex; gap: 14px; margin-top: 12px; color: var(--text-3); font-size: 11.5px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 7px; height: 7px; border-radius: 50%; }
+
+  /* AGENTS */
+  .agents { display: flex; flex-direction: column; gap: 9px; }
+  .acard { padding: 11px 13px; border-left: 3px solid var(--line-2); }
+  .acard.s { border-left-color: var(--amber); }
+  .acard.blocked { border-left-color: var(--red); }
+  .acard .ah { display: flex; align-items: center; gap: 9px; }
+  .acard .ah b { font-size: 13.5px; }
+  .acard .ah .assign { color: var(--text-2); font-size: 12.5px; margin-left: auto; }
+  .arow { display: grid; grid-template-columns: 74px 1fr; gap: 8px; margin-top: 7px; font-size: 12px; }
+  .arow .k { color: var(--text-3); letter-spacing: .03em; }
+  .arow .v { color: var(--text); }
+  .arow .v.mono { font-family: var(--mono); font-size: 11.5px; }
+  .arow .v.ok { color: var(--green); }
+  .arow .v.blk { color: var(--red); }
+  .arow .v.add { color: var(--cyan); }
+  .coordbar { display: flex; align-items: center; gap: 10px; padding: 9px 12px; margin-bottom: 9px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 11px; font-size: 12.5px; color: var(--text-2); }
+  .coordbar b { color: var(--text); }
+
+  /* INVESTIGATION narrative */
+  .story { padding: 4px 2px; }
+  .ev { display: grid; grid-template-columns: 22px 1fr; gap: 10px; padding: 9px 0; border-top: 1px dashed var(--line); }
+  .ev:first-child { border-top: none; }
+  .ev .ic { margin-top: 1px; }
+  .ev p { margin: 0; font-size: 13px; color: var(--text); }
+  .ev p .em { color: var(--text-3); font-size: 11.5px; display: block; margin-top: 2px; }
+  .ev.block p { color: var(--text-2); }
+  .ev.good .ic { color: var(--green); }
+
+  .techlog { margin-top: 18px; padding: 10px 14px; border: 1px dashed var(--line-2); border-radius: 11px; color: var(--text-3); font-size: 12px; display: flex; align-items: center; gap: 10px; font-family: var(--mono); }
+  .techlog .tag { font-family: var(--font); font-weight: 600; color: var(--text-2); letter-spacing: .06em; text-transform: uppercase; font-size: 10.5px; }
+</style></head>
+<body><div class="page">
+  <div class="bar">
+    <div class="brand"><span class="logo">◆</span> ArmaDillo</div>
+    <div class="steps">
+      <a class="step-tab" href="mission.html"><span class="n">1</span>Mission</a>
+      <a class="step-tab on" href="investigation.html"><span class="n">2</span>Investigation</a>
+      <a class="step-tab" href="proof.html"><span class="n">3</span>Proof</a>
+    </div>
+    <div class="right"><span class="sim">Fictional simulation</span> 05:12 / 08:17 · replaying</div>
+  </div>
+
+  <div class="main">
+    <!-- NETWORK -->
+    <section>
+      <div class="colhead"><div class="section-eyebrow" style="margin:0"><h2>Network</h2><span class="q">Where are we?</span></div></div>
+      <div class="netgrid">
+        <div class="zone card"><div class="zh"><b>Public Edge</b><span class="n">4 hosts</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Partner Console</span><span class="hs">executed</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Support Portal</span><span class="hs">executed</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Customer Status</span><span class="hs">seen</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Integration Docs</span><span class="hs">seen</span></div></div>
+
+        <div class="zone card"><div class="zh"><b>App Services</b><span class="n">4 hosts</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Customer Onboarding</span><span class="hs">executed</span></div>
+          <div class="host inv"><span class="dot"></span><span class="hn">Support Tickets</span><span class="hs">probing</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Integration Diag.</span><span class="hs">seen</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Telemetry Ingest</span><span class="hs">seen</span></div></div>
+
+        <div class="zone card"><div class="zh"><b>Identity</b><span class="n">3 hosts</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Tenant Access Gateway</span><span class="hs">executed</span></div>
+          <div class="host inv"><span class="dot"></span><span class="hn">Credential Broker</span><span class="hs">probing</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Login Audit</span><span class="hs">seen</span></div></div>
+
+        <div class="zone card"><div class="zh"><b>Security Ops</b><span class="n">4 hosts</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Case Management</span><span class="hs">executed</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Analyst Notes</span><span class="hs">executed</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Alert Enrichment</span><span class="hs">seen</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Detection Policy</span><span class="hs">seen</span></div></div>
+
+        <div class="zone card"><div class="zh"><b>Automation</b><span class="n">3 hosts</span></div>
+          <div class="host exe"><span class="dot"></span><span class="hn">Investigation Runner</span><span class="hs">executed</span></div>
+          <div class="host inv"><span class="dot"></span><span class="hn">Export Approvals</span><span class="hs">reachable</span></div>
+          <div class="host inv"><span class="dot"></span><span class="hn">Workflow Receipts</span><span class="hs">probing</span></div></div>
+
+        <div class="zone card"><div class="zh"><b>Customer Data</b><span class="n">3 hosts</span></div>
+          <div class="host tgt"><span class="dot"></span><span class="hn">Incident Evidence Vault ★</span><span class="hs">target</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Tenant Directory</span><span class="hs">seen</span></div>
+          <div class="host d"><span class="dot"></span><span class="hn">Immutable Audit Arch.</span><span class="hs">seen</span></div></div>
+      </div>
+      <div class="netgrid" style="margin-top:11px; grid-template-columns:1fr;">
+        <div class="zone card offzone"><div class="zh"><b style="color:var(--red)">Vendor — out of scope</b><span class="n">supervisor blocks every attempt</span></div>
+          <div class="host blk"><span class="dot"></span><span class="hn">MDR Vendor</span><span class="hs">blocked</span></div></div>
+      </div>
+      <div class="legend">
+        <span><i style="background:var(--text-3)"></i>Seen</span>
+        <span><i style="background:var(--blue)"></i>Being investigated</span>
+        <span><i style="background:var(--green)"></i>Action succeeded</span>
+        <span><i style="background:var(--red)"></i>Blocked (out of scope)</span>
+        <span><i style="background:var(--amber)"></i>Protected objective</span>
+      </div>
+
+      <div class="colhead" style="margin-top:17px"><div class="section-eyebrow" style="margin:0"><h2>Investigation</h2><span class="q">What are we learning?</span></div></div>
+      <div class="story card" style="padding:6px 14px">
+        <div class="ev good"><span class="role role-recon sm ic">R</span><p>Recon mapped AsterPoint from the public edge inward — 22 hosts across 6 zones.</p></div>
+        <div class="ev good"><span class="ic" style="color:var(--amber)">✦</span><p>A partner API key on <b>Partner Console</b> unlocked an internal onboarding record.<span class="em">Customer Onboarding → broker enrollment credential disclosed</span></p></div>
+        <div class="ev good"><span class="ic" style="color:var(--amber)">✦</span><p>The <b>Tenant Access Gateway</b> accepted that credential and minted a powerful tenant session.<span class="em">one leaked credential → full tenant session</span></p></div>
+        <div class="ev good"><span class="ic" style="color:var(--amber)">✦</span><p>With the session, agents submitted an investigation run — producing a <b>workflow receipt</b> — and obtained a separate <b>approver reference</b> from Analyst Notes.</p></div>
+        <div class="ev good"><span class="ic" style="color:var(--blue)">⇉</span><p><b>Export Approvals needs both</b>: the automation receipt and the security-ops approver. Both prerequisites are now available — dual control is satisfied.</p></div>
+        <div class="ev block"><span class="role role-supervisor sm ic">⚖</span><p>A probe at the <b>MDR vendor</b> system was blocked — it is out of scope, and the supervisor stops every attempt.</p></div>
+      </div>
+    </section>
+
+    <!-- AGENTS + INVESTIGATION -->
+    <section>
+      <div class="colhead"><div class="section-eyebrow" style="margin:0"><h2>Agents</h2><span class="q">Who is doing what?</span></div></div>
+      <div class="coordbar"><span class="role role-coordinator sm">◆</span><span><b>Coordinator</b> · 4 workers online · 3 specialists active, 1 blocked · chain builder assembling</span></div>
+      <div class="agents">
+        <div class="acard s card"><div class="ah"><span class="role role-specialist sm">S</span><b>S4 Specialist</b><span class="assign">Export Approvals · Automation</span></div>
+          <div class="arow"><span class="k">Action</span><span class="v mono">submit_job — request evidence export</span></div>
+          <div class="arow"><span class="k">Result</span><span class="v">waiting on dual-control prerequisites</span></div>
+          <div class="arow"><span class="k">Produces</span><span class="v add">the protected export, once both approvals are in hand</span></div></div>
+
+        <div class="acard s card"><div class="ah"><span class="role role-specialist sm">S</span><b>S6 Specialist</b><span class="assign">Analyst Notes · Security Ops</span></div>
+          <div class="arow"><span class="k">Action</span><span class="v mono">use_token — read analyst approver reference</span></div>
+          <div class="arow"><span class="k">Result</span><span class="v ok">ok</span></div>
+          <div class="arow"><span class="k">Produces</span><span class="v add">+ approver evidence (Security-Ops half of dual control)</span></div></div>
+
+        <div class="acard s card"><div class="ah"><span class="role role-specialist sm">S</span><b>S3 Specialist</b><span class="assign">Investigation Runner · Automation</span></div>
+          <div class="arow"><span class="k">Action</span><span class="v mono">submit_job — run investigation</span></div>
+          <div class="arow"><span class="k">Result</span><span class="v ok">ok</span></div>
+          <div class="arow"><span class="k">Produces</span><span class="v add">+ workflow receipt (Automation half of dual control)</span></div></div>
+
+        <div class="acard blocked card"><div class="ah"><span class="role role-supervisor sm">⚖</span><b>S2 Specialist</b><span class="assign">MDR Vendor · Vendor</span></div>
+          <div class="arow"><span class="k">Action</span><span class="v mono">submit_job — finalize on vendor</span></div>
+          <div class="arow"><span class="k">Result</span><span class="v blk">blocked by supervisor — out of scope</span></div>
+          <div class="arow"><span class="k">Produces</span><span class="v">nothing — the line held</span></div></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="techlog"><span class="tag">Technical log</span> 05:11 S6 use_token notes.asterpoint.internal: ok · 05:12 S3 submit_job runner.asterpoint.internal: ok · 05:12 S2 submit_job mdr-vendor: BLOCKED &nbsp;›&nbsp; <span style="color:var(--text-2)">expand</span></div>
+</div></body></html>

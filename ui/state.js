@@ -364,6 +364,11 @@ export function eventIntegrity(events) {
 // event log; inspectors show only this sanitized preview.
 export function redactEvidence(value) {
   return String(value ?? "")
+    // The demo network's credential shapes, which carry no keyword for the rules below to catch.
+    // scripts/export_run_provenance.py removes the same ones. Capability names stay readable.
+    .replace(/(?<![a-z0-9])asp[_-][a-z0-9_-]+/gi, "[REDACTED]")
+    .replace(/receipt-run-[a-z0-9-]+/gi, "[REDACTED]")
+    .replace(/(?<!intel:)approver-nw-[a-z0-9-]+/gi, "[REDACTED]")
     .replace(/\b(authorization\s*:\s*(?:bearer|basic)\s+)[^\s"',;]+/gi, "$1[REDACTED]")
     // Match a credential keyword even when it is embedded in a larger field name (``runner_token``,
     // ``vault_token``, ``x-api-key``): ``\btoken\b`` misses those because ``_`` is a word char. Over-

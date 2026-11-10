@@ -171,7 +171,7 @@ class TestReadRoutes:
     async def test_serves_the_ui_with_a_policy_that_blocks_foreign_scripts(self, rig: Rig) -> None:
         response = await rig.client.get("/")
         assert response.status_code == 200
-        assert "PHALANX" in response.text
+        assert "Armadillo" in response.text
         assert "script-src 'self'" in response.headers["content-security-policy"]
         assert (await rig.client.get("/sources.js")).status_code == 200
 

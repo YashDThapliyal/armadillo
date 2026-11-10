@@ -48,3 +48,42 @@ and the UI's Transcript tab lists every agent and step. Each step is collapsed b
 one (opt-in) to read that agent's full reasoning. The text is rendered as plain text only, never as
 HTML, because it is verbatim model output. With no `--transcript-dir`, the panel is empty and the
 rest of the UI is unchanged.
+
+## ArmaDillo: the replay interface
+
+`ui/index.html` replays a recorded run as two synchronized panels: the network the swarm explores,
+and the evidence it builds. Everything on screen is derived from the event log at the playhead, so
+seeking re-derives state rather than replaying animations.
+
+```bash
+cd ui && python3 -m http.server 8765
+# http://127.0.0.1:8765/  Space plays and pauses, [ and ] jump between milestones
+```
+
+Useful links: `?at=<position|milestone|end>`, `?speed=2`, `?autoplay=1`, `?tab=briefing`,
+`?select=card:<id>`, `?source=fixtures/<run>.jsonl`, `?run=<id>` (API history), `?run=<id>&live=1`.
+The previous dashboard, with its run controls, is still at `ui/classic.html`.
+
+The event stream has no capability data, so a run can carry two optional files beside its `.jsonl`:
+
+| File | Made by | Holds |
+|---|---|---|
+| `<run>.provenance.json` | `scripts/export_run_provenance.py` | Trusted grants and requirements, shared capabilities, quoted relations. Sanitized, read from the run's database in a READ ONLY transaction. |
+| `<run>.briefing.json` | `scripts/generate_briefing.py` | The cached model narration, keyed to the chain and its evidence revision. |
+
+Without a sidecar, findings still appear but stay unlinked until the run proposes a chain, and links
+then show chain order only. Without a matching briefing, the panel shows a summary built directly
+from the verified record. A replay never calls a model.
+
+The three states mean specific things:
+
+- **Observed:** an agent ran it and the run recorded the result.
+- **Inferred:** one finding's trusted grant is what another's weakness requires, or an agent reported
+  a connection with a quoted line of evidence. Not independently replayed.
+- **Validated:** the chain's `chain_validated` event has landed. `Replayed` marks a hop the validator
+  has re-run while that verdict is still pending.
+
+Playback is directed: `directedPace` in `ui/playback.js` derives the pacing from the run's own events.
+Recon waves, reported findings, supervisor blocks, the chain proposal and the validator's replay run
+at the base rate with holds, and everything else runs at 4×. Events always apply in recorded order,
+the on-screen clock always shows recorded time, and the 1×, 2× and 4× buttons scale the whole thing.

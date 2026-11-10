@@ -33,6 +33,25 @@ def test_node_reducer_tests_pass() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_every_ui_module_parses(tmp_path: Path) -> None:
+    """Entry modules such as app.js are imported by no reducer test, so a syntax slip there would
+    otherwise reach the browser as a blank page. A .mjs copy makes node read each one as a
+    module."""
+    node = shutil.which("node")
+    assert node is not None
+    for path in _own_js():
+        copy = tmp_path / f"{path.stem}.mjs"
+        copy.write_text(path.read_text())
+        result = subprocess.run(  # noqa: S603 - fixed argv, no untrusted input
+            [node, "--check", str(copy)],
+            capture_output=True,
+            text=True,
+            timeout=NODE_TIMEOUT_S,
+            check=False,
+        )
+        assert result.returncode == 0, f"{path.name}: {result.stderr}"
+
+
 def test_index_scripts_are_pinned_or_local() -> None:
     html = (UI / "index.html").read_text()
     sources = re.findall(r"<script[^>]*\bsrc=\"([^\"]+)\"", html)

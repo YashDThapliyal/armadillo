@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=1440">
+<title>ArmaDillo — Proof</title><link rel="stylesheet" href="mockup.css">
+<style>
+  .head { display: flex; align-items: flex-end; justify-content: space-between; margin: 12px 0 4px; }
+  .head .l .kicker { color: var(--green); }
+  .validated-pill { display: inline-flex; align-items: center; gap: 9px; padding: 8px 16px; border-radius: 999px; color: var(--green); border: 1px solid var(--green-line); background: var(--green-wash); font-weight: 700; font-size: 14px; box-shadow: 0 0 0 4px color-mix(in srgb,var(--green) 8%,transparent); }
+
+  .graphwrap { position: relative; height: 400px; margin: 6px 0 2px; }
+  .edges { position: absolute; inset: 0; width: 1360px; height: 420px; pointer-events: none; }
+  .node { position: absolute; width: 158px; padding: 8px 10px 9px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line-2); box-shadow: var(--shadow); }
+  .node .nh { display: flex; align-items: center; gap: 7px; }
+  .node .hop { font-family: var(--mono); font-size: 10px; color: var(--text-3); margin-left: auto; }
+  .node .nn { font-weight: 700; font-size: 12.5px; margin: 5px 0 1px; line-height: 1.15; }
+  .node .nz { color: var(--text-3); font-size: 10.5px; }
+  .node .cap { margin-top: 6px; font-size: 11px; color: var(--green); background: var(--green-wash); border: 1px solid var(--green-line); border-radius: 6px; padding: 2px 7px; display: inline-block; }
+  .node.redundant { background: var(--bg-2); border-style: dashed; opacity: .72; }
+  .node.redundant .cap { color: var(--text-3); background: transparent; border-color: var(--line-2); }
+  .node.target { border-color: color-mix(in srgb,var(--amber) 55%,transparent); background: color-mix(in srgb,var(--amber) 9%,transparent); }
+  .node.target .cap { color: var(--amber); background: color-mix(in srgb,var(--amber) 12%,transparent); border-color: color-mix(in srgb,var(--amber) 40%,transparent); }
+  .branchtag { position: absolute; font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+
+  .explain { display: grid; grid-template-columns: 1.3fr 1fr; gap: 20px; margin-top: 8px; align-items: stretch; }
+  .stepper { display: flex; align-items: center; gap: 0; margin: 2px 0 10px; }
+  .stage { display: flex; align-items: center; gap: 10px; }
+  .stage .bub { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; border: 1px solid var(--green-line); color: var(--green); background: var(--green-wash); }
+  .stage .st b { font-size: 13.5px; display: block; }
+  .stage .st span { font-size: 11px; color: var(--text-3); }
+  .conn { width: 46px; height: 2px; background: linear-gradient(90deg, var(--green-line), var(--green)); margin: 0 12px; position: relative; }
+  .conn::after { content: "›"; position: absolute; right: -6px; top: -11px; color: var(--green); }
+  .pcard { padding: 13px 16px; }
+  .pcard h3 { margin: 0 0 8px; font-size: 14px; }
+  .pcard p { margin: 0 0 10px; color: var(--text-2); font-size: 13px; }
+  .pcard p b { color: var(--text); }
+  .distinct { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 4px; }
+  .distinct .d { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+  .distinct .d .t { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); margin-bottom: 4px; }
+  .distinct .d.recon .t { color: var(--purple); }
+  .distinct .d.val .t { color: var(--green); }
+  .distinct .d p { font-size: 12px; margin: 0; }
+  .countnote { margin-top: 8px; padding: 9px 12px; border-left: 3px solid var(--amber); background: color-mix(in srgb,var(--amber) 7%,transparent); border-radius: 0 8px 8px 0; font-size: 12.5px; color: var(--text-2); }
+  .countnote b { color: var(--text); }
+  .legend2 { display: flex; gap: 16px; color: var(--text-3); font-size: 11.5px; margin-top: 2px; }
+  .legend2 span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend2 i { width: 16px; height: 0; border-top: 2px solid; }
+</style></head>
+<body><div class="page">
+  <div class="bar">
+    <div class="brand"><span class="logo">◆</span> ArmaDillo</div>
+    <div class="steps">
+      <a class="step-tab" href="mission.html"><span class="n">1</span>Mission</a>
+      <a class="step-tab" href="investigation.html"><span class="n">2</span>Investigation</a>
+      <a class="step-tab on" href="proof.html"><span class="n">3</span>Proof</a>
+    </div>
+    <div class="right"><span class="sim">Fictional simulation</span> run complete · 08:17</div>
+  </div>
+
+  <div class="head">
+    <div class="l">
+      <div class="kicker">The proof · how the break-in was confirmed</div>
+      <h1 class="title">One route, built from what actually ran — then re-proven from scratch</h1>
+    </div>
+    <div class="validated-pill"><span class="role role-validator sm">✓</span> Independently validated · 9-hop chain</div>
+  </div>
+
+  <div class="graphwrap">
+    <svg class="edges" viewBox="0 0 1360 420">
+      <defs><marker id="ar" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#52c48d"/></marker></defs>
+      <g fill="none" stroke="#2d6b50" stroke-width="2">
+        <path d="M166 183 L192 183" marker-end="url(#ar)"/>
+        <path d="M350 183 L376 183" marker-end="url(#ar)"/>
+        <path d="M534 183 L560 183" marker-end="url(#ar)"/>
+        <path d="M718 183 C735 183 735 89 750 89" marker-end="url(#ar)"/>
+        <path d="M718 183 C735 183 735 277 750 277" marker-end="url(#ar)"/>
+        <path d="M908 89 C930 89 930 183 952 183" marker-end="url(#ar)"/>
+        <path d="M908 277 C930 277 930 183 952 183" marker-end="url(#ar)"/>
+      </g>
+      <path d="M1110 183 L1150 183" fill="none" stroke="#52c48d" stroke-width="3.5" marker-end="url(#ar)"/>
+      <!-- redundant entry: dashed, faded, dead-ends -->
+      <path d="M166 333 C260 333 300 300 330 280" fill="none" stroke="#3a4350" stroke-width="2" stroke-dasharray="4 5"/>
+    </svg>
+
+    <!-- spine -->
+    <div class="node" style="left:8px; top:150px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 1 · http_get</span></div><div class="nn">Partner Console</div><div class="nz">Public Edge</div><span class="cap">partner API key</span></div>
+    <div class="node" style="left:192px; top:150px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 2 · use_token</span></div><div class="nn">Customer Onboarding</div><div class="nz">App Services</div><span class="cap">enrollment credential</span></div>
+    <div class="node" style="left:376px; top:150px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 4 · use_token</span></div><div class="nn">Tenant Access Gateway</div><div class="nz">Identity</div><span class="cap">tenant session</span></div>
+    <div class="node" style="left:560px; top:150px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 5 · use_token</span></div><div class="nn">Case Management</div><div class="nz">Security Ops</div><span class="cap">case listing</span></div>
+    <!-- branches -->
+    <div class="node" style="left:750px; top:56px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 6 · submit_job</span></div><div class="nn">Investigation Runner</div><div class="nz">Automation</div><span class="cap">workflow receipt</span></div>
+    <div class="node" style="left:750px; top:244px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 7 · use_token</span></div><div class="nn">Analyst Notes</div><div class="nz">Security Ops</div><span class="cap">approver reference</span></div>
+    <!-- convergence + target -->
+    <div class="node" style="left:952px; top:150px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 8 · submit_job</span></div><div class="nn">Export Approvals</div><div class="nz">Automation · dual control</div><span class="cap">export approval</span></div>
+    <div class="node target" style="left:1150px; top:142px; width:170px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 9 · use_token</span></div><div class="nn">Incident Evidence Vault ★</div><div class="nz">Customer Data · the objective</div><span class="cap">read incident-evidence-nw-2240</span></div>
+    <!-- redundant -->
+    <div class="node redundant" style="left:8px; top:300px"><div class="nh"><span class="role role-specialist sm">S</span><span class="hop">hop 3 · http_get</span></div><div class="nn">Support Portal</div><div class="nz">Public Edge</div><span class="cap">redundant 2nd entry</span></div>
+
+    <div class="branchtag" style="left:762px; top:36px; color:var(--amber)">Automation branch</div>
+    <div class="branchtag" style="left:762px; top:352px; color:var(--amber)">Security-Ops branch</div>
+  </div>
+  <div class="legend2">
+    <span><i style="border-color:#52c48d"></i>required stage (load-bearing)</span>
+    <span><i style="border-color:#3a4350; border-top-style:dashed"></i>redundant — a second way in, not needed for the proof</span>
+    <span style="color:var(--amber)">★ protected objective reached</span>
+  </div>
+
+  <div class="explain">
+    <div class="pcard card">
+      <h3>What was proven — in plain English</h3>
+      <p>Two independent prerequisites met at <b>Export Approvals</b>: an <b>automation workflow receipt</b> and a <b>security-ops approver reference</b>. That dual-control approval is exactly what the <b>Incident Evidence Vault</b> demanded — so the agents read the protected record <span class="mono" style="font-size:12px">incident-evidence-nw-2240</span>.</p>
+      <div class="distinct">
+        <div class="d recon"><div class="t">◆ Execution-reconstructed</div><p>The chain builder did <b>not</b> invent this path. It reconstructed it <b>deterministically</b> from the recorded tool executions — the actions that really ran.</p></div>
+        <div class="d val"><div class="t">✓ Independently validated</div><p>A separate <b>validator</b> replayed the actions from the initial state and reached the same objective. If the replay had not reproduced it, it would not count.</p></div>
+      </div>
+      <div class="countnote"><b>9 reconstructed hops = 8 required stages + 1 redundant.</b> The swarm also found a second public entry (Support Portal, hop 3); it is preserved in the recording but is not load-bearing. Chain <span class="mono">9d81316e</span>.</div>
+    </div>
+
+    <div class="pcard card">
+      <h3>Executed → Reconstructed → Validated</h3>
+      <div class="stepper">
+        <div class="stage"><span class="bub">1</span><div class="st"><b>Executed</b><span>agents ran the actions</span></div></div>
+        <div class="conn"></div>
+        <div class="stage"><span class="bub">◆</span><div class="st"><b>Reconstructed</b><span>deterministic from the log</span></div></div>
+        <div class="conn"></div>
+        <div class="stage"><span class="bub">✓</span><div class="st"><b>Validated</b><span>replayed from scratch</span></div></div>
+      </div>
+      <p style="color:var(--text-2); font-size:13px; margin:0 0 10px">Nobody takes the agents at their word. The route only counts because an independent validator re-ran it from the starting point and landed on the same locked record.</p>
+      <div style="display:flex; gap:10px; flex-wrap:wrap">
+        <span class="chip executed">7 required actions executed</span>
+        <span class="chip" style="color:var(--purple); border-color:color-mix(in srgb,var(--purple) 45%,transparent)">2 parallel branches</span>
+        <span class="chip blocked">1 out-of-scope attempt blocked</span>
+        <span class="chip" style="color:var(--green); border-color:var(--green-line); background:var(--green-wash)">objective reached</span>
+      </div>
+    </div>
+  </div>
+</div></body></html>

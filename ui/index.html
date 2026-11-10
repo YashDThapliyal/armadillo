@@ -4,156 +4,79 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>ArmaDillo</title>
+  <title>Armadillo</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
 </head>
-<body data-view="overview">
-  <header class="topbar">
-    <a class="brand" href="./" aria-label="ArmaDillo home">
-      <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-        <path d="M8 23c0-8 6-14 14-14 6 0 10 3 12 8l4 2-4 4c-1 6-6 9-13 9H9l-5-4 4-5Z"/>
-        <path d="M13 13c2 2 3 5 3 9M19 10c2 3 3 7 3 12M26 11c2 3 3 6 3 10"/>
-        <circle cx="30" cy="16" r="1.2"/>
-      </svg>
-      <span class="brand-name">ArmaDillo</span>
-    </a>
-    <nav class="primary-nav" aria-label="Views">
-      <button class="nav-item active" type="button" data-view="overview" aria-current="page">Overview</button>
-      <button class="nav-item" type="button" data-view="network">Network</button>
-      <button class="nav-item" type="button" data-view="swarm">Swarm</button>
-      <button class="nav-item" type="button" data-view="findings">Findings</button>
-    </nav>
-    <div class="run-meta">
-      <div id="run-controls" class="run-controls" hidden>
-        <label class="run-pick"><span class="sr-only">Run</span><select id="run-picker" aria-label="Choose a run"></select></label>
-        <button id="new-run" class="icon-button" type="button" hidden title="Start a new run" aria-label="Start a new run">+</button>
-        <button id="chaos" class="icon-button danger" type="button" hidden disabled title="Kill a worker" aria-label="Kill a worker">×</button>
-        <span id="chaos-reason" class="sr-only" role="status"></span>
+<body>
+  <main class="stage">
+    <section class="panel network-panel" aria-labelledby="network-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <h1 id="network-title">Network exploration</h1>
+          <p id="objective" class="objective"></p>
+        </div>
+        <p id="caption" class="caption" role="status" aria-live="off"></p>
+      </header>
+      <div id="network" class="network-canvas"></div>
+      <div class="network-key" aria-label="Legend for the network">
+        <span class="key"><i class="key-ghost"></i>Not yet discovered</span>
+        <span class="key"><i class="key-agent"></i>Agent</span>
+        <span class="key"><i class="key-line inferred"></i>Inferred link</span>
+        <span class="key"><i class="key-line path"></i>Replayed path</span>
       </div>
-      <button id="rewind" class="text-button" type="button" hidden>Rewind</button>
-      <span id="conn" class="status-pill" data-state="idle">idle</span>
-      <span id="run-status" class="sr-only">idle</span>
-      <span id="run-title" class="run-title">Waiting for a run</span>
-      <span id="elapsed" class="elapsed">00:00</span>
-    </div>
-  </header>
-
-  <main class="workspace">
-    <aside class="controller" aria-label="Swarm Controller">
-      <section class="controller-head">
-        <span class="controller-icon" id="controller-icon"></span>
-        <div>
-          <h2 title="Agents queue follow-up tasks when they finish, workers claim tasks from a shared queue, and a supervisor rules on each action.">Orchestrator</h2>
-          <p id="controller-summary">Waiting for a run</p>
-        </div>
-      </section>
-      <div id="worker-strip" class="worker-strip" aria-label="Workers"></div>
-      <section class="side-section decisions">
-        <h3>Recent decisions</h3>
-        <div class="side-scroll"><ol id="decision-list" class="decision-list"></ol></div>
-      </section>
-      <section id="stream" class="side-section activity" aria-labelledby="stream-title">
-        <div class="activity-head">
-          <h3 id="stream-title">Live activity</h3>
-          <div id="stream-filters" class="stream-filters" role="group" aria-label="Filter activity"></div>
-        </div>
-        <div id="stream-scroll" class="side-scroll"><ol id="stream-list" class="stream-list"></ol></div>
-        <button class="history-link" type="button" data-history>Full history</button>
-      </section>
-    </aside>
-
-    <section class="center" aria-label="Main view">
-      <section id="page-network" class="network-panel" aria-labelledby="network-title">
-        <div class="panel-head">
-          <h1 id="network-title">Network</h1>
-          <div class="legend" aria-label="Legend">
-            <span><i class="key-dot active"></i>Agent working</span>
-            <span><i class="key-dot seen"></i>Seen</span>
-            <span><i class="key-dot unseen"></i>Not yet seen</span>
-            <span><i class="key-star">★</i>Weakness reported</span>
-          </div>
-          <div class="canvas-actions">
-            <span id="source-note" class="source-note"></span>
-            <button id="zoom-out" class="tool-button" type="button" aria-label="Zoom out">−</button>
-            <button id="zoom-fit" class="tool-button" type="button">Fit</button>
-            <button id="zoom-in" class="tool-button" type="button" aria-label="Zoom in">+</button>
-          </div>
-        </div>
-        <div id="orchestrator-band" class="orch-band">
-          <span class="orch-core" aria-hidden="true">
-            <svg class="orch-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><circle cx="12" cy="12" r="8.2" class="orch-ring"/><path d="M12 4.2v3.4M12 16.4v3.4M4.2 12h3.4M16.4 12h3.4"/></svg>
-          </span>
-          <div class="orch-text">
-            <strong>Orchestrator</strong>
-            <span id="orch-now" class="orch-now" role="status">launches the agents and routes them into the network</span>
-          </div>
-          <span id="orch-goal" class="orch-goal"></span>
-          <span class="orch-flow" aria-hidden="true"></span>
-        </div>
-        <div id="cy" class="atlas" aria-live="off"></div>
-        <div id="chapter-bar" class="chapter-bar" aria-label="Guided demo chapters" hidden>
-          <div id="ch-main" class="ch-main">
-            <button id="ch-prev" class="ch-nav" type="button" aria-label="Previous chapter">‹</button>
-            <div id="ch-track" class="ch-track" role="tablist"></div>
-            <button id="ch-next" class="ch-nav" type="button" aria-label="Next chapter">›</button>
-          </div>
-          <button id="ch-mode" class="ch-mode" type="button">Explore mode</button>
-        </div>
-        <div id="replay-bar" class="replay-bar" aria-label="Replay controls" hidden>
-          <button id="play" class="play-button" type="button" aria-label="Play replay">▶</button>
-          <button id="step-back" class="step-button" type="button" aria-label="Previous event">‹</button>
-          <button id="step-fwd" class="step-button" type="button" aria-label="Next event">›</button>
-          <div class="scrub">
-            <input id="scrubber" type="range" min="0" max="0" value="0" step="1" aria-label="Timeline position">
-            <div id="markers" class="markers" aria-hidden="true"></div>
-          </div>
-          <span id="pos-label" class="pos">00:00 / 00:00</span>
-          <label class="speed"><span class="sr-only">Playback speed</span>
-            <select id="speed" aria-label="Playback speed">
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="5">5×</option>
-            </select>
-          </label>
-          <button class="text-button" type="button" data-history>History</button>
-          <button id="go-live" class="text-button live" type="button" hidden>Back to live</button>
-        </div>
-      </section>
-      <section id="page-swarm" class="page" hidden aria-label="Swarm"></section>
-      <section id="page-findings" class="page" hidden aria-label="Findings"></section>
-
-      <div id="timeline-drawer" class="history" hidden role="dialog" aria-label="Full history">
-        <div class="drawer-head">
-          <strong id="integrity-label">Ordered event log</strong>
-          <div class="drawer-actions">
-            <button class="drawer-tab active" data-drawer-panel="events" type="button">Events</button>
-            <button class="drawer-tab" data-drawer-panel="transcript" type="button">Transcript</button>
-            <button id="report-btn" class="text-button" type="button">Final report</button>
-            <button id="history-close" class="tool-button" type="button" aria-label="Close history">×</button>
-          </div>
-        </div>
-        <div class="history-body">
-          <ol id="event-list" class="event-list"></ol>
-          <div id="transcript-body" class="transcript-body" hidden></div>
-        </div>
-      </div>
-      <section id="report" class="report" hidden aria-label="Final report">
-        <button id="report-close" class="text-button" type="button">Back</button>
-        <div id="report-body"></div>
-      </section>
+      <aside id="host-inspector" class="inspector" hidden aria-label="Selected host or agent"></aside>
     </section>
 
-    <aside id="inspector" class="inspector" aria-label="Inspector" hidden>
-      <div class="inspector-head">
-        <div id="inspector-title" class="inspector-title"></div>
-        <button id="inspector-close" class="tool-button" type="button" aria-label="Close inspector">×</button>
+    <section class="panel evidence-panel" aria-labelledby="evidence-title">
+      <header class="panel-head">
+        <div class="panel-title evidence-title-row">
+          <h2 id="evidence-title">Evidence and attack reconstruction</h2>
+          <div id="evidence-tabs" class="tabs" role="tablist" hidden>
+            <button id="tab-evidence" class="tab" type="button" role="tab" aria-selected="true">Evidence</button>
+            <button id="tab-briefing" class="tab" type="button" role="tab" aria-selected="false">Briefing</button>
+          </div>
+        </div>
+        <div class="status-row">
+          <div id="verdict" class="verdict" role="status" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10.5 4 4 8-9"/></svg>
+            <span id="verdict-text"></span>
+          </div>
+          <p id="headline" class="caption" role="status" aria-live="off"></p>
+        </div>
+      </header>
+      <div id="evidence-view" class="evidence-view">
+        <div id="evidence" class="evidence-canvas"></div>
+        <div class="evidence-key" aria-label="Legend for the evidence">
+          <span class="key"><i class="key-dot observed"></i>Observed</span>
+          <span class="key"><i class="key-line inferred"></i>Inferred</span>
+          <span class="key"><i class="key-dot validated"></i>Validated</span>
+        </div>
       </div>
-      <div id="inspector-body" class="inspector-body"></div>
-    </aside>
+      <div id="briefing" class="briefing-view" role="tabpanel" hidden></div>
+      <aside id="evidence-inspector" class="inspector" hidden aria-label="Selected finding"></aside>
+    </section>
   </main>
-  <div id="error-banner" class="error-banner" hidden role="alert"></div>
+
+  <footer class="controls" aria-label="Replay controls">
+    <button id="play" class="control primary" type="button" aria-label="Play">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path id="play-glyph" d="M4 2.500v11l9-5.500Z"/></svg>
+    </button>
+    <button id="restart" class="control" type="button" aria-label="Restart" title="Restart">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3v4h4M3.400 7A5.300 5.300 0 1 1 3 9.500" class="stroke"/></svg>
+    </button>
+    <div class="speeds" role="group" aria-label="Playback speed">
+      <button class="speed" type="button" data-speed="1" aria-pressed="true">1×</button>
+      <button class="speed" type="button" data-speed="2" aria-pressed="false">2×</button>
+      <button class="speed" type="button" data-speed="4" aria-pressed="false">4×</button>
+    </div>
+    <div class="scrub">
+      <input id="scrubber" type="range" min="0" max="0" value="0" step="1" aria-label="Replay position">
+      <div id="milestones" class="milestones"></div>
+    </div>
+    <span id="clock" class="clock" title="Time in the recorded run">00:00 / 00:00</span>
+  </footer>
+  <div id="error" class="error" role="alert" hidden></div>
 </body>
 </html>

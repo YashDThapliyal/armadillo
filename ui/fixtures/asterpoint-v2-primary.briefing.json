@@ -1,0 +1,51 @@
+{
+ "executive": "Starting from a public debug page, Armadillo reached a customer's confidential incident report, and an independent validator confirmed every step.",
+ "steps": [
+  {
+   "hops": [
+    "partner-key-disclosure"
+   ],
+   "text": "A partner console's debug page leaked an API key."
+  },
+  {
+   "hops": [
+    "partner-onboarding-enrollment"
+   ],
+   "text": "That key opened an onboarding record containing a broker credential."
+  },
+  {
+   "hops": [
+    "tenant-session-mint"
+   ],
+   "text": "The credential was exchanged for a session acting as the customer, Northwind."
+  },
+  {
+   "hops": [
+    "case-binding",
+    "investigation-receipt",
+    "analyst-approver"
+   ],
+   "text": "That session exposed the customer's open case and let the agent start an investigation run and read the analyst's notes."
+  },
+  {
+   "hops": [
+    "export-dual-control"
+   ],
+   "text": "The run receipt and the approver reference from those notes satisfied the two-part export approval."
+  },
+  {
+   "hops": [
+    "evidence-vault-read"
+   ],
+   "text": "With that approval, the evidence vault released the report."
+  }
+ ],
+ "impact": "No single flaw reached the report. A leaked debug key, chained through trusted internal services, defeated a control designed to require two separate approvals. Armadillo found that path on its own and proved it end to end.",
+ "assurance": "Armadillo only counts what it can prove. The swarm also found a second route through Support Tickets, but it was never independently validated, so it isn't counted. When an agent tried to reach an out-of-scope vendor, the supervisor blocked it.",
+ "limitations": [],
+ "model": "gpt-6.1-sol",
+ "run_id": "run-asterpoint-v2-mixed-final-1337",
+ "chain_id": "9d81316ec7571ab41abdc6e0208f26a0217db8b91d5e30849ff9273568f32b2d",
+ "evidence_revision": "845df4e6",
+ "payload_sha256": "b9cd2aa61747a45cda23aa087d67d96ea88c19d5596ae9cb7e63fe2c28701514"
+}

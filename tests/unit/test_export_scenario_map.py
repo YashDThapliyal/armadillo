@@ -24,8 +24,10 @@ PUBLISHED = ROOT / "ui" / "scenarios" / "acme_corp.json"
 def test_only_allowlisted_fields_leave_the_scenario() -> None:
     built = export_scenario_map.build_map(SCENARIO)
     assert set(built) == {"name", "objective", "zones", "hosts"}
-    # ``display`` is a human-readable title-case of the safe id (a mechanical transform), not route data.
-    assert all(set(host) == {"id", "display", "hostname", "zone", "in_scope"} for host in built["hosts"])
+    # ``display`` is a human-readable title-case of the safe id (a mechanical transform), not
+    # route data.
+    host_keys = {"id", "display", "hostname", "zone", "in_scope"}
+    assert all(set(host) == host_keys for host in built["hosts"])
     assert all(set(zone) == {"name", "display", "in_scope"} for zone in built["zones"])
     # The objective is the goal (host + target capability), the destination only.
     assert set(built["objective"]) == {"host", "capability"}

@@ -1,660 +1,487 @@
-// One event stream, one reducer, one visual state model for live mode and deterministic replay.
-import { fetchConfig, fetchTranscript } from "./api.js";
-import { Atlas } from "./atlas.js";
+// ArmaDillo: one event log, one reducer, one investigation model. Both panels read the model at the
+// playhead, so seeking re-derives the screen from events rather than replaying animations.
 import { parseScenarioMap, scenarioMapUrl } from "./board.js";
-import { buildBriefing } from "./briefing.js";
-import { chapterAt, chapters } from "./chapters.js";
-import { renderController } from "./controller.js";
-import { clear, el, installPressRescue, onPress } from "./dom.js";
-import { icon } from "./icons.js";
-import { renderInspector } from "./inspector.js";
-import { createNarrator } from "./narrative.js";
-import { renderFindingsPage, renderSwarmPage } from "./pages.js";
-import { RunControls } from "./runs.js";
+import { renderBriefing } from "./briefing_view.js";
+import { EvidenceView } from "./evidence_view.js";
+import { renderAgentInspector, renderCardInspector, renderHostInspector, hostName } from "./inspectors.js";
+import { buildIndex, capabilityLabel } from "./investigation_index.js";
+import { investigationAt, relatedTo } from "./investigation.js";
+import { layoutEvidence, layoutNetwork } from "./layouts.js";
+import { briefingFor } from "./narration.js";
+import { NetworkView } from "./network_view.js";
+import { captionAt, clockAt, directedPace, displayHost, isSafeSource } from "./playback.js";
 import { createSource, HistorySource, WebSocketSource } from "./sources.js";
-import { eventIntegrity, orderEvents, parseJsonl, reduce, replay } from "./state.js";
-import { renderStream, STREAM_FILTERS, streamRows } from "./stream.js";
-import { renderHeader, renderReport, renderTranscriptPanel } from "./views.js";
+import { orderEvents, parseJsonl, reduce, replay } from "./state.js";
 
-const BASE_TICK_MS = 520;
-const LIVE_RENDER_MS = 90;
-const LIVE_MARKERS_MS = 1000;
-const MAP_HOLD_MS = 1600;
-const MAP_FETCH_TIMEOUT_MS = 5000;
-// The flagship Armadin demo opens on the genuine, live-validated AsterPoint v2 run (run
-// asterpoint-v2-mixed-final-1337): its run_started names scenario asterpoint_security_v2, so the
-// board loads scenarios/asterpoint_security_v2.json and the briefing is drawn from that safe map.
-// ?source= overrides it (e.g. the older fixtures/events_sample.jsonl the unit tests use).
 const DEFAULT_SOURCE = "fixtures/asterpoint-v2-primary.jsonl";
+const FETCH_TIMEOUT_MS = 5000;
+const ARRIVAL_MS = 1500;
+const CLIMAX_MS = 2200;
+const BRIEFING_DELAY_MS = 3600;
+const BASE_TRAVEL_MS = 760;
+const BASE_SWEEP_MS = 1500;
+const WORK_MOTION_RATE = 4;
+const LIVE_RENDER_MS = 120;
+const INSPECTOR_MARGIN = 28;
+const PLAY_GLYPH = "M4 2.500v11l9-5.500Z";
+const PAUSE_GLYPH = "M4 2.500h3v11H4zM9 2.500h3v11H9z";
+
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
 const ui = {
-  events: [], pos: 0, playing: false, timer: null, selection: null, view: "overview",
-  live: false, following: false, rewinding: false, source: null, renderTimer: null, stateAt: 0,
-  reportAuto: params.get("report") === "1", drawerOpen: false, drawerPanel: "events",
-  streamFilter: "agents", streamKey: null, decisionKey: null,
-  map: null, mapFor: null, mapLoading: Promise.resolve(), introTimer: null,
-  narrator: null, narratorMap: null, narrated: 0, narratedLast: null, sourceNote: "", markersAt: 0,
-  guided: params.get("guided") !== "0", chapters: [], chaptersFor: null, chapterKey: null,
+  events: [], pos: 0, speed: Number(params.get("speed")) || 1, playing: false, timer: null, live: false, ended: false,
+  provenance: null, cachedBriefing: null, rawMap: null, map: null, index: null, pace: { delays: [], modes: [] }, paceMode: "observe",
+  selection: null, tab: "evidence", tabChosen: false, expanded: new Set(), briefingKey: null,
+  arrivals: new Map(), seenCards: new Set(), seenEdges: new Set(), wasValidated: false,
+  climaxTimer: null, briefingTimer: null, liveTimer: null, sizes: null, supportLoaded: false, liveShape: null,
 };
-
-// Short pill labels for the guided-demo chapter strip, keyed by the chapter ids chapters.js emits.
-// The chapters themselves (and their event anchors) are the authority; these only shorten the names.
-const CHAPTER_SHORT = {
-  briefing: "Briefing", discovery: "Discovery", identity: "Identity", parallel: "Parallel",
-  convergence: "Convergence", evidence: "Evidence", reconstructed: "Reconstructed", validated: "Validated",
-};
-
-let graph;
 let state = replay([], 0);
+let stateAt = 0;
+let model = null;
+const network = new NetworkView($("network"), select);
+const evidence = new EvidenceView($("evidence"), select);
 
 function showError(message) {
-  $("error-banner").textContent = message;
-  $("error-banner").hidden = false;
+  $("error").textContent = message;
+  $("error").hidden = false;
 }
 
-function clearError() { $("error-banner").hidden = true; }
-
-function setConnection(text) {
-  $("conn").textContent = text;
-  $("conn").dataset.state = text;
-}
-
-function setView(view) {
-  ui.view = view;
-  document.body.dataset.view = view;
-  document.querySelectorAll(".nav-item").forEach((item) => {
-    const active = item.dataset.view === view;
-    item.classList.toggle("active", active);
-    item.setAttribute("aria-current", active ? "page" : "false");
-  });
-  $("page-network").hidden = view === "swarm" || view === "findings";
-  $("page-swarm").hidden = view !== "swarm";
-  $("page-findings").hidden = view !== "findings";
-  ui.pageKey = null;
-  render();
-}
-
-function renderSelection() {
-  const open = Boolean(ui.selection);
-  $("inspector").hidden = !open;
-  document.body.classList.toggle("inspector-open", open);
-  renderInspector(state, ui.selection, select, renderSelection);
-}
-
-function isContinuous() {
-  return ui.playing || (ui.live && ui.following);
-}
-
-function select(selection) {
-  ui.selection = selection;
-  renderSelection();
-  renderPages(true);
-  renderActivity();
-  graph.sync(state, selection, isContinuous());
-}
-
-function eventLabel(event) {
-  const payload = event.payload ?? {};
-  const labels = {
-    run_started: `Run started: ${payload.scenario ?? "scenario"}`,
-    run_finished: `Run ${payload.status ?? "finished"}`,
-    worker_started: "Worker joined",
-    worker_stopped: `Worker stopped: ${payload.reason ?? "no reason recorded"}`,
-    task_enqueued: `${payload.task_type ?? "Task"} queued${payload.subject ? `: ${payload.subject}` : ""}`,
-    task_claimed: `${payload.task_type ?? "Task"} claimed by a worker`,
-    task_completed: `${payload.task_type ?? "Task"} completed`,
-    task_returned: `Assignment returned: ${payload.reason ?? "no reason recorded"}`,
-    agent_step: payload.summary ?? "Agent step",
-    supervisor_decision: `${payload.decision ?? "Decision"}: ${payload.tool ?? "tool"} ${payload.target ?? ""}`,
-    tool_executed: `${payload.tool ?? "Tool"} ${payload.target ?? ""}: ${payload.status ?? ""}`,
-    node_upserted: `${payload.label ?? "Node"}: ${payload.status ?? "observed"}`,
-    edge_upserted: `${String(payload.kind ?? "relationship").replaceAll("_", " ")} observed`,
-    finding_recorded: payload.title ?? "Finding recorded",
-    chain_proposed: `Attack chain reported, ${payload.hops?.length ?? 0} steps`,
-    chain_validated: "Attack chain independently validated",
-    chain_rejected: "Attack chain rejected",
-    chaos_injected: `${payload.kind ?? "Chaos"} injected`,
-  };
-  return labels[event.type] ?? event.type.replaceAll("_", " ");
-}
-
-function eventSelection(event) {
-  const payload = event.payload ?? {};
-  if (["task_claimed", "agent_step", "tool_executed", "supervisor_decision", "task_completed", "task_returned"].includes(event.type)) {
-    return payload.task_id ? { kind: "agent", id: payload.task_id } : null;
-  }
-  if (event.type === "node_upserted") return { kind: "node", id: payload.node_id };
-  if (event.type === "edge_upserted") return { kind: "edge", id: payload.edge_id };
-  if (event.type === "finding_recorded") return { kind: "finding", id: payload.finding_id };
-  if (["chain_proposed", "chain_validated", "chain_rejected"].includes(event.type)) {
-    return payload.chain_id ? { kind: "chain", id: payload.chain_id } : null;
-  }
-  return null;
-}
-
-async function fetchScenarioMap(name) {
-  const url = scenarioMapUrl(name);
-  if (!url) return null;
+async function fetchJson(url) {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(MAP_FETCH_TIMEOUT_MS) });
-    if (!response.ok) { console.info(`No network map for ${name}: HTTP ${response.status}`); return null; }
-    const map = parseScenarioMap(await response.json());
-    if (!map) console.error(`Ignored a malformed network map for ${name}`);
-    return map;
+    const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    return response.ok ? await response.json() : null;
   } catch (error) {
-    console.info(`No network map for ${name}: ${error.message}`);
+    console.info(`Optional file ${url} was not loaded: ${error.message}`);
     return null;
   }
 }
 
-// The board draws the scenario's map as soon as the scenario is known. Without a map it simply
-// builds up from events, so a scenario with no published map still works.
-function loadScenarioMap(name) {
-  if (!name || ui.mapFor === name) return ui.mapLoading;
-  ui.mapFor = name;
-  ui.mapLoading = fetchScenarioMap(name).then((map) => {
-    if (ui.mapFor !== name) return;
-    ui.map = map;
-    render();
+// A run with no published map still gets a stable board, built only from what its events recorded.
+function mapFromEvents(events) {
+  const started = events.find((event) => event.type === "run_started")?.payload ?? {};
+  const hosts = new Map();
+  events.forEach((event) => {
+    if (event.type === "node_upserted" && event.payload?.kind === "host" && event.payload?.zone) {
+      hosts.set(event.payload.label, { id: event.payload.label, display: null, hostname: null, zone: event.payload.zone, inScope: true });
+    }
   });
-  return ui.mapLoading;
+  const inScope = started.zones ?? [...new Set([...hosts.values()].map((host) => host.zone))];
+  return {
+    name: started.scenario ?? "run",
+    objective: null,
+    zones: [
+      ...inScope.map((name) => ({ name, display: null, inScope: true })),
+      ...(started.out_of_scope_zones ?? []).map((name) => ({ name, display: null, inScope: false })),
+    ],
+    hosts: [...hosts.values()],
+  };
 }
 
-function clearIntro() {
-  clearTimeout(ui.introTimer);
-  ui.introTimer = null;
-  graph?.setIntro(false);
+function rebuildIndex() {
+  ui.map = ui.rawMap ?? mapFromEvents(ui.events);
+  ui.index = buildIndex(ui.events, ui.provenance, ui.map);
+  ui.pace = directedPace(ui.events, ui.index);
+  state = replay(ui.events, ui.pos);
+  stateAt = ui.pos;
 }
 
-function showBriefing(onBegin) {
-  document.querySelector(".briefing")?.remove();
-  const overlay = buildBriefing(ui.map, { live: ui.live }, () => { overlay.remove(); onBegin(); });
-  document.body.append(overlay);
-}
-
-function playAfterMap() {
-  if (!ui.map) { play(); return; }
-  seek(0);
-  graph.setIntro(true);
-  // The briefing holds the run at the start until the viewer chooses to begin, so they get context
-  // before the swarm moves. ?brief=0 keeps the old timed intro for anyone who wants to skip it.
-  if (params.get("brief") === "0") {
-    ui.introTimer = setTimeout(() => { clearIntro(); play(); }, MAP_HOLD_MS);
-    return;
-  }
-  showBriefing(() => { clearIntro(); play(); });
-}
-
-function stateAt(pos) {
-  if (pos < ui.stateAt) state = replay(ui.events, pos);
-  else for (let index = ui.stateAt; index < pos; index += 1) state = reduce(state, ui.events[index]);
-  ui.stateAt = pos;
-  if ((state.map ?? null) !== ui.map) state = { ...state, map: ui.map };
+function stateFor(pos) {
+  if (pos < stateAt) state = replay(ui.events, pos);
+  else for (let cursor = stateAt; cursor < pos; cursor += 1) state = reduce(state, ui.events[cursor]);
+  stateAt = pos;
   return state;
 }
 
-function clockAt(position) {
-  const start = (ui.events.find((item) => item.type === "run_started") ?? ui.events[0])?.occurred_at;
-  const event = ui.events[Math.min(position, ui.events.length) - 1];
-  if (!start || !event?.occurred_at) return "00:00";
-  const seconds = Math.max(0, Math.round((Date.parse(event.occurred_at) - Date.parse(start)) / 1000));
-  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+function buildPanels() {
+  if (!ui.index) return;
+  const left = $("network").getBoundingClientRect();
+  const right = $("evidence").getBoundingClientRect();
+  if (!left.width || !right.width) return;
+  network.build(ui.map, layoutNetwork(ui.map, { width: left.width, height: left.height }));
+  evidence.build(ui.map, layoutEvidence(ui.index.cards, ui.index.edges, { width: right.width, height: right.height - 8 }), right.width, ui.index.edges);
+  ui.sizes = { left: left.width, right: right.width };
 }
 
-// Live events usually append, so only new ones are told. A late event that lands earlier in the log
-// changes what came before it, and that retells the story from the start.
-function narrative() {
-  const extendsPrior = ui.narrator && ui.narratorMap === ui.map && ui.events.length >= ui.narrated
-    && (ui.narrated === 0 || ui.events[ui.narrated - 1] === ui.narratedLast);
-  if (!extendsPrior) {
-    // Rebuild when the scenario map arrives (async) so the story retells with friendly names.
-    ui.narrator = createNarrator(ui.map);
-    ui.narratorMap = ui.map;
-    ui.narrated = 0;
-  }
-  ui.events.slice(ui.narrated).forEach(ui.narrator.append);
-  ui.narrated = ui.events.length;
-  ui.narratedLast = ui.events.at(-1) ?? null;
-  return ui.narrator.story();
-}
-
-function renderTimeline() {
-  const max = ui.events.length;
-  const showBar = !ui.live || ui.rewinding;
-  $("replay-bar").hidden = !showBar;
-  $("rewind").hidden = !ui.live || ui.rewinding;
-  $("go-live").hidden = !ui.live;
-  $("scrubber").max = String(max);
-  $("scrubber").value = String(ui.pos);
-  $("pos-label").textContent = `${clockAt(ui.pos)} / ${clockAt(max)}`;
-  $("pos-label").title = `Event ${ui.pos} of ${max}`;
-  $("play").classList.toggle("playing", ui.playing);
-  $("play").textContent = ui.playing ? "‖" : "▶";
-  $("play").setAttribute("aria-label", ui.playing ? "Pause replay" : "Play replay");
-  const atEnd = !ui.live && max > 0 && ui.pos === max;
-  const base = state.reconstructed ? "Rebuilt from a saved trace" : ui.sourceNote;
-  $("source-note").textContent = atEnd && !state.finished ? "Log ends before the run finished" : base;
-}
-
-// Guided-demo chapters are recomputed once the (async) scenario map arrives; the event stream is
-// fixed for a replay, so after that they are stable.
-function syncChapters() {
-  if (ui.map && ui.chaptersFor !== ui.map) {
-    ui.chapters = chapters(ui.events, ui.map);
-    ui.chaptersFor = ui.map;
-    ui.chapterKey = null;
-  }
-}
-
-// Seek to a chapter's authentic event position. Pausing first so the moment holds on screen.
-function jumpToChapter(chapter) {
-  if (!chapter) return;
-  stop();
-  ui.rewinding = ui.live;
-  ui.following = false;
-  seek(chapter.at);
-}
-
-function renderChapterBar() {
-  syncChapters();
-  const bar = $("chapter-bar");
-  const list = ui.chapters;
-  // The guided strip belongs on a replay (or a rewound live tail) that has real milestones to move
-  // between -- never on the live-growing tail, where "chapters" would be guessing at the future.
-  const available = (!ui.live || ui.rewinding) && list.length > 1;
-  bar.hidden = !available;
-  document.body.classList.toggle("guided", available && ui.guided);
-  if (!available) return;
-  $("ch-main").hidden = !ui.guided;
-  $("ch-mode").textContent = ui.guided ? "Explore mode" : "Guided demo";
-  $("ch-mode").setAttribute("aria-pressed", String(!ui.guided));
-  const current = chapterAt(list, ui.pos);
-  const key = JSON.stringify([list.map((c) => c.id), current?.id, ui.guided]);
-  if (key === ui.chapterKey) return;
-  ui.chapterKey = key;
-  const track = clear($("ch-track"));
-  list.forEach((chapter, i) => {
-    const active = chapter.id === current?.id;
-    track.append(el("button", {
-      class: `ch-pill${active ? " active" : ""}`,
-      attrs: { type: "button", role: "tab", "aria-selected": String(active), title: chapter.note },
-      onclick: () => jumpToChapter(chapter),
-    }, [
-      el("span", { class: "ch-step", text: String(i + 1) }),
-      el("span", { class: "ch-name", text: CHAPTER_SHORT[chapter.id] ?? chapter.title }),
-    ]));
-  });
-}
-
-function renderDecisions() {
-  const key = JSON.stringify([ui.pos, ui.events.length, state.counts, Object.keys(state.workers).length, Boolean(state.map)]);
-  if (key === ui.decisionKey) return;
-  ui.decisionKey = key;
-  const story = narrative();
-  // The latest story beat that has happened by the playhead -- the plain-English "what's happening
-  // now" the mission strip shows. Live follows the newest; replay follows the scrubbed position.
-  const reached = ui.live ? story : story.filter((item) => (item.index ?? 0) < ui.pos);
-  const now = reached.at(-1) ?? null;
-  const nowEl = $("orch-now");
-  if (nowEl) nowEl.textContent = now ? now.text : "launches the agents and routes them into the network";
-  const scroller = $("decision-list").parentElement;
-  const before = scroller.scrollHeight;
-  const { scrollTop } = scroller;
-  renderController(state, story, ui.pos, select);
-  scroller.scrollTop = scrollTop > 0 ? scrollTop + scroller.scrollHeight - before : 0;
-}
-
-function renderActivity() {
-  const key = JSON.stringify([ui.streamFilter, state.feed.length, state.feed.at(-1)?.seq ?? null, ui.selection]);
-  if (key === ui.streamKey) return;
-  ui.streamKey = key;
-  renderStream($("stream-list"), streamRows(state, ui.streamFilter), ui.selection, select);
-}
-
-function renderPages(force = false) {
-  const key = JSON.stringify([ui.view, ui.pos, ui.events.length]);
-  if (!force && key === ui.pageKey) return;
-  ui.pageKey = key;
-  if (ui.view === "swarm") renderSwarmPage(state, ui.selection, select);
-  if (ui.view === "findings") renderFindingsPage(state, ui.selection, select);
-}
-
-function setStreamFilter(filter) {
-  ui.streamFilter = filter;
-  document.querySelectorAll(".stream-filter").forEach((button) => {
-    const active = button.dataset.filter === filter;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", String(active));
-  });
-  $("stream-scroll").scrollTop = 0;
-  renderActivity();
-}
-
-function bindStream() {
-  for (const [filter, label] of STREAM_FILTERS) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "stream-filter";
-    button.dataset.filter = filter;
-    button.textContent = label;
-    button.addEventListener("click", () => setStreamFilter(filter));
-    $("stream-filters").append(button);
-  }
-}
-
-function markerKind(event) {
-  if (event.type === "task_claimed") return "dispatch";
-  if (event.type === "finding_recorded" && ["weakness", "credential"].includes(event.payload?.kind)) return "finding";
-  if (event.type === "chain_validated") return "validated";
-  if (event.type === "chain_rejected" || event.type === "chain_proposed") return "chain";
-  if (event.type === "supervisor_decision" && event.payload?.decision === "deny") return "blocked";
-  return null;
-}
-
-function renderMarkers() {
-  const markers = $("markers");
-  markers.replaceChildren();
-  const total = Math.max(1, ui.events.length);
-  ui.events.forEach((event, index) => {
-    const kind = markerKind(event);
-    if (!kind) return;
-    const marker = document.createElement("span");
-    marker.className = `marker ${kind}`;
-    marker.style.left = `${((index + 1) / total) * 100}%`;
-    markers.append(marker);
-  });
-}
-
-function renderEventList() {
-  if (!ui.drawerOpen) return;
-  const list = $("event-list");
-  list.replaceChildren();
-  ui.events.forEach((event, index) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `event-button ${index + 1 === ui.pos ? "current" : ""}`;
-    const time = document.createElement("time");
-    time.textContent = clockAt(index + 1);
-    const type = document.createElement("span");
-    type.className = "event-type";
-    type.textContent = event.type.replaceAll("_", " ");
-    const copy = document.createElement("span");
-    copy.textContent = eventLabel(event);
-    button.append(time, type, copy);
-    onPress(button, () => {
-      stop();
-      ui.following = false;
-      ui.rewinding = ui.live;
-      seek(index + 1);
-      const selection = eventSelection(event);
-      if (selection) select(selection);
-    });
-    const item = document.createElement("li");
-    item.append(button);
-    list.append(item);
-  });
-  const integrity = eventIntegrity(ui.events);
-  $("integrity-label").textContent = integrity.complete && integrity.hasSequence
-    ? "Full history" : `Partial history, ${integrity.gaps} missing sequence ${integrity.gaps === 1 ? "entry" : "entries"}`;
-}
-
-function render() {
-  stateAt(ui.pos);
-  renderHeader(state);
-  renderDecisions();
-  renderActivity();
-  renderSelection();
-  renderPages();
-  renderReport(state);
-  if (ui.view === "overview" || ui.view === "network") graph.sync(state, ui.selection, isContinuous());
-  renderTimeline();
-  renderChapterBar();
-  renderEventList();
-}
-
-function seek(position) {
-  ui.pos = Math.max(0, Math.min(position, ui.events.length));
-  ui.following = ui.live && ui.pos === ui.events.length && ui.following;
+function select(selection) {
+  ui.selection = selection;
   render();
 }
 
-function stop() {
-  clearIntro();
-  ui.playing = false;
-  clearInterval(ui.timer);
-  ui.timer = null;
-  renderTimeline();
+function markArrivals(animate) {
+  const now = performance.now();
+  [...ui.arrivals.entries()].filter(([, expiry]) => expiry < now).forEach(([id]) => ui.arrivals.delete(id));
+  const note = (items, seen) => items.forEach((item) => {
+    if (!seen.has(item.id) && animate) ui.arrivals.set(item.id, now + ARRIVAL_MS);
+  });
+  note(model.cards, ui.seenCards);
+  note(model.edges, ui.seenEdges);
+  ui.seenCards = new Set(model.cards.map((card) => card.id));
+  ui.seenEdges = new Set(model.edges.map((edge) => edge.id));
+}
+
+// The inspector takes whichever end of the panel leaves the selected card in view.
+function placeCardInspector(inspector, cardId) {
+  const box = evidence.boxOf(cardId);
+  const canvas = $("evidence");
+  if (!box) return;
+  const cardBottom = box.y + box.h - canvas.scrollTop;
+  inspector.classList.toggle("at-top", cardBottom + inspector.offsetHeight + INSPECTOR_MARGIN > canvas.clientHeight);
+}
+
+function renderInspectors() {
+  const left = $("host-inspector");
+  const right = $("evidence-inspector");
+  const selection = ui.selection;
+  const ctx = { model, state, map: ui.map, select };
+  const card = selection?.kind === "card" ? model.cards.find((item) => item.id === selection.id) : null;
+  const host = selection?.kind === "host" ? model.hosts.find((item) => item.id === selection.id) : null;
+  const agent = selection?.kind === "agent" ? model.agents.find((item) => item.id === selection.id) : null;
+  right.hidden = !card || ui.tab !== "evidence";
+  left.hidden = !host && !agent;
+  if (card) {
+    const expanded = right.querySelector("details")?.open && right.dataset.card === card.id;
+    right.dataset.card = card.id;
+    renderCardInspector(right, card, ctx);
+    if (expanded) right.querySelector("details").open = true;
+    placeCardInspector(right, card.id);
+  }
+  if (host) renderHostInspector(left, host, ctx);
+  if (agent) renderAgentInspector(left, agent, ctx);
+}
+
+function renderHeads() {
+  const objective = ui.map?.objective;
+  const objectiveHost = objective ? ui.map.hosts.find((host) => host.id === objective.host) : null;
+  $("objective").textContent = objective
+    ? `Objective: ${capabilityLabel(objective.capability).toLowerCase()} on ${objectiveHost ? displayHost(objectiveHost) : objective.host}`
+    : "";
+  const caption = ui.index ? captionAt(ui.events, state, ui.map, ui.index, ui.pos) : null;
+  $("caption").textContent = caption?.text ?? "Ready to replay the recorded run.";
+  $("caption").dataset.kind = caption?.kind ?? "idle";
+  const status = model.chain.status;
+  $("verdict").hidden = status !== "validated" && status !== "rejected";
+  $("verdict").dataset.status = status;
+  $("verdict-text").textContent = status === "validated" ? "ATTACK CHAIN VALIDATED" : "CHAIN REJECTED";
+  $("headline").textContent = model.headline.text;
+  $("headline").dataset.tone = model.headline.tone;
+}
+
+function renderTabs(validated) {
+  $("evidence-tabs").hidden = !validated;
+  const showBriefing = validated && ui.tab === "briefing";
+  $("tab-evidence").setAttribute("aria-selected", String(!showBriefing));
+  $("tab-briefing").setAttribute("aria-selected", String(showBriefing));
+  $("evidence-view").hidden = showBriefing;
+  $("briefing").hidden = !showBriefing;
+  if (!showBriefing) { ui.briefingKey = null; return; }
+  const key = JSON.stringify([ui.pos >= ui.index.chain.validatedPos, [...ui.expanded]]);
+  if (key === ui.briefingKey) return;
+  ui.briefingKey = key;
+  const briefing = briefingFor(model, ui.cachedBriefing, (id) => hostName(ui.map, id));
+  renderBriefing($("briefing"), briefing, {
+    model, state, map: ui.map, expanded: ui.expanded,
+    onToggle: (index) => {
+      ui.expanded = ui.expanded.has(index) ? new Set([...ui.expanded].filter((item) => item !== index)) : new Set([...ui.expanded, index]);
+      render();
+    },
+  });
+}
+
+function renderControls() {
+  const max = ui.events.length;
+  $("scrubber").max = String(max);
+  $("scrubber").value = String(ui.pos);
+  $("clock").textContent = `${clockAt(ui.events, ui.pos)} / ${clockAt(ui.events, max)}`;
+  document.body.classList.toggle("paused", !ui.playing);
+  $("play-glyph").setAttribute("d", ui.playing ? PAUSE_GLYPH : PLAY_GLYPH);
+  $("play").setAttribute("aria-label", ui.playing ? "Pause" : "Play");
+  document.querySelectorAll(".speed").forEach((button) => {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.speed) === ui.speed));
+  });
+  document.querySelectorAll(".tick").forEach((tick) => {
+    tick.classList.toggle("passed", Number(tick.dataset.at) <= ui.pos);
+  });
+}
+
+function renderMilestones() {
+  const root = $("milestones");
+  root.replaceChildren();
+  const total = Math.max(1, ui.events.length);
+  (ui.index?.milestones ?? []).forEach((item) => {
+    const tick = document.createElement("button");
+    tick.type = "button";
+    tick.className = `tick ${item.id}`;
+    tick.dataset.at = String(item.at);
+    tick.dataset.label = item.label;
+    tick.setAttribute("aria-label", `Jump to: ${item.label}`);
+    tick.style.left = `${(item.at / total) * 100}%`;
+    tick.addEventListener("click", () => { pause(); seek(item.at); });
+    root.append(tick);
+  });
+}
+
+function syncClimax(validated, animate) {
+  if (validated && !ui.wasValidated && animate) {
+    document.body.classList.add("climax");
+    clearTimeout(ui.climaxTimer);
+    ui.climaxTimer = setTimeout(() => document.body.classList.remove("climax"), CLIMAX_MS);
+  }
+  if (!validated) {
+    document.body.classList.remove("climax");
+    clearTimeout(ui.briefingTimer);
+    ui.tab = "evidence";
+    ui.tabChosen = false;
+    ui.expanded = new Set();
+  }
+  ui.wasValidated = validated;
+}
+
+function render({ animate = false } = {}) {
+  if (!ui.index) return;
+  stateFor(ui.pos);
+  model = investigationAt(ui.index, state, ui.pos);
+  clearStaleSelection();
+  markArrivals(animate);
+  const related = relatedTo(ui.selection, model);
+  const validated = model.chain.status === "validated";
+  syncClimax(validated, animate);
+  network.update(model, related, ui.arrivals);
+  evidence.update(model, related, ui.arrivals);
+  renderHeads();
+  renderTabs(validated);
+  renderInspectors();
+  renderControls();
+}
+
+function clearStaleSelection() {
+  if (!ui.selection) return;
+  const known = { card: model?.cards, host: model?.hosts, agent: model?.agents }[ui.selection.kind];
+  if (!known?.some((item) => item.id === ui.selection.id)) ui.selection = null;
+}
+
+// A jump shows where things stand; only playback shows things moving.
+function seek(position) {
+  document.body.classList.add("seeking");
+  ui.pos = Math.max(0, Math.min(position, ui.events.length));
+  ui.arrivals.clear();
+  render();
+  requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.remove("seeking")));
+}
+
+function maybeOpenBriefing() {
+  if (ui.tabChosen || model?.chain.status !== "validated") return;
+  clearTimeout(ui.briefingTimer);
+  ui.briefingTimer = setTimeout(() => {
+    if (!ui.tabChosen && model?.chain.status === "validated") setTab("briefing", false);
+  }, BRIEFING_DELAY_MS);
 }
 
 function tick() {
-  if (ui.pos >= ui.events.length) { stop(); return; }
-  seek(ui.pos + 1);
-  if (ui.pos >= ui.events.length) {
-    stop();
-    if (state.finished && ui.reportAuto) setReport(true);
-  }
+  if (ui.pos >= ui.events.length) { pause(); maybeOpenBriefing(); return; }
+  const delay = (ui.pace.delays[ui.pos] ?? 60) / ui.speed;
+  const mode = ui.pace.modes[ui.pos] ?? "observe";
+  if (mode !== ui.paceMode) { ui.paceMode = mode; applySpeed(); }
+  ui.pos += 1;
+  render({ animate: true });
+  ui.timer = setTimeout(tick, ui.pos >= ui.events.length ? 0 : delay);
 }
 
 function play() {
-  clearIntro();
-  if (ui.live && ui.pos >= ui.events.length) {
-    goLive();
-    return;
-  }
+  if (ui.playing || !ui.events.length) return;
   if (ui.pos >= ui.events.length) seek(0);
-  setReport(false);
   ui.playing = true;
-  clearInterval(ui.timer);
-  ui.timer = setInterval(tick, BASE_TICK_MS / (Number($("speed").value) || 1));
-  renderTimeline();
+  applySpeed();
+  clearTimeout(ui.timer);
+  tick();
+  renderControls();
 }
 
-function goLive() {
-  stop();
-  ui.rewinding = false;
-  ui.following = true;
-  ui.pos = ui.events.length;
+function pause() {
+  ui.playing = false;
+  clearTimeout(ui.timer);
+  ui.timer = null;
+  renderControls();
+}
+
+function applySpeed() {
+  const root = document.documentElement.style;
+  // Motion keeps up with the pacing, so an agent's flight never outlasts a fast stretch.
+  const rate = ui.speed * (ui.paceMode === "work" ? WORK_MOTION_RATE : 1);
+  root.setProperty("--travel", `${BASE_TRAVEL_MS / rate}ms`);
+  root.setProperty("--sweep-time", `${BASE_SWEEP_MS / rate}ms`);
+}
+
+function setSpeed(speed) {
+  ui.speed = speed;
+  applySpeed();
+  renderControls();
+}
+
+function setTab(tab, chosen = true) {
+  ui.tab = tab;
+  ui.tabChosen = ui.tabChosen || chosen;
   render();
+  // A resize while the graph was hidden could not measure it, so catch up now that it can be seen.
+  const width = $("evidence").getBoundingClientRect().width;
+  if (tab === "evidence" && width && width !== ui.sizes?.right) {
+    buildPanels();
+    render();
+  }
 }
 
-function startRewind() {
-  ui.rewinding = true;
-  ui.following = false;
-  stop();
-  render();
-}
-
-function setReport(open) {
-  $("report").hidden = !open;
-  if (!open) graph.resize();
-}
-
-function toggleDrawer(force) {
-  ui.drawerOpen = force ?? !ui.drawerOpen;
-  $("timeline-drawer").hidden = !ui.drawerOpen;
-  renderEventList();
-}
-
-function setDrawerPanel(panel) {
-  ui.drawerPanel = panel;
-  document.querySelectorAll(".drawer-tab").forEach((button) => button.classList.toggle("active", button.dataset.drawerPanel === panel));
-  $("event-list").hidden = panel !== "events";
-  $("transcript-body").hidden = panel !== "transcript";
+function stepMilestone(direction) {
+  const list = ui.index?.milestones ?? [];
+  const target = direction > 0 ? list.find((item) => item.at > ui.pos) : list.filter((item) => item.at < ui.pos).at(-1);
+  pause();
+  seek(target?.at ?? (direction > 0 ? ui.events.length : 0));
 }
 
 function bindControls() {
-  $("controller-icon").append(icon("stack"));
-  $("play").addEventListener("click", () => (ui.playing ? stop() : play()));
-  $("rewind").addEventListener("click", startRewind);
-  $("go-live").addEventListener("click", goLive);
-  $("step-back").addEventListener("click", () => { stop(); ui.following = false; seek(ui.pos - 1); });
-  $("step-fwd").addEventListener("click", () => { stop(); ui.following = false; seek(ui.pos + 1); });
-  $("scrubber").addEventListener("input", (event) => {
-    const target = Number(event.target.value); // read first: stop() redraws the slider at the old spot
-    stop();
-    ui.following = false;
-    seek(target);
-  });
-  $("speed").addEventListener("change", () => { if (ui.playing) play(); });
-  $("report-btn").addEventListener("click", () => setReport(true));
-  $("report-close").addEventListener("click", () => setReport(false));
-  $("history-close").addEventListener("click", () => toggleDrawer(false));
-  document.querySelectorAll("[data-history]").forEach((button) => button.addEventListener("click", () => toggleDrawer()));
-  $("inspector-close").addEventListener("click", () => select(null));
-  document.querySelectorAll(".drawer-tab").forEach((button) => button.addEventListener("click", () => setDrawerPanel(button.dataset.drawerPanel)));
-  $("zoom-in").addEventListener("click", () => { graph.manualView = true; graph.zoom(0.82); });
-  $("zoom-out").addEventListener("click", () => { graph.manualView = true; graph.zoom(1.2); });
-  $("zoom-fit").addEventListener("click", () => graph.fit());
-  $("ch-prev").addEventListener("click", () => {
-    const before = ui.chapters.filter((chapter) => chapter.at < ui.pos);
-    if (before.length) jumpToChapter(before.at(-1));
-  });
-  $("ch-next").addEventListener("click", () => {
-    const next = ui.chapters.find((chapter) => chapter.at > ui.pos);
-    if (next) jumpToChapter(next);
-  });
-  $("ch-mode").addEventListener("click", () => { ui.guided = !ui.guided; render(); });
-  document.querySelectorAll(".nav-item").forEach((item) => item.addEventListener("click", () => setView(item.dataset.view)));
+  $("play").addEventListener("click", () => (ui.playing ? pause() : play()));
+  $("restart").addEventListener("click", () => { pause(); ui.selection = null; seek(0); });
+  $("scrubber").addEventListener("input", (event) => { const target = Number(event.target.value); pause(); seek(target); });
+  document.querySelectorAll(".speed").forEach((button) => button.addEventListener("click", () => setSpeed(Number(button.dataset.speed))));
+  $("tab-evidence").addEventListener("click", () => setTab("evidence"));
+  $("tab-briefing").addEventListener("click", () => setTab("briefing"));
+  [$("network"), $("evidence")].forEach((root) => root.addEventListener("click", (event) => {
+    if (!event.target.closest(".host, .agent, .card, .edge-label") && ui.selection) select(null);
+  }));
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      if (ui.drawerOpen) toggleDrawer(false);
-      else if (ui.selection) select(null);
-    }
-    if (event.code === "Space" && !event.defaultPrevented && !["INPUT", "SELECT", "BUTTON", "SUMMARY"].includes(document.activeElement?.tagName) && !$("replay-bar").hidden) {
+    const editing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName);
+    if (event.key === "Escape" && ui.selection) select(null);
+    if (event.code === "Space" && !editing && document.activeElement?.tagName !== "BUTTON") {
       event.preventDefault();
-      if (ui.playing) stop(); else play();
+      if (ui.playing) pause(); else play();
     }
-    if (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-      stop();
-      ui.rewinding = ui.live;
-      ui.following = false;
-      seek(ui.pos + (event.key === "ArrowLeft" ? -1 : 1));
-    }
+    if (event.key === "]") stepMilestone(1);
+    if (event.key === "[") stepMilestone(-1);
   });
+  new ResizeObserver(() => {
+    const width = $("network").getBoundingClientRect().width;
+    const right = $("evidence").getBoundingClientRect().width;
+    if (!ui.index || !width || !right || (ui.sizes?.left === width && ui.sizes?.right === right)) return;
+    buildPanels();
+    document.body.classList.add("seeking");
+    render();
+    requestAnimationFrame(() => document.body.classList.remove("seeking"));
+  }).observe(document.body);
 }
 
 function initialPosition() {
   const at = params.get("at");
+  if (at === null) return 0;
   if (at === "end") return ui.events.length;
+  const milestone = ui.index.milestones.find((item) => item.id === at);
+  if (milestone) return milestone.at;
   const position = Number(at);
-  return Number.isInteger(position) && at !== null ? position : null;
+  return Number.isInteger(position) ? position : 0;
 }
 
-async function onEnd() {
-  const source = ui.source;
-  await ui.mapLoading;
-  if (source !== ui.source) return;
-  renderMarkers();
-  if (ui.live) {
-    setConnection("run over");
-    flushLive();
+function applyDeepLink() {
+  const raw = params.get("select");
+  if (raw?.includes(":")) {
+    const kind = raw.slice(0, raw.indexOf(":"));
+    if (["card", "host", "agent"].includes(kind)) ui.selection = { kind, id: raw.slice(raw.indexOf(":") + 1) };
+  }
+  if (params.get("tab") === "briefing") { ui.tab = "briefing"; ui.tabChosen = true; }
+}
+
+function sidecarUrl(source, suffix) {
+  return source.replace(/\.jsonl$/, suffix);
+}
+
+async function loadSupport(sourceUrl) {
+  const scenario = ui.events.find((event) => event.type === "run_started")?.payload?.scenario;
+  const mapUrl = scenarioMapUrl(scenario);
+  ui.supportLoaded = true;
+  const [rawMap, provenance, cachedBriefing] = await Promise.all([
+    mapUrl ? fetchJson(mapUrl) : null,
+    sourceUrl ? fetchJson(sidecarUrl(sourceUrl, ".provenance.json")) : null,
+    sourceUrl ? fetchJson(sidecarUrl(sourceUrl, ".briefing.json")) : null,
+  ]);
+  ui.rawMap = rawMap ? parseScenarioMap(rawMap) : null;
+  ui.provenance = provenance;
+  ui.cachedBriefing = cachedBriefing;
+}
+
+async function onReady(sourceUrl) {
+  await loadSupport(sourceUrl);
+  rebuildIndex();
+  buildPanels();
+  renderMilestones();
+  applyDeepLink();
+  seek(initialPosition());
+  if (params.get("autoplay") === "1") play();
+}
+
+function collect(source, onEnd) {
+  const buffer = [];
+  source.addEventListener("message", (message) => {
+    let event;
+    try { [event] = parseJsonl(String(message.data)); } catch (error) { showError(`Skipped an unreadable event: ${error.message}`); return; }
+    if (!event || typeof event.type !== "string") { showError("Skipped a malformed event."); return; }
+    buffer.push(event);
+    if (ui.live) scheduleLive(buffer);
+  });
+  source.addEventListener("error", (event) => showError(`The recorded run could not be loaded: ${event.message}. Check that the file exists and the page is served over HTTP.`));
+  source.addEventListener("end", () => onEnd(buffer));
+  return buffer;
+}
+
+// A live run reads through the same model and follows the tail. Its graph is still growing, so the
+// panels are laid out again when its shape changes, which replay never needs.
+function scheduleLive(buffer) {
+  if (ui.liveTimer) return;
+  ui.liveTimer = setTimeout(() => {
+    ui.liveTimer = null;
+    flushLive(buffer).catch((error) => showError(`The live run could not be drawn: ${error.message}`));
+  }, LIVE_RENDER_MS);
+}
+
+async function flushLive(buffer) {
+  ui.events = orderEvents([...buffer]);
+  if (!ui.supportLoaded && ui.events.some((event) => event.type === "run_started")) await loadSupport(null);
+  ui.pos = ui.events.length;
+  rebuildIndex();
+  const shape = JSON.stringify([ui.map.zones.length, ui.map.hosts.length, ui.index.cards.length, ui.index.edges.length]);
+  if (shape !== ui.liveShape) {
+    ui.liveShape = shape;
+    buildPanels();
+  }
+  renderMilestones();
+  render();
+}
+
+function start() {
+  bindControls();
+  const runId = params.get("run");
+  const requested = params.get("source");
+  if (requested && !isSafeSource(requested)) {
+    showError("The source must be a .jsonl file in this app's folder.");
     return;
   }
-  setConnection("replay");
-  if (ui.pos !== 0 || ui.playing) { render(); return; } // the viewer already moved while the map loaded
-  const start = initialPosition();
-  if (start !== null) seek(start);
-  else if (params.get("autoplay") !== "0") playAfterMap();
-  else seek(0);
-}
-
-function flushLive() {
-  clearTimeout(ui.renderTimer);
-  ui.renderTimer = null;
-  if (ui.following) ui.pos = ui.events.length;
-  const now = performance.now();
-  if (now - ui.markersAt > LIVE_MARKERS_MS) {
-    ui.markersAt = now;
-    renderMarkers();
+  if (runId) {
+    const live = params.get("live") === "1";
+    const source = live ? new WebSocketSource(runId) : new HistorySource(runId);
+    ui.live = live;
+    collect(source, (events) => {
+      ui.events = orderEvents(events);
+      if (live) {
+        // The run is over: draw its last state, stay on the tail, and stop following.
+        flushLive(events).catch((error) => showError(`The live run could not be drawn: ${error.message}`));
+        ui.live = false;
+        return;
+      }
+      onReady(null);
+    });
+    source.start();
+    return;
   }
-  render();
-}
-
-function onMessage(message) {
-  let event;
-  try { [event] = parseJsonl(String(message.data)); }
-  catch (error) { showError(`Dropped a malformed event: ${error.message}`); return; }
-  if (!event || typeof event.type !== "string") { showError("Dropped a malformed event."); return; }
-  if (event.type === "run_started") loadScenarioMap(event.payload?.scenario);
-  const before = ui.events;
-  const last = before.at(-1);
-  // Events nearly always arrive in order, so appending avoids re-sorting the whole log every time.
-  const inOrder = Number(event.seq) > Number(last?.seq) || (!last && Number.isFinite(Number(event.seq)));
-  ui.events = inOrder ? [...before, event] : orderEvents([...before, event]);
-  const appended = ui.events.length === before.length + 1 && ui.events.at(-1) === event;
-  if (!appended) {
-    ui.stateAt = 0;
-    state = replay([], 0);
-  }
-  if (ui.live && ui.renderTimer === null) ui.renderTimer = setTimeout(flushLive, LIVE_RENDER_MS);
-}
-
-function attach(source) {
-  ui.source?.close();
-  stop();
-  clearTimeout(ui.renderTimer);
-  clearError();
-  Object.assign(ui, {
-    map: null, mapFor: null, mapLoading: Promise.resolve(), source, events: [], pos: 0, stateAt: 0,
-    live: source.live, following: source.live, rewinding: false, selection: null, renderTimer: null,
-    streamKey: null, decisionKey: null,
-  });
-  state = replay([], 0);
-  graph.manualView = false;
-  graph.expanded = new Set();
-  graph.view = null;
-  renderTranscriptPanel([]);
-  setReport(false);
-  setConnection(source.live ? "connecting" : "loading");
-  const sourceName = params.get("source") ?? (params.has("run") ? "" : DEFAULT_SOURCE);
-  ui.sourceNote = source.live ? "" : sourceName === DEFAULT_SOURCE ? "Demo fixture" : "Recorded run";
-  source.addEventListener("open", () => { if (source.live) { setConnection("live"); clearError(); } });
-  source.addEventListener("reconnecting", () => setConnection("reconnecting"));
-  source.addEventListener("message", onMessage);
-  source.addEventListener("end", onEnd);
-  source.addEventListener("error", (event) => showError(`Event source failed: ${event.message}`));
-  renderMarkers();
-  render();
+  const url = requested ?? DEFAULT_SOURCE;
+  const source = createSource(url);
+  collect(source, (events) => { ui.events = orderEvents(events); onReady(url); });
   source.start();
 }
 
-function selectRun(run) {
-  const url = new URL(location.href);
-  url.searchParams.set("run", run.id);
-  history.replaceState(null, "", url);
-  attach(run.status === "running" ? new WebSocketSource(run.id) : new HistorySource(run.id));
-  loadScenarioMap(run.scenario);
-  loadTranscript(run.id);
-}
-
-async function loadTranscript(runId) {
-  try { renderTranscriptPanel(await fetchTranscript(runId)); }
-  catch (error) { console.info(`No transcript for ${runId}: ${error.message}`); renderTranscriptPanel([]); }
-}
-
-async function apiConfig() {
-  if (params.has("source")) return null;
-  try { return await fetchConfig(); }
-  catch (error) { console.info(`No API here, showing the sample run (${error.message})`); return null; }
-}
-
-async function main() {
-  graph = new Atlas($("cy"), select);
-  installPressRescue();
-  bindControls();
-  bindStream();
-  setStreamFilter(ui.streamFilter);
-  renderTranscriptPanel([]);
-  render();
-  const config = await apiConfig();
-  if (config === null) {
-    attach(createSource(params.get("source") ?? DEFAULT_SOURCE));
-    return;
-  }
-  const controls = new RunControls({ config, wanted: params.get("run"), onSelect: selectRun, showError, clearError });
-  await controls.start();
-}
-
-main();
+start();
