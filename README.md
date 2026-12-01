@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <a href="https://yashdthapliyal.com/armadillo/"><b>Live replay</b></a> ·
+  <a href="https://www.youtube.com/watch?v=0rKPDaUXNhg"><b>Demo video</b></a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#engineering-highlights">Engineering</a> ·
   <a href="#ten-simulated-companies">Networks</a> ·
@@ -125,6 +127,8 @@ Each network is a fictional company with its own architecture and its own way sm
 
 **Try it.** The replay of the AsterPoint run is live at https://yashdthapliyal.com/armadillo/ (no setup needed).
 
+**Watch it.** A narrated walkthrough of the system and this run: https://www.youtube.com/watch?v=0rKPDaUXNhg
+
 ## Built in seven days
 
 | | |
@@ -188,3 +192,7 @@ tests/            unit, integration, and end-to-end tests
 I started Armadillo because I think what Armadin is building is very cool, and the best way I know to understand a problem is to build a version of it myself. The AsterPoint demo network is a fictional company inspired by the publicly announced TENEX.ai × Armadin collaboration.
 
 Armadillo is an independent personal project. It is not affiliated with or endorsed by Armadin or TENEX.ai, and AsterPoint does not model either company's real systems.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
