@@ -502,7 +502,10 @@ def test_build_routed_client_passes_the_share_on() -> None:
     burst = max(limit.burst for limit in config.rate_limits.values())
     with pytest.raises(RoutingConfigError, match="burst"):
         build_routed_client(
-            settings=Settings(ANTHROPIC_API_KEY=SecretStr("fake-a"), OPENAI_API_KEY=None),
+            # Every role routes to OpenAI, so it needs a key to reach the share check.
+            settings=Settings(
+                ANTHROPIC_API_KEY=SecretStr("fake-a"), OPENAI_API_KEY=SecretStr("fake-o")
+            ),
             config=config,
             ledger=MemoryBudgetLedger(clock=lambda: 0.0),
             http_client=httpx.AsyncClient(),
