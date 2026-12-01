@@ -121,7 +121,9 @@ Each network is a fictional company with its own architecture and its own way sm
 - **1,805** events, **315** tool calls, **318** supervisor decisions.
 - A planted prompt injection lured an agent toward an out-of-scope vendor; the supervisor blocked it. **Zero** actions ran outside the allowed scope.
 
-**Across networks.** Nine real recorded runs on seven of the networks above, including all three held-out ones, replayed in the UI: six ended with a validated chain.
+**Across networks.** Six live runs, on five of the networks above (Dockside twice, Meridian, AsterPoint, and the held-out Harbor and Tidewater), ended with an independently validated chain. Many more runs did not: Granite has never been solved, and Acme, the first network, has never validated a chain with real models. The Acme run log, every failed attempt included, is in [docs/checkpoints/REAL_RUNS.md](docs/checkpoints/REAL_RUNS.md).
+
+**Try it.** The replay of the AsterPoint run is live at https://yashdthapliyal.com/armadillo/ (no setup needed).
 
 ## Built in seven days
 
