@@ -37,19 +37,13 @@ async def test_first_worker_freezes_routing_and_restart_uses_it(migrated_dsn: st
             )
         loaded = load_routing_config(ROUTING)
         original = loaded.model_copy(
-            update={
-                "task_types": {
-                    "probe": Route(provider=Provider.OPENAI, model="gpt-6.1-sol")
-                }
-            }
+            update={"task_types": {"probe": Route(provider=Provider.OPENAI, model="gpt-6.1-sol")}}
         )
         frozen = await freeze_routing(database, RUN, original)
 
         changed = original.model_copy(
             update={
-                "task_types": {
-                    "probe": Route(provider=Provider.OPENROUTER, model="z-ai/glm-5.3")
-                }
+                "task_types": {"probe": Route(provider=Provider.OPENROUTER, model="z-ai/glm-5.3")}
             }
         )
         restarted = await freeze_routing(database, RUN, changed)

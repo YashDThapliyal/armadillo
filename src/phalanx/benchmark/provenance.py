@@ -44,9 +44,7 @@ def _source_digest(paths: Iterable[Path], *, relative_to: Path) -> str:
 
 def build_run_provenance(scenario_path: Path) -> RunProvenance:
     """Attribute a run to exact scenario, package, prompt, and scenario-contract content."""
-    sources = tuple(
-        path for path in PACKAGE_ROOT.rglob("*.py") if "__pycache__" not in path.parts
-    )
+    sources = tuple(path for path in PACKAGE_ROOT.rglob("*.py") if "__pycache__" not in path.parts)
     prompts = tuple(PROMPT_ROOT.rglob("*.py"))
     return RunProvenance(
         scenario_digest=content_digest(scenario_path),

@@ -184,9 +184,7 @@ async def test_router_executes_the_explicit_task_type_override() -> None:
         process_share=1,
     )
 
-    response = await client.complete(
-        request().model_copy(update={"routing_key": "probe"}), Host
-    )
+    response = await client.complete(request().model_copy(update={"routing_key": "probe"}), Host)
 
     assert response.provider is Provider.OPENAI
     assert primary.calls == []
@@ -232,7 +230,7 @@ def test_retry_policy_comes_from_settings() -> None:
     ],
 )
 async def test_declared_model_bounds_fail_before_a_provider_call(
-    spec_change: dict[str, int]
+    spec_change: dict[str, int],
 ) -> None:
     time = FakeTime()
     base = routing_config().model_copy(update={"failover": ()})

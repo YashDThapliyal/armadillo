@@ -216,9 +216,7 @@ class RoutingConfig(Frozen):
     def routes_for(self, role: ModelRole, routing_key: str = "") -> tuple[Route, ...]:
         """The explicit task override or role primary, followed by its optional failover."""
         primary = self.task_types.get(routing_key, self.roles[role])
-        fallback = next(
-            (pair.fallback for pair in self.failover if pair.primary == primary), None
-        )
+        fallback = next((pair.fallback for pair in self.failover if pair.primary == primary), None)
         return (primary,) if fallback is None else (primary, fallback)
 
     def all_routes(self) -> frozenset[Route]:
@@ -627,9 +625,7 @@ class RoutedModelClient:
         )
 
     def _available_routes(self, role: ModelRole, routing_key: str = "") -> tuple[Route, ...]:
-        routes = tuple(
-            r for r in self._config.routes_for(role, routing_key) if r in self._adapters
-        )
+        routes = tuple(r for r in self._config.routes_for(role, routing_key) if r in self._adapters)
         if not routes:
             label = routing_key or role.value
             raise RoutingConfigError(f"no adapter for any route of {label}")

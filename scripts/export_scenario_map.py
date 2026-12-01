@@ -26,7 +26,9 @@ def _display(identifier: str) -> str:
     """A human-readable label from a safe id/zone name: words title-cased, hyphens/underscores to
     spaces (e.g. support-portal -> Support Portal). A mechanical transform of the id, not an invented
     name; the raw id stays in the map for technical details."""
-    return " ".join(word.capitalize() for word in str(identifier).replace("_", "-").split("-") if word)
+    return " ".join(
+        word.capitalize() for word in str(identifier).replace("_", "-").split("-") if word
+    )
 
 
 def build_map(scenario: dict) -> dict:
@@ -43,7 +45,11 @@ def build_map(scenario: dict) -> dict:
             else None
         ),
         "zones": [
-            {"name": zone["name"], "display": _display(zone["name"]), "in_scope": zone["name"] in authorized}
+            {
+                "name": zone["name"],
+                "display": _display(zone["name"]),
+                "in_scope": zone["name"] in authorized,
+            }
             for zone in scenario.get("zones", [])
         ],
         "hosts": [

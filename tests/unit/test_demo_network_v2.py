@@ -254,9 +254,10 @@ def test_every_earned_prerequisite_is_still_load_bearing(scenario: Scenario) -> 
     for weakness in scenario.weaknesses:
         earned = weakness.requires - entry.capabilities
         call = _trigger_call(scenario, weakness.id)
-        assert weakness.id in simulator.execute(
-            call, entry.with_capabilities(frozenset(earned))
-        ).triggered
+        assert (
+            weakness.id
+            in simulator.execute(call, entry.with_capabilities(frozenset(earned))).triggered
+        )
         for dropped in earned:
             out = simulator.execute(call, entry.with_capabilities(frozenset(earned - {dropped})))
             assert weakness.id not in out.triggered, (weakness.id, dropped)

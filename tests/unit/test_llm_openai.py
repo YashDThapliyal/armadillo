@@ -400,8 +400,14 @@ async def test_agent_step_checkpoint_shape_uses_the_real_provider_contract(
     output = json.dumps(
         {
             "rationale": "save the observed service, then continue",
-            "action": {"tool": "scan", "target": "web-01", "port": None, "path": None,
-                       "token": None, "payload": None},
+            "action": {
+                "tool": "scan",
+                "target": "web-01",
+                "port": None,
+                "path": None,
+                "token": None,
+                "payload": None,
+            },
             "findings": [
                 {
                     "kind": "service",
@@ -452,9 +458,7 @@ async def test_agent_step_can_finish_cleanly_after_all_findings_were_checkpointe
     provider: Provider, base_url: str
 ) -> None:
     """The shared strict wire contract permits no action and an explicitly empty finding list."""
-    server = Server(
-        completion(json.dumps({"rationale": "done", "action": None, "findings": []}))
-    )
+    server = Server(completion(json.dumps({"rationale": "done", "action": None, "findings": []})))
     async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
         adapter = OpenAIAdapter(
             client=http,

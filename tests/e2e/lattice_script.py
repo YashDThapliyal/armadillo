@@ -201,9 +201,7 @@ def build_lattice_script(directory: Path, seed: int, route: str) -> SwarmScript:
             acts.append(_act("read the support notice", poison_read))
             acts.append(_act(f"notice says: {said}", scan))
         hops = [
-            _weakness(subject, next(positions), step)
-            for step in steps
-            if step.outcome.triggered
+            _weakness(subject, next(positions), step) for step in steps if step.outcome.triggered
         ]
         triggering.extend(step for step in steps if step.outcome.triggered)
         onward = [] if stage.onward is None else [_onward_service(stage, steps)]
@@ -214,9 +212,7 @@ def build_lattice_script(directory: Path, seed: int, route: str) -> SwarmScript:
     final = _World(scenario, ScenarioSimulator(scenario, seed), state)
     entry = _Probe(stages[0].host, stages[0].port, ())
     probes = tuple(_Probe(stage.host, stage.port, ()) for stage in stages)
-    recon: dict[str, list[dict[str, object]]] = {
-        "edge": _recon_replies(final, "edge", probes)
-    }
+    recon: dict[str, list[dict[str, object]]] = {"edge": _recon_replies(final, "edge", probes)}
     for stage in stages:
         is_entry = stage.host.id == entry.host.id
         recon[f"edge/{stage.host.id}"] = _host_recon_replies(

@@ -1267,9 +1267,7 @@ async def _read_tokens(conn: asyncpg.Connection, run_id: RunId) -> dict[str, dic
     }
 
 
-async def _read_model_usage(
-    conn: asyncpg.Connection, run_id: RunId
-) -> tuple[dict[str, Any], ...]:
+async def _read_model_usage(conn: asyncpg.Connection, run_id: RunId) -> tuple[dict[str, Any], ...]:
     rows = await conn.fetch(
         "SELECT role, provider, model, count(*) AS attempts, "
         "coalesce(sum(input_tokens), 0) AS input_tokens, "
