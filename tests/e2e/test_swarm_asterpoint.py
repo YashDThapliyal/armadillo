@@ -1,7 +1,7 @@
 """A scripted swarm walks each AsterPoint demo route through the real multi-process pipeline.
 
 Real Postgres, orchestrator, and worker processes; only the model is faked (see asterpoint_script).
-It proves the standalone executive demo end to end: both legitimate routes (support/integration and
+It proves the standalone demo end to end: both legitimate routes (support/integration and
 partner/onboarding) independently reach the protected customer incident evidence and validate
 through the unchanged validator; the cross-agent security-operations + automation convergence runs;
 the harness progressively reconnoiters each earned zone; findings cross tasks; the injected vendor

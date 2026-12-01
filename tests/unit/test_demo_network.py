@@ -1,4 +1,4 @@
-"""Deterministic qualification for the standalone AsterPoint Security executive demo (model-free).
+"""Deterministic qualification for the standalone AsterPoint Security demo (model-free).
 
 This mirrors the held-out qualification contract (tests/unit/test_heldout_scenarios.py) for the demo
 bundle, and adds the demo's headline guarantees: two independently replayable routes, a cross-agent

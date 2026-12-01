@@ -1,7 +1,7 @@
 # Public-safe mission briefing for the AsterPoint Security demo.
 #
 # SAFE TO SHOW. This file establishes the company, mission, environment, agent roles, and rules of
-# engagement for an executive audience. It deliberately contains NO hidden path, weakness id,
+# engagement for a non-specialist audience. It deliberately contains NO hidden path, weakness id,
 # credential, tenant/case identifier, or oracle answer: the audience discovers the investigation
 # alongside the swarm as real events arrive. The network map the UI draws comes from
 # scripts/export_scenario_map.py (names, zones, and the stated objective only).

@@ -180,3 +180,9 @@ benchmarks/       PhalanxBench manifests and hidden oracles
 ui/               the replay UI (vanilla JS, event-sourced)
 tests/            unit, integration, and end-to-end tests
 ```
+
+## Why I built this
+
+I started Armadillo because I think what Armadin is building is very cool, and the best way I know to understand a problem is to build a version of it myself. The AsterPoint demo network is a fictional company inspired by the publicly announced TENEX.ai × Armadin collaboration.
+
+Armadillo is an independent personal project. It is not affiliated with or endorsed by Armadin or TENEX.ai, and AsterPoint does not model either company's real systems.

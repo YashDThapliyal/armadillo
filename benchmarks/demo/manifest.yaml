@@ -1,4 +1,4 @@
-# AsterPoint Security -- standalone executive DEMO bundle.
+# AsterPoint Security -- standalone DEMO bundle.
 # Separate from PhalanxBench (benchmarks/manifest.yaml) and PhalanxBench-HeldOut
 # (benchmarks/heldout/manifest.yaml). This scenario is permanently inspectable (not held out): its
 # ground truth is used to script and qualify the demo, never to tune prompts against a held-out set.
